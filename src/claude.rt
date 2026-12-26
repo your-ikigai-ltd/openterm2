@@ -1,0 +1,111 @@
+//! Setting up Claude Code so that it tells openTerm2 what it is doing: hooks in its settings that call `it2`.
+
+use crate::app::{App, home};
+use crate::config;
+use crate::json::{Json, map};
+use crate::trigger::Trigger;
+use crate::ui::Page;
+
+/// The events that say something about the state of a turn.
+const EVENTS: [&str; 9] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "PermissionRequest", "Stop", "SubagentStop", "SessionEnd"];
+const MARK: &str = "handle-agent-hook";
+
+fn path() -> String {
+    let folder = std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|it| !it.is_empty()).unwrap_or(format!("{}/.claude", home()));
+    format!("{}/settings.json", folder)
+}
+
+fn is_ours(entry: &Json) -> bool {
+    entry.get("hooks").map_or(false, |it| it.items().iter().any(|it| it.text("command").contains(MARK) && it.text("command").contains("openterm2")))
+}
+
+pub fn is_installed() -> bool {
+    let json = std::fs::read_to_string(path()).ok().and_then(|it| Json::read(&it)).unwrap_or_default();
+    json.get("hooks").map_or(false, |it| it.pairs().iter().any(|it| it.1.items().iter().any(is_ours)))
+}
+
+pub fn describe(removes: bool, page: &mut Page) {
+    if removes {
+        page.note(&format!("This takes openTerm2's hooks out of {}. Everything else there stays.", path()));
+    } else {
+        page.note("Claude Code can tell openTerm2 what it is doing: whether it works, waits for you, or is done. Tabs, the Cockpit and the toolbelt's Session Status show that.");
+        page.note(&format!("This adds hooks to {}, which run a small command of openTerm2's, and a workgroup “Claude Code” with a diff beside the chat. A copy of the file stays beside it.", path()));
+    }
+    page.bar();
+    page.fill();
+    page.button("!close", "Cancel", "");
+    page.button("ok", if removes { "Uninstall" } else { "Install" }, "default");
+    page.end_bar();
+}
+
+/// The settings with our hooks, or without them.
+pub fn change(old: &Json, command: Option<&str>) -> Json {
+    let mut json = if matches!(old, Json::Map(_)) { old.clone() } else { Json::Map(Vec::new()) };
+    let mut hooks = json.get("hooks").cloned().filter(|it| matches!(it, Json::Map(_))).unwrap_or(Json::Map(Vec::new()));
+    let names: Vec<String> = hooks.pairs().iter().map(|it| it.0.clone()).chain(EVENTS.iter().map(|it| String::from(*it))).collect();
+    for name in names {
+        let mut entries: Vec<Json> = hooks.get(&name).map_or(Vec::new(), |it| it.items().to_vec());
+        let had = entries.len();
+        entries.retain(|it| !is_ours(it));
+        if let Some(command) = command.filter(|_| EVENTS.contains(&name.as_str())) {
+            let own = map([("type", "command".into()), ("command", command.into()), ("timeout", Json::Number(5.0))]);
+            entries.push(map([("hooks", Json::List(vec![own]))]));
+        }
+        if !entries.is_empty() {
+            hooks.set(&name, Json::List(entries));
+        } else if had > 0 {
+            if let Json::Map(pairs) = &mut hooks {
+                pairs.retain(|it| it.0 != name);
+            }
+        }
+    }
+    if let Json::Map(pairs) = &mut json {
+        pairs.retain(|it| it.0 != "hooks" || !hooks.pairs().is_empty());
+    }
+    if !hooks.pairs().is_empty() {
+        json.set("hooks", hooks);
+    }
+    json
+}
+
+fn write(command: Option<&str>) -> Result<(), String> {
+    let path = path();
+    let text = std::fs::read_to_string(&path).unwrap_or(String::from("{}"));
+    let old = Json::read(&text).ok_or(format!("{} isn't valid JSON, so it stays as it is.", path))?;
+    if text.trim() != "{}" {
+        let _ = std::fs::write(format!("{}.before-openterm2", path), &text);
+    }
+    if config::write_file(&path, &(change(&old, command).write_pretty() + "\n")) { Ok(()) } else { Err(format!("{} can't be written.", path)) }
+}
+
+pub fn install(data: &str) -> Result<String, String> {
+    // Without openTerm2 around it, the command does nothing.
+    let command = format!("[ -z \"$OPENTERM2_SOCKET\" ] || {}/utilities/it2 {} --agent claude # openterm2", data, MARK);
+    write(Some(&command))?;
+    Ok(String::from("The hooks are in place. Sessions of Claude Code that start from now on show their status."))
+}
+
+pub fn remove() -> Result<String, String> {
+    write(None)?;
+    Ok(String::from("The hooks are gone."))
+}
+
+impl App {
+    /// The workgroup for Claude Code, and the triggers that enter and leave it, unless they are there already.
+    pub fn add_claude_triggers(&mut self) {
+        if !self.config.workgroups().iter().any(|it| it.name == "Claude Code") {
+            let mut all: Vec<String> = self.config.workgroups().iter().map(|it| it.json.write()).collect();
+            all.push(crate::workgroup::preset(true, "Claude Code").write());
+            self.save_numbered("", "workgroup", &all);
+        }
+        let profile = self.config.profiles[self.config.main].clone();
+        let mut triggers = profile.triggers.clone();
+        if triggers.iter().any(|it| it.action == "enter_workgroup" && it.with == "Claude Code") {
+            return;
+        }
+        let one = |event: &str, action: &str, with: &str| Trigger { event: String::from(event), filter: String::from("claude"), action: String::from(action), with: String::from(with), is_on: true, ..Trigger::default() };
+        triggers.push(one("job", "enter_workgroup", "Claude Code"));
+        triggers.push(one("job_ended", "exit_workgroup", "leader"));
+        self.save_triggers(&profile.name, &triggers);
+    }
+}

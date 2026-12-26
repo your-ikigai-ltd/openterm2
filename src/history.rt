@@ -1,0 +1,117 @@
+//! Commands and folders that were used, for each user and host. Files in the state folder keep them, if the settings say so.
+
+use std::collections::BTreeMap;
+
+use crate::config;
+use crate::json::{Json, map};
+use crate::session::clock;
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Used {
+    pub text: String,
+    pub count: u32,
+    /// In seconds since 1970.
+    pub last: f64,
+    /// Where a command ran. A folder with a star has "*".
+    pub folder: String,
+}
+
+#[derive(Default)]
+pub struct History {
+    pub commands: BTreeMap<String, Vec<Used>>,
+    pub folders: BTreeMap<String, Vec<Used>>,
+    pub is_kept: bool,
+    is_new: bool,
+}
+
+fn path() -> String {
+    format!("{}/history.json", config::state_folder())
+}
+
+fn note(all: &mut Vec<Used>, text: &str, folder: &str, most: usize) {
+    let now = clock();
+    match all.iter_mut().find(|it| it.text == text) {
+        Some(it) => {
+            it.count += 1;
+            it.last = now;
+            if it.folder != "*" {
+                it.folder = String::from(folder);
+            }
+        }
+        None => all.push(Used { text: String::from(text), count: 1, last: now, folder: String::from(folder) }),
+    }
+    if all.len() > most {
+        all.sort_by(|a, b| b.last.total_cmp(&a.last));
+        let mut kept = 0;
+        all.retain(|it| {
+            kept += 1;
+            kept <= most || it.folder == "*"
+        });
+    }
+}
+
+impl History {
+    pub fn load(&mut self) {
+        let json = std::fs::read_to_string(path()).ok().and_then(|it| Json::read(&it)).unwrap_or_default();
+        let read = |json: Option<&Json>| -> BTreeMap<String, Vec<Used>> {
+            let one = |it: &Json| Used { text: it.text("text"), count: it.number("count").unwrap_or(1.0) as u32, last: it.number("last").unwrap_or(0.0), folder: it.text("folder") };
+            json.map_or(&[][..], |it| it.pairs()).iter().map(|(host, all)| (host.clone(), all.items().iter().map(one).filter(|it| !it.text.is_empty()).collect())).collect()
+        };
+        self.commands = read(json.get("commands"));
+        self.folders = read(json.get("folders"));
+    }
+
+    /// Writes what is new, or takes the file away if nothing is to be kept.
+    pub fn save(&mut self) {
+        if !self.is_kept {
+            let _ = std::fs::remove_file(path());
+            return;
+        }
+        if !std::mem::take(&mut self.is_new) {
+            return;
+        }
+        let one = |it: &Used| map([("text", it.text.as_str().into()), ("count", (it.count as usize).into()), ("last", it.last.into()), ("folder", it.folder.as_str().into())]);
+        let all = |of: &BTreeMap<String, Vec<Used>>| Json::Map(of.iter().map(|(host, all)| (host.clone(), Json::List(all.iter().map(one).collect()))).collect());
+        config::write_private(&path(), &map([("commands", all(&self.commands)), ("folders", all(&self.folders))]).write());
+    }
+
+    pub fn used_command(&mut self, host: &str, command: &str, folder: &str) {
+        note(self.commands.entry(String::from(host)).or_default(), command, folder, 200);
+        self.is_new = true;
+    }
+
+    pub fn used_folder(&mut self, host: &str, folder: &str) {
+        note(self.folders.entry(String::from(host)).or_default(), folder, "", 200);
+        self.is_new = true;
+    }
+
+    pub fn star_folder(&mut self, host: &str, folder: &str) {
+        if let Some(it) = self.folders.get_mut(host).and_then(|it| it.iter_mut().find(|it| it.text == folder)) {
+            it.folder = String::from(if it.folder == "*" { "" } else { "*" });
+            self.is_new = true;
+        }
+    }
+
+    pub fn forget(&mut self, host: &str, text: &str) {
+        for all in [self.commands.get_mut(host), self.folders.get_mut(host)].into_iter().flatten() {
+            all.retain(|it| it.text != text);
+        }
+        self.is_new = true;
+    }
+
+    /// The newest commands first.
+    pub fn commands_of(&self, host: &str) -> Vec<Used> {
+        let mut all = self.commands.get(host).cloned().unwrap_or_default();
+        all.sort_by(|a, b| b.last.total_cmp(&a.last));
+        all
+    }
+
+    /// Folders that are used often and that were used just now come first.
+    pub fn folders_of(&self, host: &str) -> Vec<Used> {
+        let now = clock();
+        let points = |it: &Used| it.count as f64 / (1.0 + ((now - it.last) / 86400.0).max(0.0));
+        let mut all = self.folders.get(host).cloned().unwrap_or_default();
+        all.sort_by(|a, b| points(b).total_cmp(&points(a)));
+        all
+    }
+}

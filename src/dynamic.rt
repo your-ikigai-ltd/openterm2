@@ -1,0 +1,271 @@
+//! Dynamic profiles: files with profiles in iTerm2's JSON or as a property list, in `~/.config/openterm2/DynamicProfiles`.
+//! They are read again when they change. Profiles are written in the same way, so they go between the two programs.
+
+use std::rc::Rc;
+
+use crate::config::{self, Profile, Values};
+use crate::json::Json;
+
+pub fn folder() -> String {
+    format!("{}/DynamicProfiles", config::folder())
+}
+
+/// Settings that iTerm2 has with a word or a number, and what they are called here. The third is what yes is, for those
+/// that are a choice here.
+const PLAIN: [(&str, &str); 60] = [
+    ("Command", "command"),
+    ("Working Directory", "folder"),
+    ("Badge Text", "badge"),
+    ("Initial Text", "send_text"),
+    ("Initial URL", "url"),
+    ("Subtitle", "subtitle"),
+    ("Scrollback Lines", "scrollback"),
+    ("Unlimited Scrollback", "unlimited_scrollback"),
+    ("Columns", "columns"),
+    ("Rows", "rows"),
+    ("Terminal Type", "term"),
+    ("Blinking Cursor", "cursor_blink"),
+    ("Mouse Reporting", "mouse_reporting"),
+    ("Silence Bell", "silence_bell"),
+    ("Visual Bell", "visual_bell"),
+    ("Flashing Bell", "visual_bell"),
+    ("BM Growl", "alerts"),
+    ("Show Mark Indicators", "marks"),
+    ("Use Bold Font", "bold_font"),
+    ("Use Italic Font", "italic"),
+    ("Blink Allowed", "blink_text"),
+    ("Use Bright Bold", "bold_bright"),
+    ("Brighten Bold Text", "bold_bright"),
+    ("Use Separate Colors for Light and Dark Mode", "separate_colors"),
+    ("ASCII Ligatures", "ligatures"),
+    ("Ambiguous Double Width", "wide_ambiguous"),
+    ("Draw Powerline Glyphs", "powerline"),
+    ("Smart Cursor Color", "smart_cursor"),
+    ("Only The Default BG Color Uses Transparency", "keep_opaque"),
+    ("Blur", "blur"),
+    ("Background Image Location", "background_image"),
+    ("Show Status Bar", "status_bar"),
+    ("Show Timestamps", "timestamps"),
+    ("Automatically Log", "log"),
+    ("Log Directory", "log_folder"),
+    ("Send Code When Idle", "idle_on"),
+    ("Undo Timeout", "undo_seconds"),
+    ("Archive on Closure", "archive"),
+    ("Archive Directory", "archive_folder"),
+    ("Allow Title Setting", "change_title"),
+    ("Allow Title Reporting", "report_title"),
+    ("Allow Paste Bracketing", "paste_brackets"),
+    ("Disable Window Resizing", "!may_resize"),
+    ("Disable Smcup Rmcup", "no_other_screen"),
+    ("Scrollback With Status Bar", "status_scrollback"),
+    ("Scrollback in Alternate Screen", "other_scrollback"),
+    ("Answerback String", "answerback"),
+    ("Load Shell Integration Automatically", "shell_integration"),
+    ("Movement Keys Scroll Outside Interactive Apps", "page_keys_scroll"),
+    ("Allow Modify Other Keys", "key_reports"),
+    ("Open Password Manager Automatically", "auto_passwords"),
+    ("Prompt Path Click Opens Navigator", "prompt_navigator"),
+    ("Show Offscreen Commandline", "offscreen_command"),
+    ("Custom Window Title", "window_title"),
+    ("Custom Tab Title", "tab_title"),
+    ("Hide After Opening", "hide_opened"),
+    ("Open Toolbelt", "open_toolbelt"),
+    ("Prevent Opening in a Tab", "always_window_profile"),
+    ("Bold Color Enabled", "bold_custom"),
+    ("Shortcut", "shortcut_letter"),
+];
+
+/// Its colours, apart from the 16 numbered ones.
+const COLORS: [(&str, &str); 13] = [
+    ("Background Color", "background"),
+    ("Foreground Color", "foreground"),
+    ("Bold Color", "bold_color"),
+    ("Cursor Color", "cursor"),
+    ("Cursor Text Color", "cursor_text_color"),
+    ("Selection Color", "selection_background"),
+    ("Selected Text Color", "selection_foreground"),
+    ("Link Color", "link_color"),
+    ("Match Background Color", "match_color"),
+    ("Underline Color", "underline_color"),
+    ("Badge Color", "badge_color"),
+    ("Cursor Guide Color", "cursor_guide"),
+    ("Tab Color", "tab_color"),
+];
+
+fn spell_color(json: &Json) -> Option<String> {
+    let part = |name: &str| json.number(&format!("{} Component", name)).map(|it| (it.max(0.0).min(1.0) * 255.0).round() as u32);
+    Some(format!("#{:02x}{:02x}{:02x}", part("Red")?, part("Green")?, part("Blue")?))
+}
+
+/// One setting of a profile as iTerm2 has it, as lines of our settings.
+pub fn property(name: &str, value: &Json) -> Vec<(String, String)> {
+    let one = |name: &str, value: String| vec![(String::from(name), value)];
+    let is_on = value.as_bool().unwrap_or(false);
+    let yes = |on: bool| String::from(if on { "yes" } else { "no" });
+    let plain = |value: &Json| match value {
+        Json::Bool(on) => yes(*on),
+        other => other.plain(),
+    };
+    // With " (Light)" and " (Dark)", there are two of each.
+    let (base, prefix) = match name.strip_suffix(" (Light)") {
+        Some(base) => (base, "light."),
+        None => (name.strip_suffix(" (Dark)").unwrap_or(name), ""),
+    };
+    if let Some(own) = COLORS.iter().find(|it| it.0 == base).map(|it| String::from(it.1)).or(base.strip_prefix("Ansi ").and_then(|it| it.strip_suffix(" Color")).map(|it| format!("color{}", it))) {
+        return spell_color(value).map_or(Vec::new(), |color| one(&format!("{}{}", prefix, own), color));
+    }
+    if let Some((_, own)) = PLAIN.iter().find(|it| it.0 == name) {
+        // Switches are often 0 and 1 in these files.
+        let usual = config::PROFILE.iter().find(|it| it.0 == own.trim_start_matches('!')).map_or("", |it| it.1);
+        let is_switch = matches!(usual, "yes" | "no");
+        return match own.strip_prefix('!') {
+            Some(own) => one(own, yes(!is_on)),
+            None if is_switch => one(own, yes(is_on)),
+            None => one(own, plain(value)),
+        };
+    }
+    match name {
+        "Custom Command" => match value.as_text() {
+            Some("Yes" | "Custom Shell") => one("start", String::from(if value.as_text() == Some("Yes") { "command" } else { "custom" })),
+            Some("Browser") => one("start", String::from("web")),
+            Some("SSH") => one("start", String::from("ssh")),
+            _ => one("start", String::from("login")),
+        },
+        "Custom Directory" => one("start_in", String::from(match value.as_text() {
+            Some("Yes") => "folder",
+            Some("Recycle") => "reuse",
+            Some("Advanced") => "advanced",
+            _ => "home",
+        })),
+        // "Monaco 12"
+        "Normal Font" | "Non Ascii Font" => {
+            let text = value.plain();
+            let (family, size) = text.rsplit_once(' ').unwrap_or((&text, ""));
+            let names = if name == "Normal Font" { ("font", "size") } else { ("other_font", "other_size") };
+            let family = family.trim_end_matches("-Regular").replace('-', " ");
+            vec![(String::from(names.0), family), (String::from(names.1), String::from(size))]
+        }
+        "Transparency" => one("opacity", format!("{:.2}", 1.0 - value.as_number().unwrap_or(0.0).max(0.0).min(0.9))),
+        "Blend" => one("background_blend", format!("{:.0}", value.as_number().unwrap_or(0.5) * 100.0)),
+        "Background Image Mode" => one("background_mode", String::from(["stretch", "tile", "fill", "fit"][(value.as_number().unwrap_or(2.0) as usize).min(3)])),
+        "Cursor Type" => one("cursor_shape", String::from(match value.as_number().unwrap_or(2.0) as i64 {
+            0 => "underline",
+            1 => "bar",
+            _ => "box",
+        })),
+        "Minimum Contrast" => one("contrast", format!("{:.0}", value.as_number().unwrap_or(0.0) * 100.0)),
+        "Cursor Boost" => one("cursor_boost", format!("{:.0}", value.as_number().unwrap_or(0.0) * 100.0)),
+        "Faint Text Alpha" => one("faint", format!("{:.0}", value.as_number().unwrap_or(0.5) * 100.0)),
+        "Horizontal Spacing" => one("column_width", format!("{:.0}", value.as_number().unwrap_or(1.0) * 100.0)),
+        "Vertical Spacing" => one("line_height", format!("{:.0}", value.as_number().unwrap_or(1.0) * 100.0)),
+        "Close Sessions On End" => one("after_end", String::from(match value.as_number().unwrap_or(1.0) as i64 {
+            0 => "keep",
+            2 => "restart",
+            _ => "close",
+        })),
+        "Prompt Before Closing 2" => one("confirm_close", String::from(match value.as_number().unwrap_or(2.0) as i64 {
+            0 => "never",
+            1 => "always",
+            _ => "jobs",
+        })),
+        "Jobs to Ignore" => one("ignored_jobs", value.items().iter().map(|it| it.plain()).collect::<Vec<String>>().join(", ")),
+        "Tags" => one("tags", value.items().iter().map(|it| it.plain()).collect::<Vec<String>>().join(", ")),
+        "Bound Hosts" => one("switch", value.items().iter().map(|it| it.plain()).collect::<Vec<String>>().join(", ")),
+        "Use Transparency" => one("use_opacity", yes(is_on)),
+        "Use Tab Color" => if is_on { Vec::new() } else { one("tab_color", String::new()) },
+        "Window Type" => one("window_style", String::from(match value.as_number().unwrap_or(0.0) as i64 {
+            1 | 5 => "full",
+            2 => "top_wide",
+            3 => "bottom_wide",
+            4 => "left_tall",
+            6 => "right_tall",
+            7 | 10 => "bottom",
+            8 | 9 => "top",
+            12 => "bare",
+            14 => "maximized",
+            _ => "normal",
+        })),
+        "Triggers" => {
+            let read = |(at, it): (usize, &Json)| Some((format!("trigger.{}", at + 1), crate::trigger::Trigger::read(it)?.write().write()));
+            value.items().iter().enumerate().filter_map(read).collect()
+        }
+        "Smart Selection Rules" => {
+            let read = |(at, it): (usize, &Json)| {
+                let precision = ["very_low", "low", "normal", "high", "very_high"].iter().position(|word| *word == it.text("precision")).unwrap_or(2);
+                let rule = crate::trigger::Rule { name: it.text("notes"), regex: it.text("regex"), precision: precision as u32, actions: Vec::new() };
+                (format!("smart.{}", at + 1), rule.write().write())
+            };
+            value.items().iter().enumerate().map(read).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The settings of a profile as iTerm2 has it, by our names. Those with a name of ours are taken as they are.
+pub fn values_of(json: &Json) -> Values {
+    let mut values = Values::default();
+    for (name, value) in json.pairs() {
+        if config::is_of_profile(name) {
+            values.0.insert(name.clone(), match value {
+                Json::Bool(on) => String::from(if *on { "yes" } else { "no" }),
+                other => other.plain(),
+            });
+        }
+        values.0.extend(property(name, value));
+    }
+    values
+}
+
+/// The profiles of all files, in the order of the files' names.
+pub fn profiles(known: &[Rc<Profile>]) -> Vec<(String, Values)> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(folder()).into_iter().flatten().flatten().map(|it| it.path()).filter(|it| it.is_file()).collect();
+    files.sort();
+    let mut found: Vec<(String, Values, String)> = Vec::new();
+    for file in files {
+        let Some(json) = std::fs::read_to_string(&file).ok().and_then(|text| Json::read_any(&text)) else {
+            continue;
+        };
+        let own = json.get("Profiles").map_or(&[][..], |it| it.items());
+        for profile in own {
+            let name = profile.text("Name");
+            if name.is_empty() {
+                continue;
+            }
+            // What it doesn't say comes from its parent, or else from the first profile.
+            let (parent, guid) = (profile.text("Dynamic Profile Parent Name"), profile.text("Dynamic Profile Parent GUID"));
+            let of_dynamic = found.iter().find(|it| !guid.is_empty() && it.2 == guid || !parent.is_empty() && it.0 == parent).map(|it| it.1.clone());
+            let of_known = known.iter().find(|it| it.name == parent).or(known.first()).map(|it| it.values.clone());
+            let mut values = of_dynamic.or(of_known).unwrap_or_default();
+            values.0.remove("name");
+            values.0.retain(|name, _| config::is_of_profile(name) || name.starts_with("bind."));
+            values.0.extend(values_of(profile).0);
+            let tags = values.get("tags").split(',').map(|it| String::from(it.trim())).filter(|it| !it.is_empty() && it != "Dynamic").chain([String::from("Dynamic")]).collect::<Vec<String>>();
+            values.0.insert(String::from("tags"), tags.join(", "));
+            values.0.insert(String::from("dynamic"), file.to_string_lossy().into_owned());
+            found.push((name, values, profile.text("Guid")));
+        }
+    }
+    found.into_iter().map(|it| (it.0, it.1)).collect()
+}
+
+/// A profile as JSON for a file, with its colours as iTerm2 has them, and everything else by our names.
+pub fn write(profile: &Profile) -> Json {
+    let mut pairs = vec![(String::from("Name"), Json::from(profile.name.as_str())), (String::from("Guid"), Json::from(format!("openterm2-{}", profile.name)))];
+    let mut color = |name: &str, color: u32| {
+        let part = |shift: u32| Json::Number((color >> shift & 255) as f64 / 255.0);
+        let parts = vec![("Red Component", part(16)), ("Green Component", part(8)), ("Blue Component", part(0)), ("Alpha Component", Json::Number(1.0)), ("Color Space", Json::from("sRGB"))];
+        pairs.push((String::from(name), Json::Map(parts.into_iter().map(|it| (String::from(it.0), it.1)).collect())));
+    };
+    let colors = profile.colors(true);
+    for index in 0..16 {
+        color(&format!("Ansi {} Color", index), colors.table[index]);
+    }
+    color("Background Color", colors.back);
+    color("Foreground Color", colors.text);
+    color("Cursor Color", colors.cursor);
+    color("Selection Color", colors.selection);
+    for (name, value) in profile.values.0.iter().filter(|it| config::is_of_profile(it.0) && !config::is_color(it.0)) {
+        pairs.push((name.clone(), Json::from(value.as_str())));
+    }
+    Json::Map(vec![(String::from("Profiles"), Json::List(vec![Json::Map(pairs)]))])
+}

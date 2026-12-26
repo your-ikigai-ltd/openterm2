@@ -1,0 +1,157 @@
+//! How the computer is doing, for status bars, and what git says about a folder.
+
+use std::collections::{HashMap, VecDeque};
+
+/// How many moments are remembered.
+const LONG: usize = 60;
+
+#[derive(Default)]
+pub struct Monitor {
+    /// Shares from 0 to 1.
+    pub cpu: VecDeque<f32>,
+    pub memory: VecDeque<f32>,
+    pub battery: VecDeque<f32>,
+    pub is_charging: bool,
+    /// Bytes per second.
+    pub down: VecDeque<f32>,
+    pub up: VecDeque<f32>,
+    pub used_memory: u64,
+    pub total_memory: u64,
+    last_cpu: (u64, u64),
+    last_net: (u64, u64),
+    pub looked: f64,
+    pub git: HashMap<String, Git>,
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Git {
+    pub branch: String,
+    pub is_dirty: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    pub changed: u32,
+    pub added: u32,
+    pub removed: u32,
+    /// "rebase", "merge" and the like.
+    pub state: String,
+    pub files: Vec<String>,
+    pub looked: f64,
+    pub is_asked: bool,
+}
+
+fn keep(all: &mut VecDeque<f32>, value: f32) {
+    all.push_back(value);
+    while all.len() > LONG {
+        all.pop_front();
+    }
+}
+
+fn number_in(path: &str) -> Option<f32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+impl Monitor {
+    pub fn look(&mut self, now: f64) {
+        let passed = (now - self.looked).max(0.1);
+        self.looked = now;
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or(String::new());
+
+        let stat = read("/proc/stat");
+        let numbers: Vec<u64> = stat.lines().next().unwrap_or("").split_whitespace().skip(1).filter_map(|it| it.parse().ok()).collect();
+        let (all, idle) = (numbers.iter().take(8).sum::<u64>(), numbers.get(3).copied().unwrap_or(0) + numbers.get(4).copied().unwrap_or(0));
+        let (total, rest) = (all.saturating_sub(self.last_cpu.0), idle.saturating_sub(self.last_cpu.1));
+        if self.last_cpu.0 > 0 && total > 0 {
+            keep(&mut self.cpu, 1.0 - rest as f32 / total as f32);
+        }
+        self.last_cpu = (all, idle);
+
+        let info = read("/proc/meminfo");
+        let kilobytes = |name: &str| info.lines().find_map(|it| it.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+        let (total, free) = (kilobytes("MemTotal:"), kilobytes("MemAvailable:"));
+        if total > 0 {
+            keep(&mut self.memory, 1.0 - free as f32 / total as f32);
+            (self.used_memory, self.total_memory) = (total.saturating_sub(free) * 1024, total * 1024);
+        }
+
+        let (mut down, mut up) = (0, 0);
+        for line in read("/proc/net/dev").lines().skip(2) {
+            let (name, rest) = line.split_once(':').unwrap_or(("lo", ""));
+            let own: Vec<u64> = rest.split_whitespace().filter_map(|it| it.parse().ok()).collect();
+            if name.trim() != "lo" && own.len() > 8 {
+                down += own[0];
+                up += own[8];
+            }
+        }
+        if self.last_net != (0, 0) {
+            keep(&mut self.down, down.saturating_sub(self.last_net.0) as f32 / passed as f32);
+            keep(&mut self.up, up.saturating_sub(self.last_net.1) as f32 / passed as f32);
+        }
+        self.last_net = (down, up);
+
+        for entry in std::fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten() {
+            let path = entry.path().to_string_lossy().into_owned();
+            if read(&format!("{}/type", path)).trim() == "Battery" && read(&format!("{}/scope", path)).trim() != "Device" {
+                if let Some(share) = number_in(&format!("{}/capacity", path)) {
+                    keep(&mut self.battery, share / 100.0);
+                    self.is_charging = matches!(read(&format!("{}/status", path)).trim(), "Charging" | "Full");
+                }
+            }
+        }
+    }
+}
+
+/// What git is asked, and `read_git` understands the answer.
+pub const ASK_GIT: &str = "GIT_OPTIONAL_LOCKS=0; export GIT_OPTIONAL_LOCKS; d=$(git rev-parse --git-dir 2>/dev/null) || exit 1; \
+    for s in rebase-merge:rebase rebase-apply:rebase MERGE_HEAD:merge CHERRY_PICK_HEAD:cherry-pick REVERT_HEAD:revert BISECT_LOG:bisect; do \
+    [ -e \"$d/${s%%:*}\" ] && echo \"# state ${s#*:}\" && break; done; git status --porcelain=v2 --branch --untracked-files=all 2>/dev/null; \
+    git diff --shortstat HEAD 2>/dev/null";
+
+pub fn read_git(text: &str) -> Git {
+    let mut git = Git::default();
+    let mut commit = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            git.branch = String::from(rest);
+        } else if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            commit = String::from(rest);
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            let mut parts = rest.split_whitespace().filter_map(|it| it.trim_start_matches(['+', '-']).parse::<u32>().ok());
+            (git.ahead, git.behind) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        } else if let Some(rest) = line.strip_prefix("# state ") {
+            git.state = String::from(rest);
+        } else if line.starts_with(['1', '2', '?', 'u']) {
+            git.is_dirty = true;
+            if !line.starts_with('u') {
+                git.changed += 1;
+            }
+            // Before the name there are 1, 8 or 9 fields. A renamed file has its old name after a tab.
+            let skipped = match line.as_bytes()[0] {
+                b'?' => 1,
+                b'1' => 8,
+                b'2' => 9,
+                _ => 10,
+            };
+            let name = line.splitn(skipped + 1, ' ').last().unwrap_or("").split('\t').next().unwrap_or("");
+            git.files.push(String::from(name));
+        } else if line.contains(" changed") {
+            let number = |word: &str| line.split(',').find(|it| it.contains(word)).and_then(|it| it.trim().split(' ').next()?.parse::<u32>().ok()).unwrap_or(0);
+            (git.added, git.removed) = (number("insertion"), number("deletion"));
+        }
+    }
+    if git.branch == "(detached)" {
+        git.branch = commit;
+    }
+    git
+}
+
+/// "1.2 MB".
+pub fn spell_bytes(bytes: f64) -> String {
+    let mut value = bytes;
+    for unit in ["B", "kB", "MB", "GB"] {
+        if value < 999.5 {
+            return if unit == "B" || value >= 99.5 { format!("{:.0} {}", value, unit) } else { format!("{:.1} {}", value, unit) };
+        }
+        value /= 1000.0;
+    }
+    format!("{:.1} TB", value)
+}

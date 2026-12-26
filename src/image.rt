@@ -1,0 +1,702 @@
+//! Reads PNG images, for `imgcat` and for the emoji font, and has what the other formats' readers share. The data comes
+//! from any program, so nothing in it is trusted.
+
+use crate::{bmp, gif, jpeg, webp};
+
+/// 100 megapixels. A small file can claim to be any size.
+const LARGEST: usize = 100_000_000;
+/// How many pixels the frames of one image can have together, which is 256 MB.
+pub const ROOM: usize = 64 << 20;
+
+/// The frames of a moving image, or the only one of a still image.
+pub struct Frames {
+    pub width: usize,
+    pub height: usize,
+    /// How many milliseconds each frame shows, and its premultiplied ARGB pixels. Every frame is a whole picture.
+    pub frames: Vec<(u32, Vec<u32>)>,
+    /// How often they play. 0 is forever.
+    pub loops: u32,
+}
+
+impl Frames {
+    pub fn still(image: (usize, usize, Vec<u32>)) -> Frames {
+        Frames { width: image.0, height: image.1, frames: vec![(0, image.2)], loops: 1 }
+    }
+}
+
+/// Reads any image that openTerm2 knows: PNG, JPEG, GIF, WebP, BMP and ICO. Their first bytes tell which it is.
+pub fn decode_any(data: &[u8]) -> Option<Frames> {
+    match data {
+        [0x89, b'P', b'N', b'G', ..] => decode_moving(data).or_else(|| decode(data).map(Frames::still)),
+        [0xff, 0xd8, ..] => jpeg::decode(data).map(Frames::still),
+        [b'G', b'I', b'F', b'8', ..] => gif::decode(data),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => webp::decode(data),
+        [b'B', b'M', ..] => bmp::decode(data).map(Frames::still),
+        [0, 0, 1 | 2, 0, ..] => bmp::decode_icon(data).map(Frames::still),
+        _ => None,
+    }
+}
+
+/// Whether so many bytes could be an image of this size. Up to 16 megapixels are always fine, since one colour packs well.
+pub fn is_likely(width: usize, height: usize, bytes: usize) -> bool {
+    let most = (16_000_000 + bytes.saturating_mul(1024)).min(LARGEST);
+    width > 0 && height > 0 && width.checked_mul(height).map_or(false, |size| size <= most)
+}
+
+/// The premultiplied ARGB pixel of a colour.
+pub fn pixel(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    let part = |value: u32| (value * a + 127) / 255;
+    a << 24 | part(r) << 16 | part(g) << 8 | part(b)
+}
+
+/// Draws a pixel over another one. Both are premultiplied.
+pub fn over(above: u32, below: u32) -> u32 {
+    let rest = 255 - (above >> 24);
+    if rest == 0 || below == 0 {
+        return above;
+    }
+    // Red and blue are done at once, and so are alpha and green. `x + 1 + (x >> 8) >> 8` is x / 255.
+    let part = |pair: u32| {
+        let sum = (pair & 0xff00ff) * rest + 0x7f007f;
+        ((sum + 0x10001 + ((sum >> 8) & 0xff00ff)) >> 8) & 0xff00ff
+    };
+    let (odd, even) = (part(below >> 8), part(below));
+    // Damaged data can have a colour that is brighter than its alpha allows, which must not spill into the next one.
+    let add = |shift: u32, value: u32| (((above >> shift) & 255) + (value & 255)).min(255) << shift;
+    add(24, odd >> 16) | add(16, even >> 16) | add(8, odd) | add(0, even)
+}
+
+pub fn to_base64(data: &[u8]) -> String {
+    const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for part in data.chunks(3) {
+        let bits = (part[0] as u32) << 16 | (part.get(1).copied().unwrap_or(0) as u32) << 8 | part.get(2).copied().unwrap_or(0) as u32;
+        for at in 0..4 {
+            out.push(if at <= part.len() { SIGNS[(bits >> (18 - 6 * at) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+pub fn from_base64(text: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut count) = (0u32, 0);
+    for byte in text.iter() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => continue,
+        };
+        bits = bits << 6 | value as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            data.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    data
+}
+
+// ---- Deflate ----
+
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+    held: u64,
+    count: u32,
+}
+
+impl<'a> Bits<'a> {
+    fn fill(&mut self) {
+        while self.count <= 48 && self.at < self.data.len() {
+            self.held |= (self.data[self.at] as u64) << self.count;
+            self.at += 1;
+            self.count += 8;
+        }
+    }
+
+    fn take(&mut self, count: u32) -> Option<u32> {
+        if self.count < count {
+            self.fill();
+            if self.count < count {
+                return None;
+            }
+        }
+        let value = (self.held & ((1u64 << count) - 1)) as u32;
+        self.held >>= count;
+        self.count -= count;
+        Some(value)
+    }
+}
+
+/// A Huffman code. For the next 15 bits, `table` has the symbol and the length of its code.
+struct Code {
+    table: Vec<u16>,
+    size: u32,
+}
+
+impl Code {
+    fn new(lengths: &[u8]) -> Option<Code> {
+        let size = lengths.iter().copied().max().unwrap_or(0).max(1) as u32;
+        let mut counts = [0u32; 16];
+        for length in lengths.iter() {
+            counts[*length as usize] += 1;
+        }
+        counts[0] = 0;
+        let mut next = [0u32; 16];
+        let mut code = 0;
+        for length in 1..16 {
+            code = (code + counts[length - 1]) << 1;
+            next[length] = code;
+            if code + counts[length] > 1 << length {
+                return None;
+            }
+        }
+        let mut table = vec![0u16; 1 << size];
+        for (symbol, length) in lengths.iter().enumerate() {
+            let length = *length as u32;
+            if length == 0 {
+                continue;
+            }
+            let code = next[length as usize];
+            next[length as usize] += 1;
+            let mut at = (code.reverse_bits() >> (32 - length)) as usize;
+            while at < table.len() {
+                table[at] = (symbol as u16) << 4 | length as u16;
+                at += 1 << length;
+            }
+        }
+        Some(Code { table, size })
+    }
+
+    fn read(&self, bits: &mut Bits) -> Option<usize> {
+        if bits.count < 15 {
+            bits.fill();
+        }
+        let entry = self.table[(bits.held & ((1 << self.size) - 1)) as usize];
+        let length = (entry & 15) as u32;
+        if length == 0 || length > bits.count {
+            return None;
+        }
+        bits.held >>= length;
+        bits.count -= length;
+        Some((entry >> 4) as usize)
+    }
+}
+
+/// Unpacks zlib data, of which there must be `size` bytes.
+pub fn inflate(data: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut out = inflate_some(data, size)?;
+    if out.len() < size {
+        return None;
+    }
+    out.truncate(size);
+    Some(out)
+}
+
+/// Unpacks zlib data up to its end, or until there are at least `size` bytes.
+pub fn inflate_some(data: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut bits = Bits { data: data.get(2..)?, at: 0, held: 0, count: 0 };
+    let mut out: Vec<u8> = Vec::with_capacity(size.min(data.len().saturating_mul(1100)));
+    loop {
+        let is_last = bits.take(1)? == 1;
+        match bits.take(2)? {
+            0 => {
+                let skip = bits.count % 8;
+                bits.take(skip)?;
+                let length = bits.take(16)?;
+                bits.take(16)?;
+                for _ in 0..length {
+                    out.push(bits.take(8)? as u8);
+                }
+            }
+            1 => {
+                let mut lengths = [8u8; 288];
+                lengths[144..256].fill(9);
+                lengths[256..280].fill(7);
+                inflate_block(&mut bits, &Code::new(&lengths)?, &Code::new(&[5; 30])?, &mut out, size)?;
+            }
+            2 => {
+                let letters = bits.take(5)? as usize + 257;
+                let distances = bits.take(5)? as usize + 1;
+                let count = bits.take(4)? as usize + 4;
+                const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                let mut lengths = [0u8; 19];
+                for place in ORDER[..count].iter() {
+                    lengths[*place] = bits.take(3)? as u8;
+                }
+                let code = Code::new(&lengths)?;
+                let mut lengths: Vec<u8> = Vec::new();
+                while lengths.len() < letters + distances {
+                    let symbol = code.read(&mut bits)?;
+                    let (value, times) = match symbol {
+                        16 => (*lengths.last()?, bits.take(2)? + 3),
+                        17 => (0, bits.take(3)? + 3),
+                        18 => (0, bits.take(7)? + 11),
+                        _ => (symbol as u8, 1),
+                    };
+                    for _ in 0..times {
+                        lengths.push(value);
+                    }
+                }
+                let distance_code = Code::new(&lengths[letters..letters + distances])?;
+                inflate_block(&mut bits, &Code::new(&lengths[..letters])?, &distance_code, &mut out, size)?;
+            }
+            _ => return None,
+        }
+        if out.len() >= size || is_last {
+            return Some(out);
+        }
+    }
+}
+
+fn inflate_block(bits: &mut Bits, letters: &Code, distances: &Code, out: &mut Vec<u8>, size: usize) -> Option<()> {
+    const LENGTHS: [(u16, u8); 29] = [
+        (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2),
+        (23, 2), (27, 2), (31, 2), (35, 3), (43, 3), (51, 3), (59, 3), (67, 4), (83, 4), (99, 4), (115, 4), (131, 5),
+        (163, 5), (195, 5), (227, 5), (258, 0),
+    ];
+    // There is at most one block's worth more than `size`, since it is checked for each symbol.
+    while out.len() <= size {
+        let symbol = letters.read(bits)?;
+        if symbol < 256 {
+            out.push(symbol as u8);
+            continue;
+        }
+        if symbol == 256 {
+            return Some(());
+        }
+        let (base, extra) = *LENGTHS.get(symbol - 257)?;
+        let length = base as usize + bits.take(extra as u32)? as usize;
+        let symbol = distances.read(bits)?;
+        if symbol > 29 {
+            return None;
+        }
+        let extra = (symbol as u32 / 2).saturating_sub(1);
+        let base = if symbol < 4 { symbol } else { (2 + symbol % 2) << extra };
+        let distance = base + bits.take(extra)? as usize + 1;
+        let start = out.len().checked_sub(distance)?;
+        for index in 0..length {
+            out.push(out[start + index]);
+        }
+    }
+    Some(())
+}
+
+// ---- PNG ----
+
+fn u32_at(data: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// Calls `each` with a PNG's chunks, until it returns false or the last one.
+fn chunks<'a>(data: &'a [u8], each: &mut dyn FnMut(&[u8], &'a [u8]) -> bool) -> Option<()> {
+    let mut rest = data.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    while rest.len() >= 12 {
+        let length = u32_at(rest, 0)?;
+        let kind = &rest[4..8];
+        let Some(body) = rest.get(8..length.checked_add(8)?) else {
+            break;
+        };
+        if kind == b"IEND" || !each(kind, body) {
+            break;
+        }
+        rest = rest.get(length + 12..).unwrap_or(&[]);
+    }
+    Some(())
+}
+
+/// What a PNG says about all of its pixels.
+struct Head<'a> {
+    width: usize,
+    height: usize,
+    depth: usize,
+    kind: u8,
+    channels: usize,
+    is_laced: bool,
+    palette: &'a [u8],
+    clear: &'a [u8],
+}
+
+impl<'a> Head<'a> {
+    fn read(header: &[u8], palette: &'a [u8], clear: &'a [u8]) -> Option<Head<'a>> {
+        if header.len() < 13 {
+            return None;
+        }
+        let (width, height) = (u32_at(header, 0)?, u32_at(header, 4)?);
+        let (depth, kind, is_laced) = (header[8] as usize, header[9], header[12] != 0);
+        if width == 0 || height == 0 || width.checked_mul(height)? > LARGEST {
+            return None;
+        }
+        let channels = match (kind, depth) {
+            (0, 1 | 2 | 4 | 8 | 16) | (3, 1 | 2 | 4 | 8) => 1,
+            (2, 8 | 16) => 3,
+            (4, 8 | 16) => 2,
+            (6, 8 | 16) => 4,
+            _ => return None,
+        };
+        Some(Head { width, height, depth, kind, channels, is_laced, palette, clear })
+    }
+}
+
+/// Width, height and premultiplied ARGB pixels.
+pub fn decode(data: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    let (mut header, mut palette, mut clear): (&[u8], &[u8], &[u8]) = (&[], &[], &[]);
+    let mut packed = Vec::new();
+    chunks(data, &mut |kind, body| {
+        match kind {
+            b"IHDR" => header = body,
+            b"PLTE" => palette = body,
+            b"tRNS" => clear = body,
+            b"IDAT" => packed.extend_from_slice(body),
+            _ => {}
+        }
+        true
+    })?;
+    let head = Head::read(header, palette, clear)?;
+    let pixels = unpack(&head, head.width, head.height, &packed)?;
+    Some((head.width, head.height, pixels))
+}
+
+/// Where a frame of an APNG goes, and how: its size, its place, its time, what comes after it, and whether it is blended.
+struct Turn {
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    time: u32,
+    after: u8,
+    is_blended: bool,
+    packed: Vec<u8>,
+}
+
+/// The frames of an APNG, if it is one.
+fn decode_moving(data: &[u8]) -> Option<Frames> {
+    let (mut header, mut palette, mut clear): (&[u8], &[u8], &[u8]) = (&[], &[], &[]);
+    let mut loops = None;
+    let mut turns: Vec<Turn> = Vec::new();
+    chunks(data, &mut |kind, body| {
+        match kind {
+            b"IHDR" => header = body,
+            b"PLTE" => palette = body,
+            b"tRNS" => clear = body,
+            b"acTL" => loops = u32_at(body, 4),
+            b"fcTL" if body.len() >= 26 => {
+                let number = |at: usize| u32_at(body, at).unwrap_or(0);
+                let half = |at: usize| (body[at] as u32) << 8 | body[at + 1] as u32;
+                let whole = if half(22) == 0 { 100 } else { half(22) };
+                let (width, height, x, y) = (number(4), number(8), number(12), number(16));
+                let (time, after, is_blended) = (half(20) * 1000 / whole, body[24], body[25] == 1);
+                turns.push(Turn { width, height, x, y, time, after, is_blended, packed: Vec::new() });
+            }
+            // An image before the first frame isn't part of the animation.
+            b"IDAT" | b"fdAT" => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.packed.extend_from_slice(if kind == b"IDAT" { body } else { body.get(4..).unwrap_or(&[]) });
+                }
+            }
+            // Without this it isn't an animation, and it comes before the pixels.
+            _ => {}
+        }
+        !(kind == b"IDAT" && loops.is_none())
+    })?;
+    let head = Head::read(header, palette, clear)?;
+    let (width, height) = (head.width, head.height);
+    let mut result = Frames { width, height, frames: Vec::new(), loops: loops? as u32 };
+    let mut canvas = vec![0u32; if is_likely(width, height, data.len()) { width * height } else { return None }];
+    for (number, turn) in turns.iter().enumerate() {
+        let is_inside = turn.x.checked_add(turn.width)? <= width && turn.y.checked_add(turn.height)? <= height;
+        if !is_inside || turn.width == 0 || turn.height == 0 || (number > 0 && (number + 1) * width * height > ROOM) {
+            break;
+        }
+        let Some(pixels) = unpack(&head, turn.width, turn.height, &turn.packed) else {
+            break;
+        };
+        let before = if turn.after == 2 { canvas.clone() } else { Vec::new() };
+        for (row, line) in pixels.chunks_exact(turn.width).enumerate() {
+            let start = (turn.y + row) * width + turn.x;
+            for (to, from) in canvas[start..start + turn.width].iter_mut().zip(line.iter()) {
+                *to = if turn.is_blended { over(*from, *to) } else { *from };
+            }
+        }
+        result.frames.push((turn.time, canvas.clone()));
+        match turn.after {
+            1 => clear_area(&mut canvas, width, turn.x, turn.y, turn.width, turn.height),
+            2 => canvas = before,
+            _ => {}
+        }
+    }
+    if result.frames.is_empty() { None } else { Some(result) }
+}
+
+/// Makes a part of a picture clear again. The part has to be inside of it.
+pub fn clear_area(canvas: &mut [u32], width: usize, x: usize, y: usize, wide: usize, tall: usize) {
+    for row in y..y + tall {
+        canvas[row * width + x..row * width + x + wide].fill(0);
+    }
+}
+
+/// The pixels of an image, or of one frame, of this size.
+fn unpack(head: &Head, width: usize, height: usize, packed: &[u8]) -> Option<Vec<u32>> {
+    let (depth, kind, channels) = (head.depth, head.kind, head.channels);
+    let (palette, clear) = (head.palette, head.clear);
+
+    // An interlaced image is seven smaller ones: where each starts, and its steps.
+    const LACES: [(usize, usize, usize, usize); 7] =
+        [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+    let whole = [(0, 0, 1, 1)];
+    let passes: &[(usize, usize, usize, usize)] = if head.is_laced { &LACES } else { &whole };
+    let size_of = |pass: &(usize, usize, usize, usize)| -> (usize, usize) {
+        let wide = width.saturating_sub(pass.0).div_ceil(pass.2);
+        (wide, if wide == 0 { 0 } else { height.saturating_sub(pass.1).div_ceil(pass.3) })
+    };
+    let stride = |wide: usize| -> usize { (wide * channels * depth).div_ceil(8) };
+    let size: usize = passes.iter().map(|pass| size_of(pass)).map(|(wide, tall)| (stride(wide) + 1) * tall).sum();
+    let mut raw = inflate(packed, size)?;
+
+    let mut pixels = vec![0u32; width * height];
+    let step = (channels * depth).div_ceil(8);
+    let mut start = 0;
+    for pass in passes.iter() {
+        let (wide, tall) = size_of(pass);
+        let line = stride(wide);
+        for row in 0..tall {
+            let at = start + row * (line + 1);
+            unfilter(&mut raw, at, line, step, row > 0)?;
+            let bytes = &raw[at + 1..at + 1 + line];
+            for column in 0..wide {
+                let sample = |channel: usize| -> u32 {
+                    let index = column * channels + channel;
+                    match depth {
+                        8 => bytes[index] as u32,
+                        16 => bytes[index * 2] as u32,
+                        _ => {
+                            let shift = 8 - depth - index * depth % 8;
+                            (bytes[index * depth / 8] as u32 >> shift) & ((1 << depth) - 1)
+                        }
+                    }
+                };
+                let (r, g, b, a) = match kind {
+                    3 => {
+                        let index = sample(0) as usize;
+                        let part = |channel: usize| palette.get(index * 3 + channel).copied().unwrap_or(0) as u32;
+                        (part(0), part(1), part(2), clear.get(index).copied().unwrap_or(255) as u32)
+                    }
+                    0 | 4 => {
+                        let gray = if depth < 8 { sample(0) * 255 / ((1 << depth) - 1) } else { sample(0) };
+                        let alpha = if kind == 4 { sample(1) } else { matches_clear(clear, &[sample(0)], depth) };
+                        (gray, gray, gray, alpha)
+                    }
+                    _ => {
+                        let (r, g, b) = (sample(0), sample(1), sample(2));
+                        (r, g, b, if kind == 6 { sample(3) } else { matches_clear(clear, &[r, g, b], depth) })
+                    }
+                };
+                pixels[(pass.1 + row * pass.3) * width + pass.0 + column * pass.2] = pixel(r, g, b, a);
+            }
+        }
+        start += (line + 1) * tall;
+    }
+    Some(pixels)
+}
+
+/// Images without alpha can name one colour that is clear. 16-bit ones are compared by their upper halves.
+fn matches_clear(clear: &[u8], color: &[u32], depth: usize) -> u32 {
+    if clear.len() < color.len() * 2 {
+        return 255;
+    }
+    let same = color.iter().enumerate().all(|(index, value)| clear[index * 2 + (depth != 16) as usize] as u32 == *value);
+    if same { 0 } else { 255 }
+}
+
+fn unfilter(raw: &mut [u8], at: usize, line: usize, step: usize, has_above: bool) -> Option<()> {
+    let kind = raw[at];
+    for index in 0..line {
+        let place = at + 1 + index;
+        let left = if index >= step { raw[place - step] } else { 0 };
+        let above = if has_above { raw[place - line - 1] } else { 0 };
+        let corner = if has_above && index >= step { raw[place - line - 1 - step] } else { 0 };
+        let guess = match kind {
+            0 => return Some(()),
+            1 => left,
+            2 => above,
+            3 => ((left as u32 + above as u32) / 2) as u8,
+            4 => {
+                let (a, b, c) = (left as i32, above as i32, corner as i32);
+                let p = a + b - c;
+                let (da, db, dc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+                if da <= db && da <= dc { left } else if db <= dc { above } else { corner }
+            }
+            _ => return None,
+        };
+        raw[place] = raw[place].wrapping_add(guess);
+    }
+    Some(())
+}
+
+/// Each new pixel is the mean of what it covers. When making an image larger, that is its nearest pixel.
+pub fn scale(pixels: &[u32], width: usize, height: usize, wide: usize, tall: usize) -> Vec<u32> {
+    if (width, height) == (wide, tall) {
+        return pixels.to_vec();
+    }
+    let mut out = Vec::with_capacity(wide * tall);
+    for row in 0..tall {
+        let top = row * height / tall;
+        let bottom = ((row + 1) * height / tall).max(top + 1);
+        for column in 0..wide {
+            let left = column * width / wide;
+            let right = ((column + 1) * width / wide).max(left + 1);
+            let mut sums = [0u64; 4];
+            for y in top..bottom {
+                for pixel in pixels[y * width + left..y * width + right].iter() {
+                    for (index, sum) in sums.iter_mut().enumerate() {
+                        *sum += ((pixel >> (index * 8)) & 255) as u64;
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as u64;
+            let part = |index: usize| (((sums[index] + count / 2) / count) as u32) << (index * 8);
+            out.push(part(0) | part(1) | part(2) | part(3));
+        }
+    }
+    out
+}
+
+/// A picture as a PNG file. The pixels are premultiplied, as everywhere here.
+pub fn encode_png(width: usize, height: usize, pixels: &[u32]) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::with_capacity((width * 4 + 1) * height);
+    for y in 0..height {
+        // Each byte less the one of the pixel on its left, since that is often zero.
+        raw.push(1);
+        let mut before = [0u8; 4];
+        for x in 0..width {
+            let pixel = pixels.get(y * width + x).copied().unwrap_or(0);
+            let alpha = pixel >> 24;
+            let part = |shift: u32| if alpha == 0 { 0 } else { (((pixel >> shift & 255) * 255 + alpha / 2) / alpha).min(255) as u8 };
+            let own = [part(16), part(8), part(0), alpha as u8];
+            for at in 0..4 {
+                raw.push(own[at].wrapping_sub(before[at]));
+            }
+            before = own;
+        }
+    }
+    let mut out = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+    let mut chunk = |name: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        let sum = crc(&out[start..]);
+        out.extend_from_slice(&sum.to_be_bytes());
+    };
+    let mut head = Vec::new();
+    head.extend_from_slice(&(width as u32).to_be_bytes());
+    head.extend_from_slice(&(height as u32).to_be_bytes());
+    head.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &head);
+    chunk(b"IDAT", &deflate(&raw));
+    chunk(b"IEND", &[]);
+    out
+}
+
+fn crc(data: &[u8]) -> u32 {
+    let mut sum = !0u32;
+    for byte in data.iter() {
+        sum ^= *byte as u32;
+        for _ in 0..8 {
+            sum = if sum & 1 != 0 { sum >> 1 ^ 0xedb88320 } else { sum >> 1 };
+        }
+    }
+    !sum
+}
+
+/// Packs data with the fixed codes and repeats, which is quick and good enough for screens.
+pub fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = vec![0x78, 0x9c];
+    let (mut bits, mut count) = (0u64, 0u32);
+    let mut put = |out: &mut Vec<u8>, value: u32, size: u32| {
+        bits |= (value as u64) << count;
+        count += size;
+        while count >= 8 {
+            out.push(bits as u8);
+            bits >>= 8;
+            count -= 8;
+        }
+    };
+    let turned = |value: u32, size: u32| value.reverse_bits() >> (32 - size);
+    let letter = |code: u32| -> (u32, u32) {
+        match code {
+            0..=143 => (turned(0x30 + code, 8), 8),
+            144..=255 => (turned(0x190 + code - 144, 9), 9),
+            256..=279 => (turned(code - 256, 7), 7),
+            _ => (turned(0xc0 + code - 280, 8), 8),
+        }
+    };
+    put(&mut out, 3, 3);
+    let mut last = vec![usize::MAX; 1 << 15];
+    let mut at = 0;
+    while at < data.len() {
+        let mut size = 0;
+        let mut away = 0;
+        if at + 4 <= data.len() {
+            let key = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+            let slot = (key.wrapping_mul(2654435761) >> 17) as usize;
+            let before = last[slot];
+            last[slot] = at;
+            if before != usize::MAX && at - before <= 32768 {
+                size = data[at..].iter().zip(data[before..].iter()).take(258).take_while(|it| it.0 == it.1).count();
+                away = at - before;
+            }
+        }
+        if size < 4 {
+            let (code, length) = letter(data[at] as u32);
+            put(&mut out, code, length);
+            at += 1;
+            continue;
+        }
+        // How long, and then how far back, each as a code and some more bits.
+        let (mut code, mut base, mut more) = (257, 3, 0);
+        while code < 285 {
+            let next = base + (1 << more);
+            if size < next {
+                break;
+            }
+            code += 1;
+            base = next;
+            if code >= 265 && (code - 261) % 4 == 0 {
+                more = (code - 261) / 4;
+            }
+        }
+        if size == 258 {
+            (code, base, more) = (285, 258, 0);
+        }
+        let (bits_of, length) = letter(code);
+        put(&mut out, bits_of, length);
+        put(&mut out, (size - base) as u32, more);
+        let (mut code, mut base, mut more) = (0u32, 1usize, 0u32);
+        while code < 29 && away >= base + (1 << more) {
+            base += 1 << more;
+            code += 1;
+            if code >= 4 && code % 2 == 0 {
+                more = code / 2 - 1;
+            }
+        }
+        put(&mut out, turned(code, 5), 5);
+        put(&mut out, (away - base) as u32, more);
+        at += size;
+    }
+    let (code, length) = letter(256);
+    put(&mut out, code, length);
+    put(&mut out, 0, 7);
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in data.iter() {
+        a = (a + *byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    out
+}

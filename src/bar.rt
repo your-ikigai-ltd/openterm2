@@ -1,0 +1,515 @@
+//! The status bar of a session: its components, how they share the room, and the window to configure them.
+
+use crate::actions::Deed;
+use crate::app::{App, Area, Hit, folder_of, short_folder, spell_date};
+use crate::boards::Board;
+use crate::draw;
+use crate::json::{Json, map};
+use crate::menus::{MenuItem, line};
+use crate::monitor::spell_bytes;
+use crate::paint::Picture;
+use crate::session::clock;
+use crate::ui::{Page, Row, pairs};
+use crate::vars::{About, Scope, host_name};
+
+/// Kinds of components: their names, their labels, and what they need.
+pub const COMPONENTS: [(&str, &str, &str); 24] = [
+    ("battery", "Battery Level", ""),
+    ("cpu", "CPU Utilization", ""),
+    ("memory", "Memory Utilization", ""),
+    ("network", "Network Throughput", ""),
+    ("folder", "Current Directory", ""),
+    ("host", "Host Name", ""),
+    ("user", "User Name", ""),
+    ("job", "Job Name", ""),
+    ("git", "git state", ""),
+    ("clock", "Clock", "Date format, like %m-%d %H:%M"),
+    ("action", "Custom Action", "An action, as in key bindings"),
+    ("progress", "Progress Indicator", ""),
+    ("composer", "Composer", ""),
+    ("search", "Search Tool", ""),
+    ("filter", "Filter", ""),
+    ("actions", "Actions Menu", ""),
+    ("snippets", "Snippets Menu", ""),
+    ("triggers", "Triggers", ""),
+    ("empty", "Empty Space", ""),
+    ("fixed", "Fixed-size Spacer", "Width"),
+    ("spring", "Spring", ""),
+    ("text", "Interpolated String", "\\(user.name) and so on"),
+    ("function", "Call Script Function", "function(argument: \"value\")"),
+    ("status", "Session Status", ""),
+];
+
+/// What a component shows now.
+#[derive(Default)]
+struct Shown {
+    icon: &'static str,
+    text: String,
+    /// Values from 0 to 1, and whether the second line of them is for the other direction.
+    graph: Vec<Vec<f32>>,
+    color: Option<u32>,
+    share: Option<f32>,
+    is_button: bool,
+}
+
+fn label_of(kind: &str) -> &'static str {
+    COMPONENTS.iter().find(|it| it.0 == kind).map_or("", |it| it.1)
+}
+
+/// The components of a profile, from its settings.
+pub fn components(text: &str) -> Vec<Json> {
+    match Json::read(text) {
+        Some(Json::List(all)) => all,
+        _ => ["cpu", "memory", "spring", "folder", "git", "clock"].iter().map(|it| map([("kind", (*it).into())])).collect(),
+    }
+}
+
+impl App {
+    /// Draws a session's status bar. Returns what is where in it, too.
+    pub fn status_bar(&mut self, id: u64, area: Area, scale: f32) -> (Picture, Vec<(Area, Hit)>) {
+        let mut picture = Picture::new(area.width.max(1) as usize, area.height.max(1) as usize);
+        let Some(profile) = self.sessions.get(&id).map(|it| it.profile.clone()) else {
+            return (picture, Vec::new());
+        };
+        let style = Json::read(profile.values.get("status_style")).unwrap_or(Json::Map(Vec::new()));
+        let color = |json: &Json, name: &str| crate::parser::parse_color(&json.text(name));
+        let palette = self.window_of(id).map_or(self.palette, |index| self.bar_palette(index));
+        let ground = color(&style, "back").unwrap_or(palette.title_bar | 0xff000000);
+        let own_text = color(&style, "text").unwrap_or(palette.text);
+        picture.fill(0, 0, area.width, area.height, ground);
+        let (wide, tall) = (area.width as f32 / scale, area.height as f32 / scale);
+        let mut all: Vec<(usize, Json, Shown)> = Vec::new();
+        for (at, json) in components(profile.values.get("status_components")).into_iter().enumerate() {
+            let shown = self.component(id, &json);
+            all.push((at, json, shown));
+        }
+        // What has nothing to say takes no room.
+        all.retain(|(_, json, shown)| {
+            let kind = json.text("kind");
+            !shown.text.is_empty() || !shown.graph.is_empty() || shown.is_button || matches!(kind.as_str(), "empty" | "fixed" | "spring")
+        });
+        let is_tight = style.text("layout") == "tight" || all.iter().any(|it| it.1.text("kind") == "spring");
+        let size = style.number("size").unwrap_or(11.5).max(7.0).min(18.0) as f32;
+        let natural = |json: &Json, shown: &Shown, label: &draw::Label| -> f32 {
+            let kind = json.text("kind");
+            let own = match kind.as_str() {
+                "fixed" => json.text("with").parse::<f32>().unwrap_or(10.0),
+                "spring" | "empty" => 0.0,
+                _ => label.width(&shown.text, size) + if shown.icon.is_empty() { 0.0 } else { 17.0 } + if shown.graph.is_empty() { 0.0 } else { 42.0 } + if shown.share.is_some() { 60.0 } else { 0.0 } + 16.0,
+            };
+            own.max(json.number("least").unwrap_or(0.0) as f32).min(json.number("most").unwrap_or(1e6) as f32)
+        };
+        // Those that matter least go first if there isn't enough room.
+        let priority = |json: &Json| json.number("priority").unwrap_or(5.0);
+        let squeezed = |json: &Json, width: f32| if matches!(json.text("kind").as_str(), "folder" | "text" | "job" | "git") { width.min(70.0) } else { width };
+        while all.len() > 1 && all.iter().map(|it| squeezed(&it.1, natural(&it.1, &it.2, &self.label))).sum::<f32>() > wide - 8.0 {
+            let mut lowest = 0;
+            for at in 1..all.len() {
+                if priority(&all[at].1) < priority(&all[lowest].1) {
+                    lowest = at;
+                }
+            }
+            // At equal priority it is the last one, since the first ones are usually the more important.
+            let least = priority(&all[lowest].1);
+            let last = (0..all.len()).rev().find(|it| priority(&all[*it].1) == least).unwrap_or(lowest);
+            all.remove(last);
+        }
+        let widths: Vec<f32> = if is_tight {
+            let mut own: Vec<f32> = all.iter().map(|it| natural(&it.1, &it.2, &self.label)).collect();
+            let rest = wide - 8.0 - own.iter().sum::<f32>();
+            let springs = all.iter().filter(|it| it.1.text("kind") == "spring").count();
+            if rest > 0.0 && springs > 0 {
+                own.iter_mut().zip(all.iter()).filter(|it| it.1.1.text("kind") == "spring").for_each(|it| *it.0 += rest / springs as f32);
+            } else if rest < 0.0 {
+                let soft: f32 = own.iter().zip(all.iter()).map(|it| *it.0 - squeezed(&it.1.1, *it.0)).sum();
+                own.iter_mut().zip(all.iter()).for_each(|it| *it.0 -= (*it.0 - squeezed(&it.1.1, *it.0)) * (-rest / soft.max(1.0)).min(1.0));
+            }
+            own
+        } else {
+            // Everything has its fixed share, so that nothing jumps when a value changes.
+            let share = |json: &Json| json.number("share").unwrap_or(1.0).max(0.1) as f32;
+            let total: f32 = all.iter().map(|it| share(&it.1)).sum();
+            all.iter().map(|it| (wide - 8.0) * share(&it.1) / total.max(0.1)).collect()
+        };
+        let mut hits = vec![(area, Hit::Nothing)];
+        let middle = tall / 2.0;
+        let mut x = 4.0;
+        let separator = color(&style, "line").unwrap_or(palette.line);
+        for ((at, json, shown), width) in all.iter().zip(widths) {
+            let kind = json.text("kind");
+            let place = Area { x: area.x + (x * scale) as i32, width: (width * scale) as i32, ..area };
+            if let Some(back) = color(json, "back") {
+                picture.fill((x * scale) as i32, 0, (width * scale) as i32, area.height, back);
+            }
+            let text_color = color(json, "color").or(shown.color).unwrap_or(own_text);
+            let mut left = x + 8.0;
+            let end = x + width - 6.0;
+            if shown.is_button {
+                picture.round((x + 2.0) * scale, 2.5 * scale, (width - 4.0) * scale, (tall - 5.0) * scale, [5.0 * scale; 4], palette.control_line);
+            }
+            if !shown.icon.is_empty() && end - left > 14.0 {
+                let side = (13.0 * scale).round();
+                let icon = crate::icons::draw(shown.icon, side as usize, text_color | 0xff000000);
+                draw::put(&mut picture, &icon, (left * scale) as i32, ((middle - 6.5) * scale) as i32);
+                left += 17.0;
+            }
+            if !shown.graph.is_empty() && end - left > 40.0 {
+                let (graph_wide, graph_tall) = (36.0, tall - 8.0);
+                picture.fill((left * scale) as i32, (4.0 * scale) as i32, (graph_wide * scale) as i32, (graph_tall * scale) as i32, palette.line);
+                for (line, values) in shown.graph.iter().enumerate() {
+                    let step = graph_wide / 30.0;
+                    let from = values.len().saturating_sub(30);
+                    for (index, value) in values[from..].iter().enumerate() {
+                        let height = (value.max(0.0).min(1.0) * graph_tall).max(0.5);
+                        let at = left + graph_wide - (values.len() - from - index) as f32 * step;
+                        let bar = if line == 0 { palette.accent } else { 0xffff9500 };
+                        picture.fill((at * scale) as i32, ((4.0 + graph_tall - height) * scale) as i32, (step * scale).ceil() as i32, (height * scale).ceil() as i32, bar & 0xffffff | 0xcc000000);
+                    }
+                }
+                left += graph_wide + 6.0;
+            }
+            if let Some(share) = shown.share {
+                let bar = (end - left).min(56.0).max(4.0);
+                picture.round(left * scale, (middle - 2.5) * scale, bar * scale, 5.0 * scale, [2.5 * scale; 4], palette.control_line);
+                picture.round(left * scale, (middle - 2.5) * scale, bar * share * scale, 5.0 * scale, [2.5 * scale; 4], palette.accent);
+                left += bar + 6.0;
+            }
+            let text = self.label.shorten(&shown.text, size, (end - left).max(0.0));
+            self.label.draw(&mut picture, &text, size, scale, left, middle + size * 0.36, text_color);
+            if !matches!(kind.as_str(), "spring" | "empty" | "fixed") {
+                hits.push((place, Hit::Status(id, *at)));
+            }
+            x += width;
+            let is_last = x > wide - 10.0;
+            if !is_last && !style.is_on("bare") && !matches!(kind.as_str(), "spring" | "empty" | "fixed") {
+                picture.fill((x * scale) as i32, (5.0 * scale) as i32, (scale.round() as i32).max(1), ((tall - 10.0) * scale) as i32, separator);
+            }
+        }
+        if !style.is_on("borderless") {
+            let thin = (scale.round() as i32).max(1);
+            let y = if self.config.values.get("status_bar_place") == "bottom" { 0 } else { area.height - thin };
+            picture.fill(0, y, area.width, thin, palette.line);
+        }
+        (picture, hits)
+    }
+
+    fn component(&mut self, id: u64, json: &Json) -> Shown {
+        let kind = json.text("kind");
+        let with = json.text("with");
+        let last = |all: &std::collections::VecDeque<f32>| all.back().copied().unwrap_or(0.0);
+        let values = |all: &std::collections::VecDeque<f32>| all.iter().copied().collect::<Vec<f32>>();
+        let percent = |share: f32| format!("{:.0}%", share * 100.0);
+        let Some(session) = self.sessions.get(&id) else {
+            return Shown::default();
+        };
+        let plain = |icon: &'static str, text: String| Shown { icon, text, ..Shown::default() };
+        let button = |icon: &'static str, text: &str| Shown { icon, text: String::from(text), is_button: true, ..Shown::default() };
+        match kind.as_str() {
+            "cpu" => Shown { icon: "chip", text: percent(last(&self.monitor.cpu)), graph: vec![values(&self.monitor.cpu)], ..Shown::default() },
+            "memory" => Shown { icon: "memory", text: spell_bytes(self.monitor.used_memory as f64), graph: vec![values(&self.monitor.memory)], ..Shown::default() },
+            "battery" if self.monitor.battery.is_empty() => Shown::default(),
+            "battery" => Shown { icon: if self.monitor.is_charging { "charging" } else { "battery" }, text: percent(last(&self.monitor.battery)), graph: vec![values(&self.monitor.battery)], ..Shown::default() },
+            "network" => {
+                let most = self.monitor.down.iter().chain(self.monitor.up.iter()).copied().fold(1000.0, f32::max);
+                let scaled = |all: &std::collections::VecDeque<f32>| all.iter().map(|it| it / most).collect::<Vec<f32>>();
+                Shown { icon: "network", text: format!("↓{}/s ↑{}/s", spell_bytes(last(&self.monitor.down) as f64), spell_bytes(last(&self.monitor.up) as f64)), graph: vec![scaled(&self.monitor.down), scaled(&self.monitor.up)], ..Shown::default() }
+            }
+            "folder" => plain("folder", short_folder(&folder_of(session))),
+            "host" => plain("host", if session.host.is_empty() { host_name() } else { session.host.clone() }),
+            "user" => plain("user", if session.user.is_empty() { std::env::var("USER").unwrap_or(String::new()) } else { session.user.clone() }),
+            "job" => plain("job", if session.ancestors.len() > 2 { session.ancestors.iter().rev().skip(1).cloned().collect::<Vec<String>>().join(" › ") } else { session.job.clone() }),
+            "clock" => plain("clock", spell_date(clock(), if with.is_empty() { "%-m-%d %H:%M" } else { &with })),
+            "status" => {
+                let status = session.shown_status().unwrap_or_default();
+                Shown { text: status.text, color: Some(status.dot).filter(|it| *it != 0), icon: "dot", ..Shown::default() }
+            }
+            "progress" => match session.progress {
+                Some(progress) => Shown { icon: "progress", text: progress.share.map_or(String::from("…"), |it| format!("{}%", it)), share: progress.share.map(|it| it as f32 / 100.0), ..Shown::default() },
+                None => Shown::default(),
+            },
+            "git" => {
+                if session.is_remote() {
+                    // What the shell on the other side has told us.
+                    let get = |name: &str| session.vars.get(name).map_or(String::new(), |it| it.plain());
+                    let dirty = if matches!(get("gitDirty").as_str(), "dirty" | "1" | "true") { " •" } else { "" };
+                    let branch = get("gitBranch");
+                    return if branch.is_empty() { Shown::default() } else { plain("branch", format!("{}{}", branch, dirty)) };
+                }
+                let folder = folder_of(session);
+                let every = with.parse::<f64>().unwrap_or(2.0).max(1.0);
+                self.look_at_git(&folder, every);
+                let Some(git) = self.monitor.git.get(&folder).filter(|it| !it.branch.is_empty()) else {
+                    return Shown::default();
+                };
+                let mut text = git.branch.chars().take(40).collect::<String>();
+                if !git.state.is_empty() {
+                    text = format!("{} ({})", text, git.state);
+                }
+                if git.is_dirty {
+                    text.push_str(" •");
+                }
+                if git.ahead > 0 {
+                    text.push_str(&format!(" ↑{}", git.ahead));
+                }
+                if git.behind > 0 {
+                    text.push_str(&format!(" ↓{}", git.behind));
+                }
+                if json.is_on("lines") && git.added + git.removed > 0 {
+                    text.push_str(&format!(" +{} −{}", git.added, git.removed));
+                }
+                plain("branch", text)
+            }
+            "text" => {
+                let template = crate::expr::Template::new(&with);
+                let text = template.text(&mut Scope { app: self, about: About::Session(id), extra: Vec::new(), may_act: false }, crate::expr::Missing::Told);
+                plain("", text)
+            }
+            "function" => button("", &if json.text("title").is_empty() { with.split('(').next().unwrap_or("").to_string() } else { json.text("title") }),
+            "action" => button("", &if json.text("title").is_empty() { Deed::read(&with).label() } else { json.text("title") }),
+            "composer" => button("pencil", "Composer"),
+            "search" => button("search", "Search"),
+            "filter" => button("filter", if session.lens.is_some() { "Filtering" } else { "Filter" }),
+            "actions" => button("", "Actions ▾"),
+            "snippets" => button("", "Snippets ▾"),
+            "triggers" => button("", "Triggers ▾"),
+            other => match self.scripts.component(id, other).map(|(text, has_icon)| {
+                // How many new things there are stands behind what it shows.
+                let count = self.unread.iter().find(|it| it.0 == other && (it.1 == id || it.1 == 0)).map_or(0, |it| it.2);
+                (if count > 0 { format!("{} ({})", text, count) } else { text }, has_icon)
+            }) {
+                Some((text, icon)) => Shown { text, icon: if icon { "job" } else { "" }, ..Shown::default() },
+                None => Shown::default(),
+            },
+        }
+    }
+
+    /// A component was clicked, with the left or the right button.
+    pub fn status_clicked(&mut self, window: u64, id: u64, at: usize, is_right: bool, x: f64, y: f64) {
+        let Some(json) = self.sessions.get(&id).and_then(|it| components(it.profile.values.get("status_components")).get(at).cloned()) else {
+            return;
+        };
+        let kind = json.text("kind");
+        if is_right {
+            let text = self.component(id, &json).text;
+            let mut items: Vec<MenuItem> = Vec::new();
+            if !text.is_empty() && !matches!(kind.as_str(), "composer" | "search" | "filter" | "actions" | "snippets" | "triggers") {
+                let value = if kind == "folder" { self.sessions.get(&id).map_or(text, folder_of) } else { text };
+                items.push(self.item(1, "Copy", Deed::new("copy", &value)));
+                items.push(line(1));
+            }
+            items.push(self.item(1, "Configure Status Bar…", Deed::new("choose", "status:edit")));
+            items.push(self.item(1, "Hide Status Bar", Deed::new("choose", "status:hide")));
+            return self.show_menu(window, x, y, items);
+        }
+        let index = self.window(window).unwrap_or(0);
+        match kind.as_str() {
+            "folder" => {
+                let host = self.host_key(id);
+                let folders = self.history.folders_of(&host);
+                let items: Vec<MenuItem> = folders.iter().take(20).map(|it| self.item(1, &short_folder(&it.text), Deed::new("send_text", &format!("cd {}\\n", crate::paste::escape(&it.text).replace('\\', "\\\\"))))).collect();
+                self.show_menu(window, x, y, items);
+            }
+            "git" => {
+                let folder = self.sessions.get(&id).map_or(String::new(), folder_of);
+                let branch = self.monitor.git.get(&folder).map_or(String::new(), |it| it.branch.clone());
+                let mut items = Vec::new();
+                for (label, command) in [("Commit", "git commit"), ("Add & Commit", "git commit -a"), ("Stash", "git stash"), ("Log", "git log --oneline --graph --decorate -100 --color=always | less -R")] {
+                    items.push(self.item(1, label, Deed::new("run_tab", command)));
+                }
+                items.push(self.item(1, &format!("Pull origin {}", branch), Deed::new("run_tab", &format!("git pull origin {}", crate::paste::shell_word(&branch)))));
+                items.push(self.item(1, &format!("Push origin {}", branch), Deed::new("run_tab", &format!("git push origin {}", crate::paste::shell_word(&branch)))));
+                let output = std::process::Command::new("git").args(["-C", &folder, "for-each-ref", "--sort=-committerdate", "--count=10", "--format=%(refname:short)", "refs/heads"]).output();
+                let branches = output.map_or(String::new(), |it| String::from_utf8_lossy(&it.stdout).into_owned());
+                let others: Vec<&str> = branches.lines().filter(|it| *it != branch).collect();
+                if !others.is_empty() {
+                    items.push(line(1));
+                }
+                for other in others {
+                    items.push(self.item(1, &format!("Check out {}", other), Deed::new("send_text", &format!("git checkout {}\\n", crate::paste::shell_word(other)))));
+                }
+                self.show_menu(window, x, y, items);
+            }
+            "job" => {
+                let root = self.sessions.get(&id).and_then(|it| it.pty.as_ref()).map_or(0, |it| it.process);
+                let mut items = Vec::new();
+                for (depth, process) in crate::procs::tree(root).into_iter().take(30) {
+                    items.push(self.item(1, &format!("{}{} ({})", "   ".repeat(depth), process.name, process.pid), Deed::new("choose", &format!("signal:{} 15", process.pid))));
+                }
+                items.insert(0, MenuItem { depth: 1, label: String::from("Send SIGTERM to:"), ..MenuItem::default() });
+                self.show_menu(window, x, y, items);
+            }
+            "composer" => self.act(index, crate::actions::Action::Composer),
+            "search" => self.act(index, crate::actions::Action::Find),
+            "filter" => self.act(index, crate::actions::Action::Filter),
+            "actions" | "snippets" | "triggers" => {
+                let mut items = Vec::new();
+                match kind.as_str() {
+                    "actions" => {
+                        for (title, _) in self.config.custom_actions() {
+                            items.push(self.item(1, &title, Deed::new("run_action", &title)));
+                        }
+                    }
+                    "snippets" => {
+                        for (title, _) in self.config.snippets() {
+                            items.push(self.item(1, &title, Deed::new("snippet", &title)));
+                        }
+                    }
+                    _ => {
+                        let all: Vec<(String, bool)> = self.sessions.get(&id).map_or(Vec::new(), |it| it.triggers.iter().map(|it| (it.trigger.label(), it.trigger.is_on)).collect());
+                        for (at, (label, is_on)) in all.into_iter().enumerate() {
+                            let mut item = self.item(1, &label, Deed::new("trigger", &at.to_string()));
+                            item.checked = Some(is_on);
+                            items.push(item);
+                        }
+                    }
+                }
+                if items.is_empty() {
+                    items.push(MenuItem { depth: 1, label: format!("No {}", label_of(&kind).trim_end_matches(" Menu")), ..MenuItem::default() });
+                }
+                self.show_menu(window, x, y, items);
+            }
+            "action" => self.run(id, &Deed::read(&json.text("with"))),
+            "function" => self.run(id, &Deed::new("function", &json.text("with"))),
+            other => self.scripts_clicked(id, other),
+        }
+    }
+
+    pub fn status_menu(&mut self, id: u64, what: &str) {
+        match what {
+            "edit" => {
+                let name = self.sessions.get(&id).map_or(String::new(), |it| it.profile.name.clone());
+                self.open_board(crate::boards::Kind::StatusBar, id);
+                self.set_in_board("status_bar", id, "profile", &name);
+            }
+            "hide" => {
+                let name = self.sessions.get(&id).map_or(String::new(), |it| it.profile.name.clone());
+                self.set_in_profile(&name, "status_bar", "no");
+            }
+            _ => {}
+        }
+    }
+
+    pub fn status_item(&mut self, _id: u64, _what: &str) {}
+
+    // ---- Configuring it ----
+
+    pub fn describe_status_editor(&mut self, board: &mut Board, page: &mut Page) {
+        let name = if board.get("profile").is_empty() { self.config.profiles[self.config.main].name.clone() } else { String::from(board.get("profile")) };
+        board.put("profile", &name);
+        let profile = self.config.profile(&name);
+        let all = components(profile.values.get("status_components"));
+        let style = Json::read(profile.values.get("status_style")).unwrap_or(Json::Map(Vec::new()));
+        let chosen = board.get("active").parse::<usize>().unwrap_or(0).min(all.len().saturating_sub(1));
+        page.check(&profile.values, "status_bar", &format!("Show the status bar in the profile “{}”", name), "");
+        page.column();
+        let mut rows: Vec<Row> = COMPONENTS.iter().map(|it| Row::new(it.0, it.1)).collect();
+        rows.extend(self.scripts.components().into_iter().map(|(id, label)| Row::new(&id, &label).mark("right=script")));
+        page.rows("kind", board.get("kind"), "Components", "", &rows);
+        page.bar();
+        page.button("add", "Add →", "Or double-click one");
+        page.end_bar();
+        page.column();
+        let rows: Vec<Row> = all.iter().enumerate().map(|(at, it)| Row::new(&at.to_string(), label_of(&it.text("kind"))).below(&it.text("with"))).collect();
+        page.rows("active", &chosen.to_string(), "Active Components, from left to right", "", &rows);
+        page.bar();
+        page.button_if(!all.is_empty(), "remove", "−", "Remove");
+        page.button_if(chosen > 0, "up", "↑", "To the left");
+        page.button_if(chosen + 1 < all.len(), "down", "↓", "To the right");
+        page.fill();
+        page.button("rainbow", "Auto-Rainbow", "A color for each component");
+        page.end_bar();
+        page.end();
+        page.column();
+        if let Some(own) = all.get(chosen) {
+            let kind = own.text("kind");
+            page.title(label_of(&kind));
+            let hint = COMPONENTS.iter().find(|it| it.0 == kind).map_or("", |it| it.2);
+            if !hint.is_empty() {
+                page.text("with", &own.text("with"), "Value:", hint, "");
+            }
+            if matches!(kind.as_str(), "action" | "function") {
+                page.text("title", &own.text("title"), "Label:", "", "");
+            }
+            if kind == "git" {
+                page.add("number", "with", &if own.text("with").is_empty() { String::from("2") } else { own.text("with") }, true, "Ask git every", "1|600|seconds", "");
+                page.switch("lines", own.is_on("lines"), "Show changed lines", "");
+            }
+            let color = |page: &mut Page, name: &str, label: &str| page.add("maybe", name, &if own.text(name).is_empty() { String::from("#808080") } else { own.text(name) }, true, label, if own.text(name).is_empty() { "0" } else { "1" }, "");
+            color(page, "color", "Text color:");
+            color(page, "back", "Background color:");
+            page.add("number", "priority", &own.number("priority").unwrap_or(5.0).to_string(), true, "Priority:", "0|100|", "Those with the lowest go first if there isn't enough room.");
+            page.add("number", "share", &own.number("share").unwrap_or(1.0).to_string(), true, "Size multiple:", "0|20|", "How wide it is beside the others, in the stable layout.");
+        }
+        page.column();
+        page.title("Advanced");
+        page.choice("layout", &if style.text("layout").is_empty() { String::from("stable") } else { style.text("layout") }, "Layout:", &pairs(&[("stable", "Stable Positioning"), ("tight", "Tight Packing")]), "With a spring, it is always tight.");
+        page.add("maybe", "style.back", &if style.text("back").is_empty() { String::from("#808080") } else { style.text("back") }, true, "Background:", if style.text("back").is_empty() { "0" } else { "1" }, "");
+        page.add("maybe", "style.text", &if style.text("text").is_empty() { String::from("#808080") } else { style.text("text") }, true, "Text:", if style.text("text").is_empty() { "0" } else { "1" }, "");
+        page.add("maybe", "style.line", &if style.text("line").is_empty() { String::from("#808080") } else { style.text("line") }, true, "Separators:", if style.text("line").is_empty() { "0" } else { "1" }, "");
+        page.add("number", "style.size", &style.number("size").unwrap_or(11.5).to_string(), true, "Text size:", "7|18|", "");
+        page.switch("style.borderless", !style.is_on("borderless"), "Draw separator between status bar and terminal", "");
+        page.end();
+        page.bar();
+        page.fill();
+        page.button("!close", "Done", "default");
+        page.end_bar();
+    }
+
+    pub fn status_editor_set(&mut self, at: usize, name: &str, value: &str) {
+        let profile = String::from(self.boards.all[at].get("profile"));
+        let values = self.config.profile(&profile).values.clone();
+        let mut all = components(values.get("status_components"));
+        let mut style = Json::read(values.get("status_style")).unwrap_or(Json::Map(Vec::new()));
+        let chosen = self.boards.all[at].get("active").parse::<usize>().unwrap_or(0).min(all.len().saturating_sub(1));
+        if name == "status_bar" {
+            return self.set_in_profile(&profile, "status_bar", value);
+        }
+        if let Some(name) = name.strip_prefix("style.").or(if name == "layout" { Some("layout") } else { None }) {
+            style.set(name, match name {
+                "size" => Json::Number(value.parse().unwrap_or(11.5)),
+                "borderless" => Json::Bool(value != "yes"),
+                _ => value.into(),
+            });
+            return self.set_in_profile(&profile, "status_style", &style.write());
+        }
+        match name {
+            "add" | "kind!" => {
+                let kind = if name == "add" { String::from(self.boards.all[at].get("kind")) } else { String::from(value) };
+                if kind.is_empty() {
+                    return;
+                }
+                let place = (chosen + 1).min(all.len());
+                all.insert(place, map([("kind", kind.into())]));
+                self.boards.all[at].put("active", &place.to_string());
+            }
+            "remove" | "active!" if chosen < all.len() => drop(all.remove(chosen)),
+            "up" if chosen > 0 => {
+                all.swap(chosen, chosen - 1);
+                self.boards.all[at].put("active", &(chosen - 1).to_string());
+            }
+            "down" if chosen + 1 < all.len() => {
+                all.swap(chosen, chosen + 1);
+                self.boards.all[at].put("active", &(chosen + 1).to_string());
+            }
+            "rainbow" => {
+                let colors = ["#ff6961", "#ffb347", "#f5d547", "#6fcf6f", "#5aa9ff", "#a78bfa", "#f472b6"];
+                let mut next = 0;
+                for own in all.iter_mut().filter(|it| !matches!(it.text("kind").as_str(), "spring" | "empty" | "fixed")) {
+                    own.set("color", colors[next % colors.len()].into());
+                    next += 1;
+                }
+            }
+            "with" | "title" | "color" | "back" | "priority" | "share" | "lines" => {
+                if let Some(own) = all.get_mut(chosen) {
+                    own.set(name.trim_end_matches('!'), match name {
+                        "priority" | "share" => Json::Number(value.parse().unwrap_or(1.0)),
+                        "lines" => Json::Bool(value == "yes"),
+                        _ => value.into(),
+                    });
+                }
+            }
+            _ => return,
+        }
+        self.set_in_profile(&profile, "status_components", &Json::List(all).write());
+    }
+}

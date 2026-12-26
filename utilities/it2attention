@@ -1,0 +1,17 @@
+#!/bin/sh
+# Asks for attention.
+# Usage: it2attention start      until you look at the window
+#        it2attention stop       no more
+#        it2attention once       a single time
+#        it2attention fireworks  at the cursor
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+case ${1-} in
+  start) osc "1337;RequestAttention=yes" ;;
+  stop) osc "1337;RequestAttention=no" ;;
+  once|fireworks) osc "1337;RequestAttention=$1" ;;
+  -h|--help) usage 0 ;;
+  *) usage 2 >&2 ;;
+esac

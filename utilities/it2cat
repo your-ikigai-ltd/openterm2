@@ -1,0 +1,49 @@
+#!/bin/sh
+# Shows a text file as openTerm2 draws it: Markdown as a document, and code with colours. Also over SSH.
+# Usage: it2cat [-w] [-t TYPE] [-u] [-f] FILE...
+#        cat FILE | it2cat [-w] [-t TYPE]
+#   -t      what it is: text/markdown, Java, or .c, if the name doesn't tell
+#   -w      long lines go on to the right, with a scroll bar
+#   -u, -f  what follows are addresses, or files again
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+# Sends standard input as a file: send ABOUT. tmux only takes it in parts.
+send() {
+  if [ -n "$wrap" ]; then
+    osc "1337;MultipartFile=$1"
+    base64 | tr -d "\n" | fold -w 65536 | while read -r part || [ -n "$part" ]; do osc "1337;FilePart=$part"; done
+    osc "1337;FileEnd"
+  else
+    printf "\033]1337;File=%s:" "$1"; base64 | tr -d "\n"; printf "\007"
+  fi
+}
+type= mode= is_url= count=0
+show() { send "name=$(printf %s "$1" | base64 | tr -d "\n");inline=1${type:+;type=$type}${mode:+;mode=$mode}"; echo; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage 0 ;;
+    -t|--type) type=${2-}; shift ;;
+    -w|--wide) mode=wide ;;
+    -u|--url) is_url=1 ;;
+    -f|--file) is_url= ;;
+    -?*) echo "it2cat: there is no option $1" >&2; usage 2 >&2 ;;
+    *)
+      count=$((count + 1))
+      if [ -n "$is_url" ]; then
+        file=$(mktemp); trap 'rm -f "$file"' EXIT
+        curl -fsSL -o "$file" -- "$1" || exit 1
+        show "${1##*/}" < "$file"; rm -f "$file"
+      elif [ -r "$1" ] && [ ! -d "$1" ]; then
+        show "${1##*/}" < "$1"
+      else
+        echo "it2cat: can't read $1" >&2; exit 1
+      fi ;;
+  esac
+  [ $# -eq 0 ] || shift
+done
+if [ $count -eq 0 ]; then
+  [ ! -t 0 ] || usage 2 >&2
+  show "text"
+fi

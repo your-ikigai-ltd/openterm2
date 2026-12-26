@@ -1,0 +1,1215 @@
+//! The keyboard and the pointer: who gets a key, and what a click, a drag or the wheel does where it happens.
+
+use crate::actions::{self, Action, Deed};
+use crate::app::{ACROSS, ARROW, App, Closing, DOWNWARD, Drag, HAND, Hit, MARK_ROOM, Request, TEXT, panes_of};
+use crate::draw;
+use crate::keys::{self, ALT, CONTROL, LOGO, SHIFT};
+use crate::layout::Area;
+use crate::panel::{Panel, Wish};
+use crate::screen::{Mouse, Note};
+use crate::session::{Grain, Place, Selection};
+use crate::shape;
+
+const ALL: u32 = SHIFT | CONTROL | ALT | LOGO;
+
+/// What copy mode calls a key.
+fn copy_name(sym: u32, held: u32, text: &str) -> String {
+    let name = match sym {
+        keys::ESCAPE => "Escape",
+        keys::RETURN | keys::PAD_RETURN => "Return",
+        keys::TAB | keys::BACK_TAB => "Tab",
+        keys::LEFT => "Left",
+        keys::RIGHT => "Right",
+        keys::UP => "Up",
+        keys::DOWN => "Down",
+        keys::HOME => "Home",
+        keys::END => "End",
+        keys::PAGE_UP => "PgUp",
+        keys::PAGE_DOWN => "PgDown",
+        0x20 => "Space",
+        _ => "",
+    };
+    let own = if !name.is_empty() {
+        String::from(name)
+    } else if held & (CONTROL | ALT) != 0 {
+        char::from_u32(sym).map_or(String::new(), |it| it.to_lowercase().collect())
+    } else {
+        String::from(text)
+    };
+    let is_back = matches!(sym, keys::TAB | keys::BACK_TAB) && (held & SHIFT != 0 || sym == keys::BACK_TAB);
+    format!("{}{}{}", if held & CONTROL != 0 { "C-" } else { "" }, if held & ALT != 0 { "M-" } else { "" }, if is_back { String::from("S-Tab") } else { own })
+}
+
+impl App {
+    // ---- The keyboard ----
+
+    /// Returns whether the key was used. A host that has an input method asks that first.
+    pub fn key(&mut self, id: u64, sym: u32, held: u32, text: &str) -> bool {
+        if self.panel.as_ref().map_or(false, |it| it.id == id) {
+            return self.panel_key(id, sym, held, text);
+        }
+        if let Some(sheet) = self.typed_in(id) {
+            return self.sheet_key(sheet, sym, held, text);
+        }
+        let Some(index) = self.window(id) else {
+            return false;
+        };
+        if self.switch_key(index, sym, held) {
+            return true;
+        }
+        // Shift, Control and the like do nothing by themselves, unless a program wants to know about them.
+        if keys::is_modifier(sym) || sym == 0 && text.is_empty() {
+            return self.tell_modifier(index, sym, held, 1);
+        }
+        self.is_blinked = false;
+        self.blink_time = self.now();
+        if let Some((what, _)) = self.windows[index].question {
+            match sym {
+                keys::RETURN | keys::PAD_RETURN => self.close(index, what),
+                keys::ESCAPE => {
+                    self.windows[index].question = None;
+                    self.windows[index].is_stale = true;
+                }
+                _ => {}
+            }
+            self.redraw(index);
+            return true;
+        }
+        // A popover has no field that could take the keyboard, so Escape comes here.
+        if sym == keys::ESCAPE && self.close_popovers(id) {
+            return true;
+        }
+        if sym == keys::ESCAPE && self.windows[index].is_picking.is_some() {
+            self.windows[index].is_picking = None;
+            self.windows[index].is_stale = true;
+            self.redraw(index);
+            return true;
+        }
+        let active = self.active_id(index);
+        // What the user has bound a key to comes before our own shortcuts, and a session's before that of all.
+        let has_led = std::mem::take(&mut self.wants_leader);
+        let leader = actions::parse(self.config.values.get("leader")).filter(|it| it.1 != 0);
+        if !has_led && leader.is_some() && actions::shortcut(sym, held) == leader {
+            self.wants_leader = true;
+            return true;
+        }
+        if let Some(active) = active {
+            let own = self.sessions.get(&active).map(|it| it.profile.binds.clone()).unwrap_or_default();
+            let all = actions::binds(&self.config.values.0);
+            let deed = if has_led { actions::bound_after_leader(sym, held, &self.config.values.0) } else { actions::bound(sym, held, [&own, &all]) };
+            if let Some(deed) = deed {
+                self.held = held;
+                self.run(active, &deed);
+                self.held = 0;
+                return true;
+            }
+            if has_led {
+                return true;
+            }
+        }
+        if let Some(action) = actions::for_key(sym, held, self.has_mac_keys, &self.config.keys) {
+            self.held = held;
+            self.act(index, action);
+            self.held = 0;
+            return true;
+        }
+        if self.number_key(index, sym, held) {
+            return true;
+        }
+        let Some(active) = active else {
+            return false;
+        };
+        if self.server_key(active, sym, held, text) {
+            return true;
+        }
+        self.session_key(index, active, sym, held, text)
+    }
+
+    /// Numbers with other keys choose a window or a pane, if the settings say so.
+    fn number_key(&mut self, index: usize, sym: u32, held: u32) -> bool {
+        let Some(at) = sym.checked_sub('1' as u32).filter(|it| *it < 9).map(|it| it as usize) else {
+            return false;
+        };
+        let is_held = |app: &App, name: &str| match app.config.values.get(name) {
+            "alt" => held & ALL == ALT,
+            "ctrl" => held & ALL == CONTROL,
+            "ctrl+alt" => held & ALL == CONTROL | ALT,
+            "alt+shift" => held & ALL == ALT | SHIFT,
+            "super" => held & ALL == LOGO,
+            _ => false,
+        };
+        if is_held(self, "window_select_key") {
+            if let Some(id) = self.windows.get(at).map(|it| it.id) {
+                self.requests.push(Request::Raise(id));
+            }
+            return true;
+        }
+        if is_held(self, "pane_select_key") {
+            if let Some(id) = self.front_panes(index).get(at).copied() {
+                self.focus_pane(index, id);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn panel_key(&mut self, id: u64, sym: u32, held: u32, text: &str) -> bool {
+        if keys::is_modifier(sym) {
+            return false;
+        }
+        let is_recording = self.panel.as_ref().map_or(false, |it| it.is_recording());
+        let action = actions::for_key(sym, held, self.has_mac_keys, &self.config.keys).filter(|_| !is_recording);
+        match action {
+            Some(action) if action != Action::SelectAll => self.act(0, action),
+            _ => drop(self.with_panel(id, |panel| panel.key(sym, held, text))),
+        }
+        true
+    }
+
+    /// A key for a session: for what is shown over it, or for its program.
+    fn session_key(&mut self, index: usize, id: u64, sym: u32, held: u32, text: &str) -> bool {
+        let is_plain = held & (CONTROL | ALT | LOGO) == 0;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        if session.copy_mode.is_some() {
+            let (copies, goes_on) = session.copy_key(&copy_name(sym, held, text));
+            let copied = session.selected_text().filter(|_| copies);
+            if copies || !goes_on {
+                session.copy_mode = None;
+            }
+            if let Some(text) = copied {
+                self.copy(0, text);
+            }
+            self.stale_session(id);
+            self.menus_changed();
+            return true;
+        }
+        if session.replay.is_some() {
+            let step = if held & SHIFT != 0 { 20 } else { 1 };
+            match sym {
+                keys::LEFT => session.step_replay(-step),
+                keys::RIGHT => session.step_replay(step),
+                keys::ESCAPE | keys::RETURN => session.replay = None,
+                _ => {}
+            }
+            self.stale_session(id);
+            return true;
+        }
+        if self.windows[index].is_finding {
+            return self.find_key(index, id, sym, held, text);
+        }
+        if session.is_gateway {
+            return self.gateway_key(id, sym, text);
+        }
+        if session.ended.is_some() {
+            if sym == keys::RETURN || sym == keys::PAD_RETURN {
+                self.close_pane(id);
+            }
+            return true;
+        }
+
+        // Scrolling, which full screen programs do themselves.
+        let page = session.screen.rows as i64 - 1;
+        let pages = session.profile.page_keys_scroll;
+        let by = match (sym, held & ALL) {
+            (keys::PAGE_UP, SHIFT | LOGO) => Some(-page),
+            (keys::PAGE_DOWN, SHIFT | LOGO) => Some(page),
+            (keys::HOME, SHIFT | LOGO) => Some(i64::MIN / 2),
+            (keys::END, SHIFT | LOGO) => Some(i64::MAX / 2),
+            (keys::PAGE_UP, 0) if pages => Some(-page),
+            (keys::PAGE_DOWN, 0) if pages => Some(page),
+            (keys::HOME, 0) if pages => Some(i64::MIN / 2),
+            (keys::END, 0) if pages => Some(i64::MAX / 2),
+            (keys::UP, LOGO) => Some(-1),
+            (keys::DOWN, LOGO) => Some(1),
+            _ => None,
+        };
+        if let Some(by) = by.filter(|_| !session.screen.is_other) {
+            session.scroll_by(by);
+            self.redraw(index);
+            return true;
+        }
+        if is_plain && sym == keys::ESCAPE && (session.selection.is_some() || session.chosen.is_some()) && session.is_at_prompt() {
+            (session.selection, session.chosen) = (None, None);
+            session.also.clear();
+            self.stale_session(id);
+            return true;
+        }
+        let arrows = [keys::LEFT, keys::RIGHT, keys::UP, keys::DOWN];
+        if held & ALL == SHIFT && arrows.contains(&sym) && !session.screen.is_other && self.config.is_on("shift_arrow_copy_mode") {
+            session.enter_copy_mode();
+            session.copy_key("v");
+            session.copy_key(&copy_name(sym, 0, ""));
+            self.stale_session(id);
+            return true;
+        }
+
+        let data = self.key_bytes(id, sym, held, text);
+        if data.is_empty() {
+            return false;
+        }
+        self.type_in(index, &data);
+        true
+    }
+
+    /// What a key sends to the program of a session.
+    fn key_bytes(&self, id: u64, sym: u32, held: u32, text: &str) -> Vec<u8> {
+        let Some(session) = self.sessions.get(&id) else {
+            return Vec::new();
+        };
+        let (modes, profile) = (session.screen.modes, &session.profile);
+        let flags = session.key_flags();
+        if flags & 1 == 0 && profile.backspace_is_h && sym == keys::BACKSPACE && held & (CONTROL | ALT | LOGO) == 0 {
+            return vec![8];
+        }
+        if self.has_mac_keys && flags == 0 {
+            // What these do in every text field of a Mac, in the way that shells know.
+            let known: &[u8] = match (sym, held & ALL) {
+                (keys::LEFT, LOGO) => b"\x01",
+                (keys::RIGHT, LOGO) => b"\x05",
+                (keys::BACKSPACE, LOGO) => b"\x15",
+                (keys::LEFT, ALT) => b"\x1bb",
+                (keys::RIGHT, ALT) => b"\x1bf",
+                _ => b"",
+            };
+            if !known.is_empty() {
+                return known.to_vec();
+            }
+        }
+        if flags != 0 {
+            if let Some(data) = keys::report(sym, held, text, flags, 1) {
+                return data;
+            }
+        }
+        let level = modes.other_keys.max(profile.values.is_on("csi_u") as u32);
+        if flags == 0 && level > 0 {
+            if let Some(data) = keys::other_keys(sym, held, level, profile.values.is_on("csi_u")) {
+                return data;
+            }
+        }
+        // Alt can also set the eighth bit, or do nothing but type.
+        match profile.values.get("alt_sends") {
+            "normal" if held & ALT != 0 && !text.is_empty() && held & (CONTROL | LOGO) == 0 => text.as_bytes().to_vec(),
+            "meta" if held & ALT != 0 && text.len() == 1 && held & (CONTROL | LOGO) == 0 => vec![text.as_bytes()[0] | 0x80],
+            _ => keys::encode(sym, held, text, &modes, flags & 1 != 0),
+        }
+    }
+
+    /// Programs can ask to hear about keys that only change others, and about keys that are let go.
+    fn tell_modifier(&mut self, index: usize, sym: u32, held: u32, kind: u32) -> bool {
+        let Some(session) = self.active_id(index).and_then(|it| self.sessions.get_mut(&it)) else {
+            return false;
+        };
+        let flags = session.key_flags();
+        let is_typing = session.copy_mode.is_none() && session.replay.is_none() && session.ended.is_none();
+        let data = Some(flags).filter(|it| *it != 0 && is_typing).and_then(|it| keys::report(sym, held, "", it, kind));
+        if let Some(data) = data {
+            session.send(&data);
+            return kind != 1;
+        }
+        false
+    }
+
+    pub fn key_released(&mut self, id: u64, sym: u32, held: u32) {
+        self.switch_released(sym);
+        if let Some(index) = self.window(id).filter(|index| !self.windows[*index].is_finding && self.windows[*index].question.is_none()) {
+            self.tell_modifier(index, sym, held, 3);
+        }
+    }
+
+    fn find_key(&mut self, index: usize, id: u64, sym: u32, held: u32, text: &str) -> bool {
+        let is_plain = held & (CONTROL | ALT | LOGO) == 0;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        let mut query = session.search.as_ref().map_or(String::new(), |it| it.query.clone());
+        match sym {
+            keys::ESCAPE => {
+                session.search = None;
+                self.windows[index].is_finding = false;
+                self.windows[index].is_stale = true;
+            }
+            keys::RETURN | keys::PAD_RETURN => session.next_match(held & SHIFT == 0),
+            keys::UP => session.next_match(true),
+            keys::DOWN => session.next_match(false),
+            keys::BACKSPACE => {
+                query.pop();
+                session.search(&query);
+            }
+            _ if is_plain && !text.is_empty() && !text.chars().any(|it| it.is_control()) => {
+                query.push_str(text);
+                session.search(&query);
+            }
+            _ => {}
+        }
+        self.redraw(index);
+        true
+    }
+
+    /// Text from an input method.
+    pub fn text(&mut self, id: u64, text: &str) {
+        let type_in = |panel: &mut Panel| -> Vec<Wish> {
+            panel.text(text);
+            Vec::new()
+        };
+        if self.with_panel(id, type_in) {
+            return;
+        }
+        if let Some(sheet) = self.typed_in(id) {
+            return self.with_sheet(sheet, |it| it.text(text));
+        }
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        let is_typing = !self.windows[index].is_finding && self.windows[index].question.is_none();
+        let is_free = |it: &crate::session::Session| it.replay.is_none() && it.ended.is_none() && it.copy_mode.is_none() && !it.is_gateway;
+        if is_typing && self.active_session(index).map_or(false, is_free) {
+            self.type_in(index, text.as_bytes());
+        } else {
+            self.key(id, 0, 0, text);
+        }
+    }
+
+    /// Sends to the active terminal, and to all that get the same as it.
+    pub fn type_in(&mut self, index: usize, data: &[u8]) {
+        let Some(active) = self.active_id(index) else {
+            return;
+        };
+        let now = self.now();
+        for id in self.targets(active) {
+            let Some(session) = self.sessions.get_mut(&id) else {
+                continue;
+            };
+            session.last_key = now;
+            (session.view, session.selection, session.chosen) = (None, None, None);
+            session.also.clear();
+            match &mut session.held_input {
+                Some(held) => held.extend_from_slice(data),
+                None => session.send(data),
+            }
+        }
+        self.status_seen(active);
+        self.redraw(index);
+    }
+
+    // ---- Where the pointer is ----
+
+    /// The room for a pane's text.
+    fn text_area(&self, index: usize, id: u64) -> Option<Area> {
+        let window = &self.windows[index];
+        let area = window.panes(window.active).into_iter().find(|pane| pane.0 == id)?.1;
+        Some(window.inner(id, area))
+    }
+
+    /// Which cell a point in a pane is on, and whether it is on its right half.
+    pub fn cell_at(&self, index: usize, id: u64, x: f64, y: f64) -> Option<(usize, usize, bool)> {
+        let window = &self.windows[index];
+        let area = self.text_area(index, id)?;
+        let session = self.sessions.get(&id)?;
+        let screen = &session.screen;
+        let (left, top) = (area.x as f64 + (window.margin.0 * window.scale).round() as f64, area.y as f64 + (window.margin.1 * window.scale).round() as f64);
+        let across = ((x - left) / screen.cell.0 as f64).max(0.0);
+        let down = ((y - top) / screen.cell.1 as f64).max(0.0);
+        let (column, row) = ((across as usize).min(screen.columns - 1), (down as usize).min(screen.rows - 1));
+        let is_right = across.fract() >= 0.5 || across >= screen.columns as f64;
+        // Text from right to left shows in another order than it has in its line.
+        let line = screen.line(session.line_at(row)).filter(|_| session.profile.style.is_rtl);
+        let (column, is_right) = line.map_or((column, is_right), |it| shape::logical(it, column, is_right));
+        Some((column, row, is_right))
+    }
+
+    /// The line and the column under a point.
+    fn place_at(&self, index: usize, id: u64, x: f64, y: f64) -> Option<(Place, bool)> {
+        let (column, row, is_right) = self.cell_at(index, id, x, y)?;
+        Some(((self.sessions.get(&id)?.line_at(row), column), is_right))
+    }
+
+    /// What is there besides text, the last thing that was drawn first.
+    fn hit_at(&self, index: usize, x: f64, y: f64) -> Option<Hit> {
+        let window = &self.windows[index];
+        window.bar_hits.iter().rev().chain(window.hits.iter().rev()).find(|it| it.0.has(x, y)).map(|it| it.1.clone())
+    }
+
+    /// The find bar or the replay bar over the active pane, if the point is on it.
+    pub fn overlay_at(&self, index: usize, x: f64, y: f64) -> Option<Area> {
+        self.overlay(index).filter(|it| it.has(x, y))
+    }
+
+    pub fn overlay(&self, index: usize) -> Option<Area> {
+        let window = &self.windows[index];
+        let id = self.active_id(index)?;
+        let pane = self.text_area(index, id)?;
+        let size = |points: f32| (points * window.scale).round() as i32;
+        if self.sessions.get(&id)?.replay.is_some() {
+            let width = pane.width - size(24.0);
+            return Some(Area { x: pane.x + size(12.0), y: pane.y + pane.height - size(draw::REPLAY + 12.0), width, height: size(draw::REPLAY) });
+        }
+        if window.is_finding {
+            let (width, height) = (size(draw::FIND.0), size(draw::FIND.1));
+            return Some(Area { x: pane.x + pane.width - width - size(12.0), y: pane.y + size(8.0), width, height });
+        }
+        None
+    }
+
+    // ---- Movement ----
+
+    /// `x` and `y` are in points, as everywhere in the host.
+    pub fn moved(&mut self, id: u64, x: f64, y: f64, held: u32) {
+        let mut shape = ARROW;
+        let slide = |panel: &mut Panel| -> Vec<Wish> {
+            let (at, wishes) = panel.moved(x, y);
+            shape = at;
+            wishes
+        };
+        if self.with_panel(id, slide) {
+            self.requests.push(Request::Pointer(id, shape));
+            return;
+        }
+        if self.move_over_sheets(id, x as f32, y as f32) {
+            return;
+        }
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        let scale = self.windows[index].scale as f64;
+        let (x, y) = (x * scale, y * scale);
+        self.windows[index].pointer = (x, y);
+        if self.dragged(index, x, y, held) || self.windows[index].tabs.is_empty() {
+            return;
+        }
+        // The edges of a window that has no frame of its own.
+        let edges = if self.windows[index].question.is_none() { self.frame_edge(index, x, y) } else { 0 };
+        if edges != 0 {
+            let window = &mut self.windows[index];
+            let shape = 100 + edges as i32;
+            if window.pointer_shape != shape {
+                window.pointer_shape = shape;
+                self.requests.push(Request::PointerName(id, String::from(crate::frame::edge_name(edges))));
+            }
+            return;
+        }
+        if self.windows[index].has_focus && self.windows[index].question.is_none() && self.config.is_on("focus_follows_mouse") {
+            if let Some(pane) = self.windows[index].pane_at(x, y).filter(|_| self.overlay_at(index, x, y).is_none()) {
+                self.focus_pane(index, pane);
+            }
+        }
+        let hit = self.hit_at(index, x, y);
+        if let Some(Hit::Switch(at)) = hit {
+            self.point_switch(at, false);
+        }
+        let window = &self.windows[index];
+        let mut shape = TEXT;
+        let mut hovered = None;
+        let mut own_button = None;
+        let mut link = None;
+        let is_picking = window.is_picking.is_some();
+        if let Some(hit) = hit {
+            shape = match hit {
+                Hit::Run(_, _) | Hit::Tag(_, _) | Hit::Notice(_, _) => HAND,
+                _ => ARROW,
+            };
+            hovered = match hit {
+                Hit::Tab(tab) => window.tabs.iter().position(|it| it.id == tab).map(|it| (it, false)),
+                Hit::TabClose(tab) => window.tabs.iter().position(|it| it.id == tab).map(|it| (it, true)),
+                Hit::FrameButton(button) => {
+                    own_button = Some(button);
+                    None
+                }
+                _ => None,
+            };
+        } else if window.question.is_some() || self.overlay_at(index, x, y).is_some() {
+            shape = ARROW;
+        } else if let Some(divider) = window.divider_at(x, y) {
+            shape = if divider.is_beside { ACROSS } else { DOWNWARD };
+        } else if is_picking {
+            shape = HAND;
+        } else if let Some(pane) = window.pane_at(x, y) {
+            let wants_mouse = self.sessions.get(&pane).map_or(false, |it| it.mouse() == Mouse::Everything);
+            if wants_mouse && held & SHIFT == 0 {
+                self.tell_mouse(index, pane, 35, held, true);
+                shape = ARROW;
+            }
+            // Links are shown while ⌘, or Control on other desktops, is held.
+            if held & (CONTROL | LOGO) != 0 && self.config.is_on("open_links") {
+                if let (Some((at, _)), Some(session)) = (self.place_at(index, pane, x, y), self.sessions.get(&pane)) {
+                    if let Some((_, from, to)) = session.link_at(at) {
+                        link = Some((pane, from, to));
+                        shape = HAND;
+                    }
+                }
+            }
+        }
+        let window = &mut self.windows[index];
+        if hovered != window.hovered || link != window.link || own_button != window.hovered_button {
+            (window.hovered, window.link, window.hovered_button) = (hovered, link, own_button);
+            window.is_bar_stale = true;
+            self.redraw(index);
+        }
+        let window = &mut self.windows[index];
+        if window.pointer_shape != shape {
+            window.pointer_shape = shape;
+            self.requests.push(Request::Pointer(id, shape));
+        }
+    }
+
+    /// Goes on with what began when the button was pressed. Returns whether there was something.
+    fn dragged(&mut self, index: usize, x: f64, y: f64, held: u32) -> bool {
+        match &self.windows[index].drag {
+            Drag::None => return false,
+            Drag::Select(session) => {
+                let session = *session;
+                self.select_to(index, session, x, y);
+            }
+            Drag::Program(session, button) => {
+                let (session, button) = (*session, *button);
+                self.tell_mouse(index, session, button + 32, held, true);
+            }
+            Drag::Divide(divider) => {
+                let whole = divider.whole;
+                let share = if divider.is_beside { (x - whole.x as f64) / whole.width as f64 } else { (y - whole.y as f64) / whole.height as f64 };
+                let path = divider.path.clone();
+                let window = &mut self.windows[index];
+                if let Some(root) = &mut window.tabs[window.active].root {
+                    root.set_share(&path, share as f32);
+                }
+                self.arrange(index);
+                let active = self.active_id(index).unwrap_or(0);
+                self.tmux_resized(active);
+            }
+            Drag::Replay => self.drag_replay(index, x),
+            Drag::Frame(from_x, from_y) => {
+                let from = (*from_x, *from_y);
+                self.drag_frame(index, from, (x, y));
+            }
+            Drag::Button(button) => {
+                // It only counts if it is let go there, too.
+                let own = Some(*button).filter(|it| self.hit_at(index, x, y) == Some(Hit::FrameButton(*it)));
+                let window = &mut self.windows[index];
+                if window.hovered_button != own {
+                    window.hovered_button = own;
+                    window.is_bar_stale = true;
+                    self.redraw(index);
+                }
+            }
+            Drag::Scroll(session, grip) => {
+                let (session, grip) = (*session, *grip);
+                self.drag_scroll(index, session, y - grip);
+            }
+            Drag::Float(id, grip, edges) => {
+                let (id, grip, edges) = (*id, *grip, *edges);
+                self.drag_float(index, id, (x, y), grip, edges);
+            }
+        }
+        true
+    }
+
+    /// Moves a floating pane, or those of its edges that were taken.
+    fn drag_float(&mut self, index: usize, id: u64, at: (f64, f64), grip: (f64, f64), edges: (i32, i32)) {
+        let window = &mut self.windows[index];
+        let (bar, scale) = (window.bar_height() as f64, window.scale as f64);
+        let (wide, tall) = (window.width as f64 * scale, (window.height as f64 * scale - bar).max(1.0));
+        let top = if window.has_bar_below { 0.0 } else { bar };
+        let active = window.active;
+        let Some(float) = window.tabs[active].floats.iter_mut().find(|it| it.id == id) else {
+            return;
+        };
+        let (x, y) = ((at.0 / wide) as f32, ((at.1 - top) / tall) as f32);
+        let (grip_x, grip_y) = ((grip.0 / wide) as f32, (grip.1 / tall) as f32);
+        const LEAST: f32 = 0.08;
+        if edges == (0, 0) {
+            float.x = (x - grip_x).max(0.0).min(1.0 - float.width);
+            float.y = (y - grip_y).max(0.0).min(1.0 - float.height);
+        }
+        let (right, bottom) = (float.x + float.width, float.y + float.height);
+        match edges.0 {
+            -1 => (float.x, float.width) = (x.max(0.0).min(right - LEAST), right - x.max(0.0).min(right - LEAST)),
+            1 => float.width = (x - float.x).max(LEAST).min(1.0 - float.x),
+            _ => {}
+        }
+        match edges.1 {
+            -1 => (float.y, float.height) = (y.max(0.0).min(bottom - LEAST), bottom - y.max(0.0).min(bottom - LEAST)),
+            1 => float.height = (y - float.y).max(LEAST).min(1.0 - float.y),
+            _ => {}
+        }
+        self.arrange(index);
+    }
+
+    pub fn left(&mut self, id: u64) {
+        if let Some(index) = self.window(id) {
+            let window = &mut self.windows[index];
+            if window.hovered.is_some() || window.link.is_some() || window.hovered_button.is_some() {
+                (window.hovered, window.link, window.hovered_button) = (None, None, None);
+                window.is_bar_stale = true;
+                self.redraw(index);
+            }
+            self.windows[index].pointer_shape = -1;
+        }
+    }
+
+    // ---- Buttons ----
+
+    /// `button` is 0 for the left one, 1 for the middle and 2 for the right. `clicks` is 2 for a double click.
+    pub fn button(&mut self, id: u64, button: u32, is_pressed: bool, clicks: u32, x: f64, y: f64, held: u32) {
+        let press = |panel: &mut Panel| -> Vec<Wish> {
+            if !is_pressed {
+                panel.released();
+            } else if button == 0 {
+                return panel.pressed(x, y);
+            }
+            Vec::new()
+        };
+        if self.with_panel(id, press) || self.press_sheets(id, button, is_pressed, clicks, x as f32, y as f32) {
+            return;
+        }
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        if !is_pressed {
+            self.released(index, button, held);
+            return;
+        }
+        self.close_popovers(id);
+        // On a touch screen there was no movement before.
+        self.moved(id, x, y, held);
+        let window = &self.windows[index];
+        let scale = window.scale as f64;
+        let (point, (x, y)) = ((x, y), (x * scale, y * scale));
+        if window.tabs.is_empty() {
+            return;
+        }
+        if window.question.is_some() {
+            if window.has_bar {
+                self.press_question(index, x, y);
+            }
+            return;
+        }
+        let edges = if button == 0 { self.frame_edge(index, x, y) } else { 0 };
+        if edges != 0 {
+            self.requests.push(Request::Drag(id, edges));
+            return;
+        }
+        let window = &self.windows[index];
+        if let Some(from) = window.is_picking {
+            let to = window.pane_at(x, y);
+            self.windows[index].is_picking = None;
+            self.windows[index].is_stale = true;
+            if let Some(to) = to.filter(|it| *it != from) {
+                self.picked(from, to, x, y);
+            }
+            return self.redraw(index);
+        }
+        if let Some(hit) = self.hit_at(index, x, y) {
+            return self.press_hit(index, hit, button, clicks, (x, y), point);
+        }
+        if let Some(area) = self.overlay_at(index, x, y) {
+            return self.press_overlay(index, area, x);
+        }
+        if let Some(divider) = self.windows[index].divider_at(x, y).filter(|_| button == 0) {
+            if clicks > 1 {
+                // Both parts get the same room.
+                let window = &mut self.windows[index];
+                if let Some(root) = &mut window.tabs[window.active].root {
+                    root.set_share(&divider.path, 0.5);
+                }
+                return self.arrange(index);
+            }
+            self.windows[index].drag = Drag::Divide(divider);
+            return;
+        }
+        let Some(pane) = self.windows[index].pane_at(x, y) else {
+            return;
+        };
+        self.focus_pane(index, pane);
+        if let Some(edges) = self.float_edge(index, pane, x, y).filter(|_| button == 0) {
+            self.raise_float(pane, true);
+            self.windows[index].drag = Drag::Float(pane, (0.0, 0.0), edges);
+            return;
+        }
+        self.press_text(index, pane, button, clicks, (x, y), point, held);
+    }
+
+    /// The edges of a floating pane that a point is on.
+    fn float_edge(&self, index: usize, id: u64, x: f64, y: f64) -> Option<(i32, i32)> {
+        let window = &self.windows[index];
+        if !window.tabs[window.active].floats.iter().any(|it| it.id == id) {
+            return None;
+        }
+        let area = window.panes(window.active).into_iter().find(|it| it.0 == id)?.1;
+        let reach = 5.0 * window.scale as f64;
+        let side = |at: f64, from: i32, size: i32| if at - (from as f64) < reach { -1 } else if (from + size) as f64 - at < reach { 1 } else { 0 };
+        Some((side(x, area.x, area.width), side(y, area.y, area.height))).filter(|it| *it != (0, 0))
+    }
+
+    fn press_hit(&mut self, index: usize, hit: Hit, button: u32, clicks: u32, at: (f64, f64), point: (f64, f64)) {
+        let window = self.windows[index].id;
+        let is_right = button == 2;
+        match hit {
+            Hit::Tab(tab) if button == 1 => self.close_tab_by_id(tab),
+            Hit::Tab(tab) if is_right => {
+                let items = self.tab_menu(tab);
+                self.show_menu(window, point.0, point.1, items);
+            }
+            Hit::Tab(tab) if clicks > 1 => self.act_on_tab(index, tab, Action::TabTitle),
+            Hit::Tab(tab) => self.show_tab_by_id(tab),
+            Hit::TabClose(tab) => self.close_tab_by_id(tab),
+            Hit::Group(group) if is_right => {
+                let items = self.group_menu(group);
+                self.show_menu(window, point.0, point.1, items);
+            }
+            Hit::Group(group) => {
+                let is_open = self.windows[index].group(group).map_or(false, |it| !it.is_collapsed);
+                self.change_group(group, "collapsed", if is_open { "yes" } else { "no" });
+            }
+            Hit::NewTab => self.act(index, Action::NewTab),
+            Hit::Frame | Hit::FrameName | Hit::FrameButton(_) => self.press_frame(index, hit, button, clicks, at, point),
+            Hit::Title(id) => {
+                self.focus_pane(index, id);
+                let place = self.windows[index].panes(self.windows[index].active).into_iter().find(|it| it.0 == id).map(|it| it.1);
+                let is_floating = self.sessions.get(&id).map_or(false, |it| it.is_floating);
+                if is_right {
+                    let items = self.pane_menu(id);
+                    self.show_menu(window, point.0, point.1, items);
+                } else if clicks > 1 {
+                    self.act(index, Action::ZoomPane);
+                } else if let Some(area) = place.filter(|_| is_floating && button == 0) {
+                    let edges = self.float_edge(index, id, at.0, at.1).unwrap_or((0, 0));
+                    self.raise_float(id, true);
+                    self.windows[index].drag = Drag::Float(id, (at.0 - area.x as f64, at.1 - area.y as f64), edges);
+                }
+            }
+            Hit::TitleClose(id) => self.ask_to_close(index, Closing::Pane(id)),
+            Hit::TitleMenu(id) => {
+                self.focus_pane(index, id);
+                let items = self.pane_menu(id);
+                self.show_menu(window, point.0, point.1, items);
+            }
+            Hit::Status(id, place) => self.status_clicked(window, id, place, is_right, point.0, point.1),
+            Hit::Notice(id, place) => self.notice_pressed(id, place),
+            Hit::Run(id, deed) => self.run(id, &deed),
+            Hit::Tag(id, tag) => self.press_tag(id, tag),
+            Hit::Peer(id) => self.show_peer(id),
+            Hit::Switch(at) => self.point_switch(at, true),
+            Hit::Nothing => {}
+        }
+        if index < self.windows.len() {
+            self.redraw(index);
+        }
+    }
+
+    fn act_on_tab(&mut self, index: usize, tab: u64, action: Action) {
+        self.show_tab_by_id(tab);
+        self.act(index, action);
+    }
+
+    /// What the button in a pane's title bar offers.
+    fn pane_menu(&mut self, id: u64) -> Vec<crate::menus::MenuItem> {
+        let mut items = vec![
+            self.action_item(1, Action::SplitBeside),
+            self.action_item(1, Action::SplitBelow),
+            self.action_item(1, Action::ZoomPane),
+            crate::menus::line(1),
+            self.action_item(1, Action::MoveToPane),
+            self.action_item(1, Action::EditSession),
+            self.action_item(1, Action::Bury),
+        ];
+        let is_floating = self.sessions.get(&id).map_or(false, |it| it.is_floating);
+        items.push(self.action_item(1, if is_floating { Action::FloatDock } else { Action::MoveToFloating }));
+        items.push(crate::menus::line(1));
+        items.push(self.action_item(1, Action::ClosePane));
+        items
+    }
+
+    /// A fold opens, a button copies or sends, and an annotation shows what it says.
+    fn press_tag(&mut self, id: u64, tag: u32) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let note = session.screen.notes.get(&tag).cloned();
+        match note {
+            Some(Note::Fold(_)) => {
+                session.screen.unfold(tag);
+                session.printed += 1;
+            }
+            Some(Note::Button { block, code, .. }) => {
+                if code != 0 {
+                    session.send(format!("\x1b]1337;Button={}\x1b\\", code).as_bytes());
+                } else if let Some(text) = session.screen.block(&block).map(|(from, to)| session.text_between(from, to)) {
+                    self.copy(0, text);
+                    self.say(id, "Copied");
+                }
+            }
+            Some(Note::Annotation { .. }) => self.open_board(crate::boards::Kind::Annotation(tag), id),
+            Some(Note::Command(_)) => self.open_board(crate::boards::Kind::Info(tag), id),
+            _ => {}
+        }
+        self.stale_session(id);
+    }
+
+    /// A press on the text itself.
+    fn press_text(&mut self, index: usize, pane: u64, button: u32, clicks: u32, (x, y): (f64, f64), point: (f64, f64), held: u32) {
+        let window = self.windows[index].id;
+        let (Some((at, is_right)), Some(session)) = (self.place_at(index, pane, x, y), self.sessions.get(&pane)) else {
+            return;
+        };
+        let opens = button == 0 && held & (CONTROL | LOGO) != 0 && self.config.is_on("open_links");
+        if opens {
+            match session.link_at(at) {
+                Some((address, _, _)) => self.open_address(pane, &address),
+                None => {
+                    // A path, or what the user's own rules know.
+                    let (from, to) = session.word_at(at);
+                    let word = session.text_range(from, to);
+                    if !word.trim().is_empty() {
+                        self.open_target(pane, word.trim(), Some(at));
+                    }
+                }
+            }
+            return;
+        }
+        let is_ours = button == 0 && held & ALT != 0 || button == 2 && !self.config.is_on("right_click_reported");
+        if session.mouse() != Mouse::Off && held & SHIFT == 0 && session.view.is_none() && !is_ours {
+            self.windows[index].drag = Drag::Program(pane, button);
+            self.tell_mouse(index, pane, button, held, true);
+            return;
+        }
+        match button {
+            0 => {
+                if let Some(grip) = self.thumb_at(index, pane, x, y) {
+                    self.windows[index].drag = Drag::Scroll(pane, grip);
+                    return;
+                }
+                let is_smart = self.config.is_on("double_click_smart");
+                let grain = match clicks {
+                    _ if held & ALT != 0 => Grain::Block,
+                    0 | 1 => Grain::Letters,
+                    2 if is_smart => Grain::Smart,
+                    2 => Grain::Words,
+                    3 => Grain::Lines,
+                    _ => Grain::Smart,
+                };
+                let place = if matches!(grain, Grain::Letters | Grain::Block) { (at.0, at.1 + is_right as usize) } else { at };
+                if let Some(session) = self.sessions.get_mut(&pane) {
+                    let old = session.selection.take();
+                    session.selection = Some(match old {
+                        Some(mut old) if held & SHIFT != 0 => {
+                            old.head = place;
+                            old
+                        }
+                        old => {
+                            // With Control, more than one part can be selected.
+                            if held & CONTROL != 0 { session.also.extend(old) } else { session.also.clear() }
+                            let mut new = Selection::new(grain, place, place);
+                            new.bounds = session.bounds_at(at);
+                            new
+                        }
+                    });
+                }
+                self.windows[index].drag = Drag::Select(pane);
+                self.redraw(index);
+            }
+            1 if self.setting("middle_click") == "paste" => self.requests.push(Request::Paste(window, 1)),
+            2 if self.setting("right_click") == "paste" => self.requests.push(Request::Paste(window, 1)),
+            2 if self.setting("right_click") == "menu" => {
+                let items = self.terminal_menu(pane, at);
+                self.show_menu(window, point.0, point.1, items);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn released(&mut self, index: usize, button: u32, held: u32) {
+        match std::mem::replace(&mut self.windows[index].drag, Drag::None) {
+            Drag::Select(id) => {
+                let text = self.sessions.get(&id).and_then(|it| it.selected_text()).filter(|text| !text.is_empty());
+                match text {
+                    // What is selected can be pasted with the middle button, as everywhere on Linux.
+                    Some(text) => {
+                        if self.config.is_on("copy_on_select") {
+                            self.copy(0, text.clone());
+                        }
+                        self.copied = Some(text.clone());
+                        self.copy(1, text);
+                    }
+                    None => self.clicked(index, id, held),
+                }
+                self.redraw(index);
+            }
+            Drag::Program(id, own) => {
+                self.tell_mouse(index, id, own, held, false);
+                if own != button {
+                    self.windows[index].drag = Drag::None;
+                }
+            }
+            Drag::Divide(_) | Drag::Float(_, _, _) => self.menus_changed(),
+            Drag::Button(own) if self.windows[index].hovered_button == Some(own) => self.press_button(index, own),
+            _ => {}
+        }
+    }
+
+    /// A click that has selected nothing: it can choose a command, or move the shell's cursor.
+    fn clicked(&mut self, index: usize, id: u64, held: u32) {
+        let (x, y) = self.windows[index].pointer;
+        let at = self.place_at(index, id, x, y).map(|it| it.0);
+        let (chooses, moves) = (self.config.is_on("command_selection"), self.config.is_on("move_cursor_click"));
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        session.selection = None;
+        let had = session.chosen.take();
+        let Some(at) = at else {
+            return;
+        };
+        if held & ALT != 0 && moves {
+            // As if the arrows were pressed often enough.
+            let (line, column) = (session.screen.cursor_line(), session.screen.cursor.x);
+            let is_app = session.screen.modes.app_cursor;
+            let key = |last: char, count: usize| format!("\x1b{}{}", if is_app { 'O' } else { '[' }, last).repeat(count.min(1000));
+            let columns = session.screen.columns as i64;
+            let mut text = String::new();
+            if session.screen.is_other {
+                let rows = at.0 as i64 - line as i64;
+                text.push_str(&key(if rows < 0 { 'A' } else { 'B' }, rows.unsigned_abs() as usize));
+                let across = at.1 as i64 - column as i64;
+                text.push_str(&key(if across < 0 { 'D' } else { 'C' }, across.unsigned_abs() as usize));
+            } else {
+                // A shell's line goes on in the next row, so rows are only more columns.
+                let across = (at.0 as i64 - line as i64) * columns + at.1 as i64 - column as i64;
+                text.push_str(&key(if across < 0 { 'D' } else { 'C' }, across.unsigned_abs() as usize));
+            }
+            session.send(text.as_bytes());
+        } else if chooses && !session.screen.is_other {
+            session.chosen = session.command_at(at.0).map(|it| it.1).filter(|it| Some(*it) != had && session.command(*it).map_or(false, |it| it.status.is_some()));
+        }
+        self.stale_session(id);
+        self.menus_changed();
+    }
+
+    pub fn press_question(&mut self, index: usize, x: f64, y: f64) {
+        let window = &self.windows[index];
+        let area = window.question_area();
+        let scale = window.scale as f64;
+        let (x, y) = (((x - area.x as f64) / scale) as f32, ((y - area.y as f64) / scale) as f32);
+        let (cancel, close, top, (wide, tall)) = draw::BUTTONS;
+        let what = window.question.as_ref().map(|it| it.0);
+        if y < top || y > top + tall {
+            return;
+        }
+        if x >= close && x < close + wide {
+            if let Some(what) = what {
+                self.close(index, what);
+            }
+        } else if x >= cancel && x < cancel + wide {
+            self.windows[index].question = None;
+            self.windows[index].is_stale = true;
+        }
+        self.redraw(index);
+    }
+
+    pub fn press_overlay(&mut self, index: usize, area: Area, x: f64) {
+        let Some(id) = self.active_id(index) else {
+            return;
+        };
+        let at = ((x - area.x as f64) / self.windows[index].scale as f64) as f32;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if session.replay.is_some() {
+            self.windows[index].drag = Drag::Replay;
+            self.drag_replay(index, x);
+        } else if at > draw::FIND.0 - 28.0 {
+            session.search = None;
+            self.windows[index].is_finding = false;
+            self.windows[index].is_stale = true;
+        } else if at > draw::FIND.0 - 76.0 {
+            session.next_match(at < draw::FIND.0 - 52.0);
+        }
+        self.redraw(index);
+    }
+
+    pub fn drag_replay(&mut self, index: usize, x: f64) {
+        let (Some(area), Some(id)) = (self.overlay(index), self.active_id(index)) else {
+            return;
+        };
+        let scale = self.windows[index].scale;
+        let (from, to) = draw::replay_track(area.width as f32 / scale);
+        let share = (((x as f32 - area.x as f32) / scale - from) / (to - from)).max(0.0).min(1.0) as f64;
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let (Some(first), Some(last)) = (session.frames.first(), session.frames.last()) {
+                let time = first.time + (last.time - first.time) * share;
+                let at = session.frames.partition_point(|frame| frame.time <= time);
+                session.replay = Some(at.saturating_sub(1));
+            }
+        }
+        self.redraw(index);
+    }
+
+    pub fn select_to(&mut self, index: usize, id: u64, x: f64, y: f64) {
+        let Some((at, is_right)) = self.place_at(index, id, x, y) else {
+            return;
+        };
+        if let Some(selection) = self.sessions.get_mut(&id).and_then(|it| it.selection.as_mut()) {
+            let is_exact = matches!(selection.grain, Grain::Letters | Grain::Block);
+            selection.head = (at.0, at.1 + (is_exact && is_right) as usize);
+        }
+        self.redraw(index);
+    }
+
+    /// Dragging past the top or bottom scrolls, faster when it is further.
+    pub fn scroll_while_selecting(&mut self, index: usize) {
+        let window = &self.windows[index];
+        let Drag::Select(id) = window.drag else {
+            return;
+        };
+        let Some(area) = self.text_area(index, id) else {
+            return;
+        };
+        let (x, y) = window.pointer;
+        let tall = self.sessions.get(&id).map_or(16, |it| it.screen.cell.1) as f64;
+        let over = if y < area.y as f64 {
+            (y - area.y as f64) / tall - 1.0
+        } else if y > (area.y + area.height) as f64 {
+            (y - (area.y + area.height) as f64) / tall + 1.0
+        } else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.scroll_by(over as i64);
+        }
+        self.select_to(index, id, x, y);
+    }
+
+    // ---- Scrolling ----
+
+    /// If the point is on the scrollbar's thumb, how far it is from the thumb's top.
+    pub fn thumb_at(&self, index: usize, id: u64, x: f64, y: f64) -> Option<f64> {
+        let window = &self.windows[index];
+        let shown = window.shown.iter().find(|it| it.id == id)?;
+        let (top, height) = shown.thumb?;
+        let is_there = x >= (shown.area.x + shown.area.width) as f64 - (window.margin.0.max(MARK_ROOM) * window.scale) as f64;
+        if is_there && y >= top as f64 && y < (top + height) as f64 { Some(y - top as f64) } else { None }
+    }
+
+    pub fn drag_scroll(&mut self, index: usize, id: u64, top: f64) {
+        let window = &self.windows[index];
+        let Some((area, (_, height))) = window.shown.iter().find(|it| it.id == id).and_then(|it| Some((it.area, it.thumb?))) else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(&id) {
+            let (oldest, end) = session.region();
+            let most = end.saturating_sub(oldest).saturating_sub(session.screen.rows as u64) as f64;
+            let share = ((top - area.y as f64) / (area.height - height).max(1) as f64).max(0.0).min(1.0);
+            session.scroll_to(oldest + (most * share).round() as u64);
+        }
+        self.redraw(index);
+    }
+
+    /// `dx` and `dy` are in points, as a touchpad has them. One step of a wheel is three lines.
+    pub fn scrolled(&mut self, id: u64, dx: f64, dy: f64, held: u32) {
+        let scroll = |panel: &mut Panel| -> Vec<Wish> {
+            panel.scrolled(dy);
+            Vec::new()
+        };
+        if self.with_panel(id, scroll) || self.scroll_sheets(id, dy as f32) {
+            return;
+        }
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        let across = self.config.is_on("wheel_across");
+        let window = &mut self.windows[index];
+        let (x, y) = window.pointer;
+        let Some(pane) = window.pane_at(x, y) else {
+            return;
+        };
+        let (wide, tall) = self.sessions.get(&pane).map_or((8, 16), |it| it.screen.cell);
+        // Movement to the side only counts if it is most of it.
+        if across && dx.abs() > dy.abs() * 2.0 {
+            let count = (dx * window.scale as f64 / wide as f64).round();
+            if self.sessions.get(&pane).map_or(false, |it| it.mouse() != Mouse::Off && it.view.is_none()) {
+                for _ in 0..count.abs().min(10.0) as usize {
+                    self.tell_mouse(index, pane, if count < 0.0 { 66 } else { 67 }, held, true);
+                }
+            }
+            return;
+        }
+        window.wheel += dy * window.scale as f64 / tall as f64;
+        let lines = window.wheel.trunc();
+        window.wheel -= lines;
+        let lines = lines as i64;
+        let Some(session) = self.sessions.get_mut(&pane).filter(|_| lines != 0) else {
+            return;
+        };
+        let values = &session.profile.values;
+        if session.replay.is_some() {
+            session.step_replay(lines);
+        } else if session.mouse() != Mouse::Off && values.is_on("mouse_wheel") && held & SHIFT == 0 && session.view.is_none() {
+            for _ in 0..lines.abs().min(20) {
+                self.tell_mouse(index, pane, if lines < 0 { 64 } else { 65 }, held, true);
+            }
+        } else if session.screen.is_other {
+            // Programs like `less` don't know the wheel, but they know the arrows.
+            if session.screen.modes.wheel_is_keys && values.is_on("alternate_scroll") {
+                let last = if lines < 0 { 'A' } else { 'B' };
+                let key = format!("\x1b{}{}", if session.screen.modes.app_cursor { 'O' } else { '[' }, last);
+                session.send(key.repeat(lines.unsigned_abs().min(50) as usize).as_bytes());
+            }
+        } else {
+            session.scroll_by(lines);
+        }
+        self.redraw(index);
+    }
+
+    /// Tells a program about the pointer. `code` is the button, with 32 added for movement and 64 and up for the wheel.
+    pub fn tell_mouse(&mut self, index: usize, id: u64, code: u32, held: u32, is_pressed: bool) {
+        let (x, y) = self.windows[index].pointer;
+        let (Some((column, row, _)), Some(area)) = (self.cell_at(index, id, x, y), self.text_area(index, id)) else {
+            return;
+        };
+        let margin = self.windows[index].margin;
+        let scale = self.windows[index].scale;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let modes = session.screen.modes;
+        let is_movement = code & 32 != 0 && code < 64;
+        if session.mouse() == Mouse::Off || is_movement && modes.mouse == Mouse::Clicks || code < 32 && !session.profile.values.is_on("mouse_clicks") {
+            return;
+        }
+        let code = code + (held & SHIFT != 0) as u32 * 4 + (held & ALT != 0) as u32 * 8 + (held & CONTROL != 0) as u32 * 16;
+        let (mut column, mut row) = (column + 1, row + 1);
+        if modes.pixel_mouse {
+            let from = |at: f64, start: i32, margin: f32| (at - start as f64 - (margin * scale).round() as f64).max(0.0) as usize + 1;
+            (column, row) = (from(x, area.x, margin.0), from(y, area.y, margin.1));
+        }
+        let place = (id, column, row, code);
+        if is_movement && self.menu.last_mouse == place {
+            return;
+        }
+        self.menu.last_mouse = place;
+        let old = if is_pressed { code } else { code | 3 };
+        if modes.sgr_mouse || modes.pixel_mouse {
+            let last = if is_pressed { 'M' } else { 'm' };
+            session.send(format!("\x1b[<{};{};{}{}", code, column, row, last).as_bytes());
+        } else if modes.urxvt_mouse {
+            session.send(format!("\x1b[{};{};{}M", old + 32, column, row).as_bytes());
+        } else if modes.utf8_mouse && column < 2015 && row < 2015 {
+            let mut out = String::from("\x1b[M");
+            [old + 32, column as u32 + 32, row as u32 + 32].iter().for_each(|it| out.extend(char::from_u32(*it)));
+            session.send(out.as_bytes());
+        } else if column < 224 && row < 224 {
+            session.send(&[0x1b, b'[', b'M', (old + 32).min(255) as u8, column as u8 + 32, row as u8 + 32]);
+        }
+    }
+
+    /// The panes of the tab in front, in the order in which they are on the screen.
+    pub fn front_panes(&self, index: usize) -> Vec<u64> {
+        self.windows[index].tabs.get(self.windows[index].active).map_or(Vec::new(), panes_of)
+    }
+
+    /// Something that a menu of our own offers for a session.
+    pub fn offer(&mut self, window: u64, at: (f64, f64), all: &[(&str, Deed)]) {
+        let items = all.iter().map(|it| self.item(1, it.0, it.1.clone())).collect();
+        self.show_menu(window, at.0, at.1, items);
+    }
+}

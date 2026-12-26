@@ -1,0 +1,2397 @@
+//! Panels: everything beside the terminals that isn't the settings window. Each describes itself, and the host shows it with
+//! its own widgets. What a panel has to remember is in its fields.
+
+use std::collections::BTreeMap;
+
+use crate::actions::{self, Deed};
+use crate::app::{App, Request, folder_of, panes_of, short_folder, spell_date, spell_time};
+use crate::config;
+use crate::json::{Json, map};
+use crate::menus::MenuItem;
+use crate::paste::{self, Plan};
+use crate::screen::Note;
+use crate::session::{Case, Clipping, Note2, clock};
+use crate::trigger::{ACTIONS, EVENTS, ONLY_TEXT, Trigger};
+use crate::ui::{Page, Row, pairs, score, unlines};
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Kind {
+    Find,
+    Filter,
+    FindGlobally,
+    Pick,
+    /// Pages of the web that were visited.
+    Pages,
+    /// What a script shows over its component in the status bar: HTML, and its size.
+    Popover(String, f32, f32),
+    Quickly,
+    Complete,
+    Commands,
+    Folders,
+    Pastes,
+    Paste,
+    /// The question, the text, and whether it is about tabs.
+    PasteQuestion(String, String, bool),
+    Composer,
+    Note,
+    Annotation(u32),
+    Info(u32),
+    Triggers,
+    Clippings,
+    Profiles,
+    Cockpit,
+    Toolbelt,
+    Suppressed,
+    Tip,
+    About,
+    Shortcuts,
+    Console,
+    Remote,
+    Passwords,
+    Dashboard,
+    StatusBar,
+    Chat,
+    InlineChat,
+    Claude,
+    ClaudeRemove,
+    Workgroup,
+    Review(String),
+    Ask(Ask, String),
+    Alert(String, String, Vec<String>),
+    /// The path of a file or a folder, for a host that has nothing to choose one with. It has what `ask_file` was told.
+    Path(String),
+    /// Runs a command that a link brought.
+    Command(String, String, String),
+    /// Triggers that a link brought.
+    Import(String),
+    Rules,
+}
+
+/// What a text or a file is for that the user was asked for.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Ask {
+    NamedMark(u64),
+    Coprocess(u64),
+    WindowTitle(u64),
+    TabTitle(u64),
+    TabColor(u64),
+    GroupTab(u64, bool),
+    GroupName(u64),
+    SaveArrangement,
+    /// Only one window.
+    SaveWindow(u64),
+    SaveGroup(u64),
+    NewScript,
+    TmuxCommand(u64),
+    TmuxRename(u64, String),
+    NewClipping(u64),
+    SessionName(u64),
+    /// An answer for a script, by the number of its call.
+    Script(u64),
+    // Files
+    Contents(u64),
+    Selection(u64),
+    SaveArchive(u64),
+    Archive,
+    SaveArrangementFile,
+    Arrangement,
+    Log(u64),
+    ExportReplay(u64),
+    ImportReplay,
+    Screenshot(u64),
+    ImportScript,
+    Upload(u64),
+    ExportTriggers(Vec<usize>),
+    ImportTriggers,
+    ExportPasswords,
+    ImportPasswords,
+    ScriptFile(u64),
+    /// Where the web browser of a session should go.
+    WebAddress(u64),
+}
+
+pub struct Board {
+    pub id: u64,
+    pub kind: Kind,
+    pub session: u64,
+    pub window: u64,
+    pub fields: BTreeMap<String, String>,
+    /// What the host has been told.
+    pub told: String,
+    /// Where the user has put it, in points.
+    pub place: Option<(f32, f32, f32, f32)>,
+}
+
+impl Board {
+    pub fn get(&self, name: &str) -> &str {
+        self.fields.get(name).map_or("", |it| it.as_str())
+    }
+
+    pub fn is_on(&self, name: &str) -> bool {
+        matches!(self.get(name), "yes" | "true" | "1")
+    }
+
+    pub fn put(&mut self, name: &str, value: &str) {
+        self.fields.insert(String::from(name), String::from(value));
+    }
+
+    /// The names of its fields that are on.
+    pub fn all_on(&self, prefix: &str) -> Vec<String> {
+        self.fields.iter().filter(|it| it.1 == "yes").filter_map(|it| it.0.strip_prefix(prefix)).map(String::from).collect()
+    }
+}
+
+#[derive(Default)]
+pub struct Boards {
+    pub all: Vec<Board>,
+    pub asked_file: Option<Ask>,
+}
+
+/// A name for menus and scripts.
+pub fn name_of(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Find => "find",
+        Kind::Filter => "filter",
+        Kind::Paste => "paste",
+        Kind::Composer => "composer",
+        Kind::Note => "note",
+        Kind::Clippings => "clippings",
+        Kind::InlineChat => "inline_chat",
+        Kind::Chat => "chat",
+        Kind::Passwords => "passwords",
+        Kind::Toolbelt => "toolbelt",
+        Kind::Cockpit => "cockpit",
+        Kind::Complete => "complete",
+        Kind::Triggers => "triggers",
+        Kind::Dashboard => "dashboard",
+        Kind::StatusBar => "status_bar",
+        _ => "",
+    }
+}
+
+/// Lists with a field for searching, which close once something was chosen.
+fn is_chooser(kind: &Kind) -> bool {
+    matches!(kind, Kind::Quickly | Kind::Complete | Kind::Commands | Kind::Folders | Kind::Pastes | Kind::Pages | Kind::Pick)
+}
+
+/// Panels that lie over the text of a session, and not over a window or beside it.
+pub fn is_over(kind: &Kind) -> bool {
+    matches!(kind, Kind::Find | Kind::Filter | Kind::Composer | Kind::Note | Kind::Annotation(_) | Kind::Clippings | Kind::InlineChat | Kind::Review(_) | Kind::Popover(..))
+}
+
+impl App {
+    /// Whether a session is in the tab in front of its window.
+    fn is_in_front(&self, id: u64) -> bool {
+        self.window_of(id).map_or(false, |index| self.front_panes(index).contains(&id))
+    }
+
+    // ---- Opening and closing ----
+
+    pub fn open_board(&mut self, kind: Kind, session: u64) {
+        let session = if session == 0 && !matches!(kind, Kind::Cockpit | Kind::Console | Kind::Suppressed) { self.front_session().unwrap_or(0) } else { session };
+        // Most exist once for each session, and the others once for the app.
+        let is_own = matches!(kind, Kind::Find | Kind::Filter | Kind::Composer | Kind::Note | Kind::Annotation(_) | Kind::Clippings | Kind::InlineChat);
+        if let Some(board) = self.boards.all.iter_mut().find(|it| it.kind == kind && (!is_own || it.session == session)) {
+            board.session = session;
+            board.told.clear();
+            self.is_fresh = false;
+            return;
+        }
+        if is_chooser(&kind) {
+            let old: Vec<u64> = self.boards.all.iter().filter(|it| is_chooser(&it.kind)).map(|it| it.id).collect();
+            old.into_iter().for_each(|it| self.close_board(it));
+        }
+        let id = self.next_id();
+        let window = self.window_of(session).map_or(self.front, |index| self.windows[index].id);
+        let mut board = Board { id, kind: kind.clone(), session, window, fields: BTreeMap::new(), told: String::new(), place: None };
+        self.fill_board(&mut board);
+        self.boards.all.push(board);
+        self.is_fresh = false;
+        self.menus_changed();
+    }
+
+    /// What a new panel starts with.
+    fn fill_board(&mut self, board: &mut Board) {
+        let session = self.sessions.get(&board.session);
+        match &board.kind {
+            Kind::Complete => {
+                let word = session.map_or(String::new(), |it| it.word_before_cursor());
+                board.put("start", &word);
+            }
+            Kind::Composer => {
+                let typed = session.filter(|it| it.is_at_prompt()).map_or(String::new(), |it| it.screen.typed());
+                board.put("text", &typed);
+                board.put("typed", &typed);
+            }
+            Kind::Note => {
+                if let Some(session) = self.sessions.get_mut(&board.session) {
+                    let note = session.note.get_or_insert_with(Note2::default);
+                    note.is_collapsed = false;
+                    board.place = note.place;
+                    board.fields.insert(String::from("text"), note.text.clone());
+                }
+            }
+            Kind::Annotation(tag) => {
+                if let Some(Note::Annotation { text, .. }) = session.and_then(|it| it.screen.notes.get(tag)) {
+                    board.fields.insert(String::from("text"), text.clone());
+                }
+            }
+            Kind::Paste => {
+                board.put("tab", self.config.values.get("tab_spaces"));
+                board.put("chunk", "1024");
+                board.put("delay", "10");
+                board.put("do.bracket", "yes");
+            }
+            Kind::Cockpit => {
+                board.put("order", "status");
+            }
+            Kind::Tip => {
+                let last = self.remembered.get("last_tip").and_then(|it| it.parse::<usize>().ok()).unwrap_or(0);
+                let next = (last + 1) % crate::help::TIPS.len();
+                board.put("at", &next.to_string());
+                self.remembered.insert(String::from("last_tip"), next.to_string());
+                self.save_remembered();
+            }
+            Kind::Path(how) => {
+                // A name to save as, in the folder for what comes from outside. Patterns for a file are nothing to show.
+                let name = if how.starts_with('>') { format!("~/Downloads/{}", &how[1..]) } else { String::from("~/") };
+                board.put("text", &name);
+            }
+            Kind::Command(command, folder, host) => {
+                let (command, folder, host) = (command.clone(), folder.clone(), host.clone());
+                board.put("command", &command);
+                board.put("folder", &folder);
+                board.put("host", &host);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn has_board(&self, name: &str, session: u64) -> bool {
+        self.boards.all.iter().any(|it| name_of(&it.kind) == name && it.session == session)
+    }
+
+    pub fn toggle_board(&mut self, kind: Kind, session: u64) {
+        match self.boards.all.iter().find(|it| it.kind == kind && it.session == session).map(|it| it.id) {
+            Some(id) => self.close_board(id),
+            None => self.open_board(kind, session),
+        }
+    }
+
+    /// Takes a panel away without anything else.
+    pub fn forget_board(&mut self, id: u64) {
+        if let Some(at) = self.boards.all.iter().position(|it| it.id == id) {
+            self.boards.all.remove(at);
+            self.panel_gone(id);
+        }
+    }
+
+    pub fn close_board(&mut self, id: u64) {
+        let Some(at) = self.boards.all.iter().position(|it| it.id == id) else {
+            return;
+        };
+        let board = self.boards.all.remove(at);
+        self.panel_gone(id);
+        match &board.kind {
+            Kind::Find => {
+                self.tell_web(board.session, "find");
+                if let Some(session) = self.sessions.get_mut(&board.session) {
+                    session.search = None;
+                }
+                self.stale_session(board.session);
+            }
+            Kind::Filter => self.end_filter(board.session),
+            Kind::Note => {
+                if let Some(session) = self.sessions.get_mut(&board.session) {
+                    // A note without text isn't kept.
+                    if session.note.as_ref().map_or(false, |it| it.text.trim().is_empty()) {
+                        session.note = None;
+                    }
+                }
+            }
+            Kind::Annotation(tag) => {
+                if let Some(session) = self.sessions.get_mut(&board.session) {
+                    if matches!(session.screen.notes.get(tag), Some(Note::Annotation { text, .. }) if text.trim().is_empty()) {
+                        let line = session.screen.find_tag(*tag).map(|it| it.0);
+                        session.screen.untag(*tag);
+                        line.map(|it| session.screen.touch(it));
+                    }
+                }
+                self.stale_session(board.session);
+            }
+            Kind::Toolbelt => {
+                if let Some(index) = self.window(board.window) {
+                    self.windows[index].toolbelt = None;
+                }
+            }
+            Kind::Ask(Ask::Script(call), _) => self.answer_script(*call, Json::Null),
+            Kind::Alert(_, _, _) => self.alert_closed(id, 0),
+            Kind::Path(_) => self.file_chosen(""),
+            _ => {}
+        }
+        self.menus_changed();
+        if let Some(index) = self.window(board.window) {
+            self.redraw(index);
+        }
+    }
+
+    /// Closes what scripts show over the status bar of a window. Returns whether there was anything.
+    pub fn close_popovers(&mut self, window: u64) -> bool {
+        let open: Vec<u64> = self.boards.all.iter().filter(|it| it.window == window && matches!(it.kind, Kind::Popover(..))).map(|it| it.id).collect();
+        let has_any = !open.is_empty();
+        open.into_iter().for_each(|it| self.close_board(it));
+        has_any
+    }
+
+    pub fn close_boards_of(&mut self, session: u64) {
+        let ids: Vec<u64> = self.boards.all.iter().filter(|it| it.session == session && !matches!(it.kind, Kind::Toolbelt | Kind::Cockpit | Kind::Chat | Kind::Console | Kind::Alert(_, _, _))).map(|it| it.id).collect();
+        ids.into_iter().for_each(|it| self.forget_board(it));
+    }
+
+    pub fn board(&self, id: u64) -> Option<&Board> {
+        self.boards.all.iter().find(|it| it.id == id)
+    }
+
+    pub fn board_mut(&mut self, id: u64) -> Option<&mut Board> {
+        self.boards.all.iter_mut().find(|it| it.id == id)
+    }
+
+    pub fn set_in_board(&mut self, name: &str, session: u64, field: &str, value: &str) {
+        if let Some(board) = self.boards.all.iter_mut().find(|it| name_of(&it.kind) == name && it.session == session) {
+            board.put(field, value);
+        }
+        self.is_fresh = false;
+    }
+
+    /// Tells the host about panels that have something new. They are all described again, which is quick, and only what
+    /// differs is told.
+    pub fn refresh_boards(&mut self) {
+        self.is_fresh = true;
+        let ids: Vec<u64> = self.boards.all.iter().map(|it| it.id).collect();
+        for id in ids {
+            // What lies over a session goes away with it, and comes back with it.
+            let is_hidden = self.board(id).map_or(false, |it| is_over(&it.kind) && !self.is_in_front(it.session));
+            if is_hidden {
+                if let Some(board) = self.board_mut(id).filter(|it| !it.told.is_empty()) {
+                    board.told.clear();
+                    self.panel_gone(id);
+                }
+                continue;
+            }
+            let text = self.describe_board(id);
+            let window = self.board(id).map_or(0, |it| it.window);
+            if let Some(board) = self.board_mut(id).filter(|it| it.told != text) {
+                board.told = text;
+                self.panel_changed(id, window);
+            }
+        }
+    }
+
+    /// What a panel shows, for the host.
+    pub fn panel_text(&self, id: u64) -> String {
+        self.board(id).map_or(String::new(), |it| it.told.clone())
+    }
+
+    /// Asks for a line of text.
+    pub fn ask_text(&mut self, what: Ask, label: &str, value: &str) {
+        self.open_board(Kind::Ask(what, String::from(label)), 0);
+        if let Some(board) = self.boards.all.last_mut() {
+            board.put("text", value);
+        }
+    }
+
+    /// Asks for a file. `how` is `<` to read, `>` to write or `/` for a folder, with a name or a filter after it.
+    pub fn ask_file(&mut self, what: Ask, how: &str) {
+        self.boards.asked_file = Some(what);
+        if self.draws_panels {
+            // There is nothing to choose files with, so the path is typed.
+            return self.open_board(Kind::Path(String::from(how)), 0);
+        }
+        self.requests.push(Request::File(self.front, String::from(how)));
+    }
+
+    pub fn show_alert(&mut self, title: &str, text: &str, buttons: Vec<String>) {
+        self.open_board(Kind::Alert(String::from(title), String::from(text), buttons), 0);
+    }
+
+    // ---- What panels show ----
+
+    fn describe_board(&mut self, id: u64) -> String {
+        let Some(at) = self.boards.all.iter().position(|it| it.id == id) else {
+            return String::new();
+        };
+        // It is taken out while it is described, since that may need everything else.
+        let mut board = self.boards.all.remove(at);
+        let mut page = Page::default();
+        let head = self.describe(&mut board, &mut page);
+        self.boards.all.insert(at, board);
+        format!("panel\t{}\n{}", head, page.text)
+    }
+
+    /// The first line's fields: how it is shown, its window, its place, its title and its flags.
+    fn head(&self, board: &Board, how: &str, place: (f32, f32, f32, f32), title: &str, flags: &str) -> String {
+        let (x, y, width, height) = board.place.unwrap_or(place);
+        format!("{}\t{}\t{:.0},{:.0},{:.0},{:.0}\t{}\t{}", how, board.window, x, y, width, height, crate::ui::clean(title), flags)
+    }
+
+    /// Where a session's text is in its window, in points.
+    pub fn pane_points(&self, id: u64) -> (f32, f32, f32, f32) {
+        let area = self.window_of(id).and_then(|index| {
+            let window = &self.windows[index];
+            let area = window.panes(window.active).into_iter().find(|it| it.0 == id)?.1;
+            let area = window.inner(id, area);
+            Some((area.x as f32 / window.scale, area.y as f32 / window.scale, area.width as f32 / window.scale, area.height as f32 / window.scale))
+        });
+        area.unwrap_or((0.0, 0.0, 800.0, 500.0))
+    }
+
+    /// A place for a list at the cursor, below it or above it if there is more room.
+    fn beside_cursor(&self, id: u64, width: f32, height: f32) -> (f32, f32, f32, f32) {
+        let (left, top, wide, tall) = self.pane_points(id);
+        let caret = self.window_of(id).map_or((0.0, 0.0, 16.0), |index| self.windows[index].caret);
+        let (x, y) = (caret.0 as f32, caret.1 as f32);
+        let x = x.min(left + wide - width - 8.0).max(left + 4.0);
+        let below = top + tall - (y + caret.2 as f32);
+        if below >= height + 8.0 || below > y - top { (x, y + caret.2 as f32 + 4.0, width, height.min(below.max(120.0) - 8.0)) } else { (x, (y - height - 4.0).max(top), width, height.min(y - top - 4.0)) }
+    }
+
+    fn describe(&mut self, board: &mut Board, page: &mut Page) -> String {
+        let session = board.session;
+        let (left, top, wide, tall) = self.pane_points(session);
+        match board.kind.clone() {
+            Kind::Find => {
+                self.describe_find(board, page);
+                let width = wide.min(470.0).max(200.0);
+                self.head(board, "over", (left + wide - width - 10.0, top + 8.0, width, 0.0), "Find", "focus bar")
+            }
+            Kind::Filter => {
+                let lens = self.sessions.get(&session).and_then(|it| it.lens.as_ref());
+                let count = lens.map_or(0, |it| it.lines.len());
+                page.bar();
+                page.search("query", board.get("query"), "Filter");
+                page.add("menu", "option", "", true, "⌄", &find_options(self.config.values.get("find_case"), board.is_on("regex")), "Options");
+                page.add("label", "", "", true, &if board.get("query").is_empty() { String::new() } else { format!("{} lines", count) }, "", "");
+                page.tool("!close", "window-close-symbolic", "", true, "Stop filtering");
+                page.end_bar();
+                let width = wide.min(420.0).max(200.0);
+                self.head(board, "over", (left + wide - width - 10.0, top + 8.0, width, 0.0), "Filter", "focus bar")
+            }
+            Kind::FindGlobally => {
+                let query = String::from(board.get("query"));
+                let is_regex = board.is_on("regex");
+                page.bar();
+                page.search("query", &query, "Search in all sessions");
+                page.add("menu", "option", "", true, "⌄", &find_options(self.config.values.get("find_case"), is_regex), "Options");
+                page.end_bar();
+                let case = case_of(self.config.values.get("find_case"));
+                let mut rows = Vec::new();
+                let mut count = 0;
+                for (id, session) in self.sessions.iter().filter(|_| query.chars().count() > 1) {
+                    let found = session.find(&query, case, is_regex);
+                    if found.is_empty() {
+                        continue;
+                    }
+                    count += found.len();
+                    rows.push(Row::new(&format!("{}:", id), &session.shown_title).mark("bold=1").mark(&format!("right={}", found.len())));
+                    let mut last = u64::MAX;
+                    for (from, _) in found.iter().rev().take(50) {
+                        if from.0 == last {
+                            continue;
+                        }
+                        last = from.0;
+                        rows.push(Row::new(&format!("{}:{}", id, from.0), session.text_between(from.0, from.0 + 1).trim()).mark("depth=1").mark("mono=1"));
+                    }
+                }
+                if !query.is_empty() {
+                    page.note(&format!("{} results", count));
+                }
+                page.rows("result", board.get("result"), "", "", &rows);
+                self.head(board, "window", (0.0, 0.0, 640.0, 480.0), "Find Globally", "")
+            }
+            Kind::Quickly | Kind::Complete | Kind::Commands | Kind::Folders | Kind::Pastes | Kind::Pages | Kind::Pick => {
+                let rows = self.choices(board);
+                let (title, hint) = match board.kind {
+                    Kind::Quickly => ("Open Quickly", "Sessions, profiles, arrangements, snippets. / shows more"),
+                    Kind::Complete => ("Autocomplete", "Filter"),
+                    Kind::Commands => ("Command History", "Search commands"),
+                    Kind::Folders => ("Recent Directories", "Search directories"),
+                    Kind::Pastes => ("Paste History", "Search what was copied"),
+                    Kind::Pages => ("History", "Search titles and addresses"),
+                    _ => ("Pick Result to Open", "Type a letter"),
+                };
+                // Suggestions while typing don't take the keyboard.
+                let is_quiet = board.is_on("quiet");
+                if !is_quiet {
+                    page.search("query", board.get("query"), hint);
+                }
+                if !rows.iter().any(|it| it.key == board.get("chosen")) {
+                    let first = rows.first().map_or(String::new(), |it| it.key.clone());
+                    board.put("chosen", &first);
+                }
+                let menu = match board.kind {
+                    Kind::Commands => "copy=Copy|folder=Go to Its Directory|forget=Forget",
+                    Kind::Folders => "star=Toggle Star|forget=Forget",
+                    Kind::Pastes => "copy=Copy|forget=Forget",
+                    Kind::Pages => "tab=Open in New Tab|copy=Copy Address|forget=Forget",
+                    _ => "",
+                };
+                let chosen = String::from(board.get("chosen"));
+                let count = rows.len();
+                page.rows("chosen", &chosen, "", menu, &rows);
+                if count == 0 && !is_quiet {
+                    let why = match board.kind {
+                        Kind::Commands | Kind::Folders if !self.sessions.get(&session).map_or(false, |it| it.has_integration) => "Shell integration tells openTerm2 about commands and directories. It isn't on in this session.",
+                        _ => "Nothing found",
+                    };
+                    page.note(why);
+                }
+                if board.kind == Kind::Quickly {
+                    self.head(board, "over", ((left + wide / 2.0 - 280.0).max(8.0), (top + 40.0).max(8.0), 560.0, 380.0), title, "focus popup")
+                } else {
+                    let height = if is_quiet { (count.min(8) as f32 * 30.0 + 12.0).max(42.0) } else { 300.0 };
+                    let place = self.beside_cursor(session, if is_quiet { 340.0 } else { 420.0 }, height);
+                    self.head(board, "over", place, title, if is_quiet { "popup quiet" } else { "focus popup" })
+                }
+            }
+            Kind::Paste => {
+                let text = String::from(board.get("text"));
+                let has = |name: &str| board.is_on(&format!("do.{}", name));
+                page.area("text", &text, "Text to paste:", "");
+                page.column();
+                page.title("Transforms");
+                for (name, label) in paste::CHANGES {
+                    page.switch(&format!("do.{}", name), has(name), label, "");
+                }
+                page.column();
+                page.title("Substitute");
+                page.text("regex", board.get("regex"), "Regular expression:", "", "");
+                page.text("with", board.get("with"), "Replacement:", "$1", "");
+                page.title("Details");
+                page.add("number", "tab", board.get("tab"), has("tabs"), "Spaces per tab:", "1|16|", "");
+                page.add("number", "chunk", board.get("chunk"), true, "Send in parts of", "1|1000000|bytes", "");
+                page.add("number", "delay", board.get("delay"), true, "with", "0|60000|ms between them", "");
+                page.end();
+                page.bar();
+                let lines = text.lines().count();
+                page.note(&format!("{} bytes in {} {}", text.len(), lines, if lines == 1 { "line" } else { "lines" }));
+                page.fill();
+                page.button("apply", "Apply Transforms", "Shows the text as it would be pasted");
+                page.button("!close", "Cancel", "");
+                page.button("ok", "Paste", "default");
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 680.0, 560.0), "Advanced Paste", "")
+            }
+            Kind::PasteQuestion(question, text, is_tabs) => {
+                page.note(&question);
+                let preview: String = text.lines().take(12).collect::<Vec<&str>>().join("\n");
+                page.add("code", "preview", &preview, true, "", "", "");
+                page.bar();
+                page.fill();
+                page.button("!close", "Cancel", "");
+                if is_tabs {
+                    page.button("tabs", "Convert to Spaces", "");
+                }
+                if text.trim_end().lines().count() > 1 {
+                    page.button("one", "Paste as One Line", "");
+                } else if text.ends_with(['\n', '\r']) {
+                    page.button("trim", "Paste Without Newline", "");
+                }
+                page.button("ok", "Paste", "default");
+                page.end_bar();
+                page.switch("never", board.is_on("never"), "Don't ask again", "Edit > Paste Special turns the question on again.");
+                self.head(board, "sheet", (0.0, 0.0, 520.0, 0.0), "Paste", "modal")
+            }
+            Kind::Composer => {
+                page.area("text", board.get("text"), "", "Command. Shift+Return or Ctrl+Return sends it");
+                page.bar();
+                if self.config.is_on("ai") {
+                    page.tool("ai", "starred-symbolic", "", true, "Let AI write the command that is described here");
+                }
+                page.tool("history", "document-open-recent-symbolic", "", true, "Command history");
+                page.fill();
+                page.button("ok", "Send", "default");
+                page.end_bar();
+                // Its title and its buttons, and a line for each of the text up to a third of the pane.
+                let lines = board.get("text").lines().count().max(2) as f32;
+                let height = (134.0 + lines * 20.0).min((tall / 2.0).max(174.0));
+                self.head(board, "over", (left + 8.0, top + tall - height - 8.0, wide - 16.0, height), "Composer", "focus composer")
+            }
+            Kind::Note => {
+                let note = self.sessions.get(&session).and_then(|it| it.note.clone()).unwrap_or_default();
+                if !note.is_collapsed {
+                    page.area("text", board.get("text"), "", "A note for this session");
+                }
+                let title = if note.is_collapsed && !note.text.is_empty() { String::from(note.text.lines().next().unwrap_or("")) } else { String::from("Session Note") };
+                let mut head = self.head(board, "over", (left + wide - 256.0, top + 16.0, 240.0, 180.0), &title, if note.is_collapsed { "movable collapsed" } else { "focus movable resizable collapsible" });
+                if note.is_collapsed {
+                    let (x, y, width, _) = board.place.unwrap_or((left + wide - 256.0, top + 16.0, 240.0, 180.0));
+                    head = format!("over\t{}\t{:.0},{:.0},{:.0},0\t{}\tmovable collapsed", board.window, x, y, width, crate::ui::clean(&title));
+                }
+                head
+            }
+            Kind::Annotation(tag) => {
+                page.area("text", board.get("text"), "", "Annotation");
+                page.bar();
+                page.tool("delete", "user-trash-symbolic", "", true, "Delete");
+                page.fill();
+                page.button("ok", "Done", "default");
+                page.end_bar();
+                let (x, y) = self.sessions.get(&session).and_then(|it| {
+                    let (line, own) = it.screen.find_tag(tag)?;
+                    let cell = it.screen.cell;
+                    let scale = self.window_of(session).map_or(1.0, |index| self.windows[index].scale);
+                    Some((left + own.column as f32 * cell.0 as f32 / scale, top + (it.row_of(line)? as f32 + 1.0) * cell.1 as f32 / scale))
+                }).unwrap_or((left + 40.0, top + 40.0));
+                self.head(board, "over", (x.min(left + wide - 268.0).max(left), (y + 6.0).min(top + tall - 130.0), 260.0, 120.0), "Annotation", "focus popup")
+            }
+            Kind::Info(command) => {
+                self.describe_command(session, command, page);
+                self.head(board, "sheet", (0.0, 0.0, 480.0, 0.0), "Command Info", "")
+            }
+            Kind::Triggers => {
+                self.describe_triggers(board, page);
+                self.head(board, "sheet", (0.0, 0.0, 760.0, 560.0), "Triggers", "")
+            }
+            Kind::Clippings => {
+                self.describe_clippings(board, page);
+                self.head(board, "over", (left + wide - 288.0, top + 8.0, 280.0, (tall - 16.0).max(120.0)), "Clippings", "movable resizable")
+            }
+            Kind::Profiles => {
+                let query = String::from(board.get("query"));
+                page.search("query", &query, "Search profiles. name:, tag: and command: narrow it");
+                let main = self.config.profiles[self.config.main].name.clone();
+                let rows: Vec<Row> = self
+                    .config
+                    .profiles
+                    .iter()
+                    .filter(|it| crate::events::profile_matches(it, &query))
+                    .map(|it| {
+                        let command = if it.start() == "command" { it.values.get("command") } else { "" };
+                        let tags = it.values.get("tags");
+                        let below = [command, tags].iter().filter(|it| !it.is_empty()).copied().collect::<Vec<&str>>().join(" · ");
+                        Row::new(&it.name, &it.name).below(&below).mark_if(it.name == main, "right=★").mark_if(!it.values.get("shortcut").is_empty(), &format!("key={}", it.values.get("shortcut")))
+                    })
+                    .collect();
+                let chosen = String::from(board.get("chosen"));
+                let chosen = if chosen.is_empty() { rows.first().map_or(String::new(), |it| it.key.clone()) } else { chosen };
+                page.rows("chosen", &chosen, "Profile Name", "edit=Edit Profile…", &rows);
+                board.put("chosen", &chosen);
+                let is_many = chosen.contains('\x1f');
+                page.bar();
+                page.button("window", "New Window", "");
+                page.button("tab", "New Tab", "default");
+                page.button("beside", "New Split Beside", "");
+                page.button("below", "New Split Below", "");
+                page.button("float", "New Floating Pane", "");
+                page.button_if(is_many, "tabs", "New Tabs in New Window", "");
+                page.fill();
+                page.button("edit", "Edit Profiles…", "");
+                page.end_bar();
+                page.switch("closes", !board.is_on("stays"), "Close this window when opening a session", "");
+                self.head(board, "window", (0.0, 0.0, 760.0, 420.0), "Profiles", "many")
+            }
+            Kind::Cockpit => {
+                self.describe_cockpit(board, page);
+                self.head(board, "window", (0.0, 0.0, 420.0, 560.0), "Cockpit", "")
+            }
+            Kind::Toolbelt => {
+                self.describe_tools(board, page);
+                let width = board.place.map_or(self.config.values.number("toolbelt_width", 140.0, 900.0) as f32, |it| it.2);
+                format!("side\t{}\t0,0,{:.0},0\tToolbelt\t", board.window, width)
+            }
+            Kind::Popover(html, width, height) => {
+                page.add("web", "open_page", &html, true, "", "html", "");
+                let (left, top, wide, tall) = self.pane_points(session);
+                let (width, height) = (width.min(wide - 16.0).max(80.0), height.min(tall - 16.0).max(60.0));
+                let y = if self.config.values.get("status_bar_place") == "bottom" { top + tall - height - 8.0 } else { top + 8.0 };
+                self.head(board, "over", (left + wide - width - 8.0, y, width, height), "", "focus popup")
+            }
+            Kind::Suppressed => {
+                page.note("Questions and announcements that you didn't want to see again, and the answer that they get.");
+                let rows: Vec<Row> = self.remembered.iter().map(|(name, answer)| Row::new(name, crate::notices::label(name)).below(&format!("Answer: {}", answer))).collect();
+                let has_any = !rows.is_empty();
+                page.rows("chosen", board.get("chosen"), "", "", &rows);
+                page.bar();
+                page.button_if(has_any, "one", "Un-suppress", "");
+                page.button_if(has_any, "all", "Un-suppress All", "");
+                page.fill();
+                page.button("!close", "Done", "default");
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 520.0, 380.0), "Suppressed Alerts", "")
+            }
+            Kind::Tip => {
+                let at = board.get("at").parse::<usize>().unwrap_or(0) % crate::help::TIPS.len();
+                let (title, text) = crate::help::TIPS[at];
+                page.title(title);
+                page.note(text);
+                page.bar();
+                page.button("before", "Previous", "");
+                page.button("next", "Next", "");
+                page.fill();
+                page.button("!close", "Done", "default");
+                page.end_bar();
+                page.switch("daily", self.config.is_on("show_tips"), "Show a tip each day", "");
+                self.head(board, "sheet", (0.0, 0.0, 440.0, 0.0), "Tip of the Day", "")
+            }
+            Kind::About => {
+                page.title("openTerm2");
+                page.note(&format!("{}\nA terminal for Linux in the spirit of iTerm2, written from scratch. It contains no code of iTerm2's.\nDesktop: {} · {}", crate::parser::VERSION, std::env::var("XDG_CURRENT_DESKTOP").unwrap_or(String::from("unknown")), std::env::var("XDG_SESSION_TYPE").unwrap_or(String::from("unknown"))));
+                page.bar();
+                page.fill();
+                page.button("!close", "Done", "default");
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 420.0, 0.0), "About openTerm2", "")
+            }
+            Kind::Shortcuts => {
+                let query = board.get("query").to_lowercase();
+                page.search("query", board.get("query"), "Search");
+                let mut rows = Vec::new();
+                for entry in actions::entries() {
+                    let keys = self.config.keys.of(entry, self.has_mac_keys);
+                    if keys.1 != 0 && entry.label.to_lowercase().contains(&query) {
+                        let text = if self.has_mac_keys { actions::spell_mac(keys) } else { actions::spell(keys) };
+                        rows.push(Row::new(&actions::id(entry.action), entry.label.trim_end_matches('…')).mark(&format!("key={}", text)));
+                    }
+                }
+                page.rows("chosen", "", "", "", &rows);
+                page.bar();
+                page.fill();
+                page.button("edit", "Change Shortcuts…", "");
+                page.end_bar();
+                self.head(board, "window", (0.0, 0.0, 460.0, 600.0), "Keyboard Shortcuts", "")
+            }
+            Kind::Console => {
+                let running: Vec<Row> = self.scripts.running.iter().map(|it| Row::new(it, it.rsplit('/').next().unwrap_or(it)).mark("dot=#30d158")).collect();
+                page.title("Running");
+                page.rows("script", board.get("script"), "", "stop=Stop", &running);
+                page.title("Log");
+                let from = self.scripts.log.len().saturating_sub(400);
+                page.add("code", "log", &self.scripts.log[from..].join("\n"), true, "", "end", "");
+                page.bar();
+                page.button("stop", "Stop Script", "");
+                page.button("clear", "Clear", "");
+                page.fill();
+                page.end_bar();
+                self.head(board, "window", (0.0, 0.0, 720.0, 520.0), "Script Console", "")
+            }
+            Kind::Remote => {
+                self.describe_remote(board, page);
+                self.head(board, "sheet", (0.0, 0.0, 560.0, 460.0), "Download Files", "")
+            }
+            Kind::Passwords => {
+                self.describe_passwords(board, page);
+                self.head(board, "sheet", (0.0, 0.0, 560.0, 460.0), "Password Manager", "")
+            }
+            Kind::Dashboard => {
+                self.describe_dashboard(board, page);
+                self.head(board, "window", (0.0, 0.0, 640.0, 440.0), "tmux Dashboard", "")
+            }
+            Kind::StatusBar => {
+                self.describe_status_editor(board, page);
+                self.head(board, "sheet", (0.0, 0.0, 780.0, 620.0), "Configure Status Bar", "")
+            }
+            Kind::Chat | Kind::InlineChat => {
+                self.describe_chat(board, page);
+                if board.kind == Kind::Chat {
+                    self.head(board, "window", (0.0, 0.0, 820.0, 640.0), "AI Chat", "")
+                } else {
+                    self.head(board, "over", (left + wide - 348.0, top + 8.0, 340.0, tall - 16.0), "AI Chat", "focus movable resizable")
+                }
+            }
+            Kind::Claude | Kind::ClaudeRemove => {
+                crate::claude::describe(board.kind == Kind::ClaudeRemove, page);
+                self.head(board, "sheet", (0.0, 0.0, 520.0, 0.0), "Claude Code Integration", "")
+            }
+            Kind::Workgroup => {
+                self.describe_workgroup(board, page);
+                self.head(board, "sheet", (0.0, 0.0, 760.0, 560.0), "Workgroup", "")
+            }
+            Kind::Review(name) => {
+                page.note(&format!("What should {} look at?", name));
+                page.area("text", board.get("text"), "", "Review the changes for bugs");
+                page.bar();
+                page.fill();
+                page.button("ok", "Start", "default");
+                page.end_bar();
+                self.head(board, "over", (left + 24.0, top + 24.0, (wide - 48.0).min(560.0), 170.0), "Code Review", "focus")
+            }
+            Kind::Ask(what, label) => {
+                page.note(&label);
+                page.add("text", "text", board.get("text"), true, "", "", "focus");
+                if let Ask::NewClipping(_) = what {
+                    page.area("detail", board.get("detail"), "Detail:", "Markdown");
+                }
+                page.bar();
+                page.fill();
+                page.button("!close", "Cancel", "");
+                page.button("ok", "OK", "default");
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 440.0, 0.0), "openTerm2", "")
+            }
+            Kind::Path(how) => {
+                let verb = match how.chars().next() {
+                    Some('>') => "Save as:",
+                    Some('/') => "Folder:",
+                    _ => "File:",
+                };
+                page.add("text", "text", board.get("text"), true, verb, "", "focus");
+                page.bar();
+                page.fill();
+                page.button("!close", "Cancel", "");
+                page.button("ok", "OK", "default");
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 520.0, 0.0), "openTerm2", "")
+            }
+            Kind::Alert(title, text, buttons) => {
+                page.title(&title);
+                if !text.is_empty() {
+                    page.note(&text);
+                }
+                page.bar();
+                page.fill();
+                let buttons = if buttons.is_empty() { vec![String::from("OK")] } else { buttons };
+                for (at, label) in buttons.iter().enumerate().rev() {
+                    page.button(&format!("answer:{}", at), label, if at == 0 { "default" } else { "" });
+                }
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 400.0, 0.0), "openTerm2", "")
+            }
+            Kind::Command(_, _, _) => {
+                page.note("A link wants to run a command. Look at it well: it does what you could do yourself.");
+                page.text("command", board.get("command"), "Command:", "", "");
+                page.add("folder", "folder", board.get("folder"), true, "Directory:", "~", "");
+                page.text("host", board.get("host"), "On this host, over ssh:", "user@example.com", "");
+                page.bar();
+                page.button("!close", "Cancel", "");
+                page.fill();
+                page.button("here", "Run in This Session", "");
+                page.button("tab", "Run in New Tab", "");
+                page.button("window", "Run in New Window", "");
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 560.0, 0.0), "Run a Command", "")
+            }
+            Kind::Import(text) => {
+                let found: Vec<Trigger> = Json::read(&text).map_or(Vec::new(), |it| it.items().iter().filter_map(Trigger::read).collect());
+                page.note(&format!("A link brings {} triggers. Choose the profile that gets them.", found.len()));
+                page.rows("trigger", "", "", "", &found.iter().enumerate().map(|(at, it)| Row::new(&at.to_string(), &it.label()).below(&it.with)).collect::<Vec<Row>>());
+                let names: Vec<(String, String)> = self.config.profiles.iter().map(|it| (it.name.clone(), it.name.clone())).collect();
+                let own = if board.get("profile").is_empty() { names[self.config.main].0.clone() } else { String::from(board.get("profile")) };
+                page.choice("profile", &own, "Profile:", &names, "");
+                page.bar();
+                page.fill();
+                page.button("!close", "Cancel", "");
+                page.button("ok", "Add Triggers", "default");
+                page.end_bar();
+                self.head(board, "sheet", (0.0, 0.0, 520.0, 380.0), "Import Triggers", "")
+            }
+            Kind::Rules => {
+                self.describe_rules(board, page);
+                self.head(board, "sheet", (0.0, 0.0, 720.0, 560.0), "Smart Selection Rules", "")
+            }
+        }
+    }
+
+    fn describe_find(&self, board: &Board, page: &mut Page) {
+        let search = self.sessions.get(&board.session).and_then(|it| it.search.as_ref());
+        let (query, count, current, is_regex) = search.map_or((String::new(), 0, 0, false), |it| (it.query.clone(), it.matches.len(), it.current, it.is_regex));
+        let status = if query.is_empty() { String::new() } else if count == 0 { String::from("No results") } else { format!("{} of {}", current + 1, count) };
+        page.bar();
+        page.search("query", &query, "Find");
+        page.add("menu", "option", "", true, "⌄", &find_options(self.config.values.get("find_case"), is_regex), "Options");
+        page.add("label", "", "", true, &status, "", "");
+        page.tool("before", "go-up-symbolic", "", count > 0, "Previous");
+        page.tool("next", "go-down-symbolic", "", count > 0, "Next");
+        page.tool("filter", "ot-filter", "no", true, "Show only lines with matches");
+        page.end_bar();
+    }
+
+    /// The rows of a list to choose from.
+    fn choices(&mut self, board: &Board) -> Vec<Row> {
+        let query = String::from(board.get("query"));
+        let id = board.session;
+        let host = self.host_key(id);
+        let now = clock();
+        let ago = |time: f64| if time <= 0.0 { String::new() } else if now - time < 60.0 { String::from("now") } else { format!("{} ago", spell_time(now - time)) };
+        let ranked = |rows: Vec<Row>, most: usize| -> Vec<Row> {
+            if query.is_empty() {
+                return rows.into_iter().take(most).collect();
+            }
+            let mut all: Vec<(i32, Row)> = rows.into_iter().filter_map(|it| Some((score(&it.text, &query).or(score(&it.below, &query).map(|it| it - 20))?, it))).collect();
+            all.sort_by_key(|it| -it.0);
+            all.into_iter().map(|it| it.1).take(most).collect()
+        };
+        match board.kind {
+            Kind::Commands => ranked(self.history.commands_of(&host).iter().map(|it| Row::new(&it.text, &it.text).below(&short_folder(&it.folder)).mark("mono=1").mark(&format!("right={}", ago(it.last)))).collect(), 200),
+            Kind::Folders => ranked(self.history.folders_of(&host).iter().map(|it| Row::new(&it.text, &short_folder(&it.text)).mark_if(it.folder == "*", "right=★")).collect(), 200),
+            Kind::Pastes => {
+                let one = |(at, it): (usize, &String)| {
+                    let count = it.lines().count();
+                    Row::new(&at.to_string(), it.trim().lines().next().unwrap_or("").chars().take(200).collect::<String>().as_str()).mark("mono=1").mark_if(count > 1, &format!("right={} lines", count))
+                };
+                ranked(self.pastes.iter().enumerate().map(one).collect(), 50)
+            }
+            Kind::Pages => {
+                // Bookmarks come first, with a star.
+                let marked = self.bookmarks.iter().map(|it| Row::new(&it.0, &it.1).below(&it.0).mark("right=★"));
+                let others = self.pages.iter().filter(|it| !self.bookmarks.iter().any(|own| own.0 == it.0)).map(|it| Row::new(&it.0, &it.1).below(&it.0));
+                ranked(marked.chain(others).collect(), 100)
+            }
+            Kind::Complete => {
+                let start = String::from(board.get("start"));
+                let typed = self.sessions.get(&id).filter(|it| it.is_at_prompt()).map_or(String::new(), |it| it.screen.typed());
+                let mut rows: Vec<Row> = Vec::new();
+                // Whole commands that go on from what was typed, and then words.
+                if !typed.trim().is_empty() {
+                    for it in self.history.commands_of(&host).iter().filter(|it| it.text.len() > typed.len() && it.text.starts_with(typed.as_str())).take(20) {
+                        rows.push(Row::new(&format!("c{}", &it.text[typed.len()..]), &it.text).mark("mono=1").mark("right=history"));
+                    }
+                }
+                if !start.is_empty() && !board.is_on("quiet") {
+                    let words = self.sessions.get(&id).map_or(Vec::new(), |it| it.words_like(&start, 40));
+                    rows.extend(words.iter().map(|it| Row::new(&format!("w{}", it.get(start.len()..).unwrap_or("")), it).mark("mono=1")));
+                    rows.extend(crate::app::files_like(&self.sessions.get(&id).map_or(String::new(), folder_of), &start).into_iter().map(|it| Row::new(&format!("w{}", it.get(start.len()..).unwrap_or("")), &it).mark("mono=1").mark("right=file")));
+                }
+                rows.dedup_by(|a, b| a.key == b.key);
+                ranked(rows, 20)
+            }
+            Kind::Pick => {
+                let session = self.sessions.get(&id);
+                let search = session.and_then(|it| it.search.as_ref());
+                let letters: Vec<char> = "asdfghjklqwertyuiopzxcvbnm1234567890".chars().collect();
+                let mut rows = Vec::new();
+                for ((from, to), letter) in search.map_or(&[][..], |it| &it.matches).iter().rev().zip(letters) {
+                    let text = session.map_or(String::new(), |it| it.text_range(*from, *to));
+                    rows.push(Row::new(&letter.to_string(), &text).mark("mono=1").mark(&format!("key={}", letter)));
+                }
+                rows
+            }
+            _ => {
+                let rows = self.quick_rows(id, &query);
+                rows.into_iter().take(80).collect()
+            }
+        }
+    }
+
+    /// Everything that Open Quickly finds.
+    fn quick_rows(&mut self, own: u64, query: &str) -> Vec<Row> {
+        let (command, words) = match query.strip_prefix('/') {
+            Some(rest) => rest.split_once(' ').map_or((rest, ""), |(command, words)| (command, words)),
+            None => ("", query),
+        };
+        if query == "/" {
+            return [("/a ", "Restore a window arrangement"), ("/f ", "Find an existing session"), ("/p ", "Change this session's profile"), ("/t ", "Open a new tab with a profile"), ("/s ", "Paste a snippet"), ("/m ", "Choose a menu item"), ("/w ", "Go to a named mark"), ("/c ", "Run a command from the history")]
+                .iter()
+                .map(|(key, text)| Row::new(&format!("query:{}", key), key).below(text))
+                .collect();
+        }
+        let wants = |letter: &str| command.is_empty() && !query.starts_with('/') || command == letter;
+        let mut all: Vec<(i32, Row)> = Vec::new();
+        let mut add = |row: Row, texts: &[&str], bonus: i32| {
+            let best = if words.is_empty() { Some(0) } else { texts.iter().filter_map(|it| score(it, words)).max() };
+            if let Some(points) = best {
+                all.push((points + bonus, row));
+            }
+        };
+        if wants("f") {
+            for (id, session) in self.sessions.iter() {
+                let (folder, title) = (short_folder(&folder_of(session)), &session.shown_title);
+                let state = session.status_text();
+                let below = [session.job.as_str(), &folder, &session.profile.name, &session.host].iter().filter(|it| !it.is_empty()).copied().collect::<Vec<&str>>().join(" · ");
+                let row = Row::new(&format!("show_session: {}", id), title).below(&below).mark_if(!state.is_empty(), &format!("right={}", state)).mark("icon=utilities-terminal-symbolic");
+                add(row, &[title, &session.job_line, &folder, &session.host, &session.user, &session.profile.name, &session.badge, &session.name], if *id == own { -30 } else { 30 });
+            }
+        }
+        let profiles: Vec<String> = self.config.profiles.iter().map(|it| it.name.clone()).collect();
+        for name in profiles.iter() {
+            if wants("t") {
+                add(Row::new(&format!("new_tab: {}", name), &format!("New tab: {}", name)).mark("icon=tab-new-symbolic"), &[name], 10);
+            }
+            if command == "p" || wants("p") && !words.is_empty() {
+                add(Row::new(&format!("set_profile: {}", name), &format!("Change profile to {}", name)).mark("icon=preferences-desktop-symbolic"), &[name], 0);
+            }
+        }
+        if wants("a") {
+            for name in crate::settings::arrangement_names() {
+                add(Row::new(&format!("restore: {}", name), &format!("Arrangement: {}", name)).mark("icon=view-grid-symbolic"), &[&name], 0);
+            }
+        }
+        if wants("s") {
+            for (title, json) in self.config.snippets() {
+                add(Row::new(&format!("snippet: {}", title), &format!("Snippet: {}", title)).below(json.text("text").lines().next().unwrap_or("")).mark("icon=edit-paste-symbolic"), &[&title, &json.text("text")], 0);
+            }
+            for (title, _) in self.config.custom_actions() {
+                add(Row::new(&format!("run_action: {}", title), &format!("Action: {}", title)).mark("icon=system-run-symbolic"), &[&title], 0);
+            }
+        }
+        if wants("w") {
+            for (id, name) in self.sessions.get(&own).map_or(Vec::new(), |it| it.named_marks()) {
+                add(Row::new(&format!("show_mark: {}", id), &format!("Mark: {}", name)).mark("icon=user-bookmarks-symbolic"), &[&name], 0);
+            }
+        }
+        if command == "m" || !words.is_empty() && command.is_empty() {
+            for entry in actions::entries() {
+                let label = entry.label.trim_end_matches('…');
+                let keys = self.config.keys.of(entry, self.has_mac_keys);
+                let text = if self.has_mac_keys { actions::spell_mac(keys) } else { actions::spell(keys) };
+                add(Row::new(&actions::id(entry.action), label).mark_if(keys.1 != 0, &format!("key={}", text)).mark("icon=open-menu-symbolic"), &[label], -10);
+            }
+        }
+        if command == "c" {
+            let host = self.host_key(own);
+            for it in self.history.commands_of(&host) {
+                add(Row::new(&format!("send_text: {}", it.text.replace('\\', "\\\\")), &it.text).mark("mono=1").mark("icon=utilities-terminal-symbolic"), &[&it.text], 0);
+            }
+        }
+        all.sort_by_key(|it| -it.0);
+        all.into_iter().map(|it| it.1).collect()
+    }
+
+    fn describe_command(&self, session: u64, id: u32, page: &mut Page) {
+        let Some((own, command)) = self.sessions.get(&session).and_then(|it| Some((it, it.command(id)?))) else {
+            return page.note("This command isn't in the history any more.");
+        };
+        page.add("code", "command", &command.text, true, "", "", "");
+        let mut fact = |label: &str, value: &str| {
+            if !value.is_empty() {
+                page.add("fact", "", value, true, label, "", "");
+            }
+        };
+        match command.status {
+            Some(0) => fact("Status:", "0 (success)"),
+            Some(status) => fact("Status:", &format!("{} (failure)", status)),
+            None => fact("Status:", "Still running"),
+        }
+        if command.started > 0.0 {
+            fact("Started:", &spell_date(command.started, "%Y-%m-%d %H:%M:%S"));
+            let end = if command.ended > 0.0 { command.ended } else { clock() };
+            fact("Running time:", &spell_time(end - command.started));
+        }
+        fact("Directory:", &short_folder(&command.folder));
+        if !command.host.is_empty() {
+            fact("Host:", &format!("{}@{}", command.user, command.host));
+        }
+        let output = own.output_lines(id).map_or(String::new(), |(from, to)| own.text_between(from, to));
+        fact("Size of the output:", &crate::monitor::spell_bytes(output.len() as f64));
+        page.bar();
+        page.button("again", "Run Again", "");
+        page.button("copy", "Copy Command", "");
+        page.button("output", "Copy Output", "");
+        page.end_bar();
+        page.bar();
+        page.button("select", "Select Output", "");
+        page.button("url", "Copy Command URL", "");
+        page.button("mark", "Add Named Mark…", "");
+        page.fill();
+        page.button("!close", "Done", "default");
+        page.end_bar();
+    }
+
+    // ---- Triggers and rules of a profile ----
+
+    /// The profile that an editor of triggers or rules is about.
+    fn edited_profile(&self, board: &Board) -> String {
+        if board.get("profile").is_empty() { self.sessions.get(&board.session).map_or(self.config.profiles[self.config.main].name.clone(), |it| it.profile.name.clone()) } else { String::from(board.get("profile")) }
+    }
+
+    fn describe_triggers(&mut self, board: &mut Board, page: &mut Page) {
+        let name = self.edited_profile(board);
+        let profile = self.config.profile(&name);
+        let all = &profile.triggers;
+        let chosen = board.get("chosen").split('\x1f').next().and_then(|it| it.parse::<usize>().ok()).filter(|it| *it < all.len()).or(if all.is_empty() { None } else { Some(0) });
+        page.note(&format!("Triggers of the profile “{}” run when a program prints something, or when something happens.", name));
+        let rows: Vec<Row> = all
+            .iter()
+            .enumerate()
+            .map(|(at, it)| {
+                let event = EVENTS.iter().find(|event| event.0 == it.event).map_or("", |it| it.1);
+                let what = if it.event == "text" { it.filter.clone() } else { format!("{} {}", event, it.filter) };
+                Row::new(&at.to_string(), &if it.name.is_empty() { what } else { it.name.clone() }).below(&format!("{} {}", it.action_label(), it.with)).mark(if it.is_on { "check=1" } else { "check=0" })
+            })
+            .collect();
+        page.rows("chosen", &chosen.map_or(String::new(), |it| it.to_string()), "Triggers", "toggle=Enable or Disable|up=Move Up|down=Move Down", &rows);
+        page.bar();
+        page.button("add", "+", "New trigger");
+        page.button_if(chosen.is_some(), "remove", "−", "Delete this trigger");
+        page.fill();
+        page.button("import", "Import…", "");
+        page.button_if(chosen.is_some(), "export", "Export…", "");
+        page.button_if(chosen.is_some(), "url", "Copy as URL", "");
+        page.end_bar();
+        if let Some(it) = chosen.map(|it| &all[it]) {
+            let (_, event, filter) = EVENTS.iter().find(|event| event.0 == it.event).copied().unwrap_or(EVENTS[0]);
+            let _ = event;
+            page.title("Trigger");
+            page.text("name", &it.name, "Name:", "Optional", "");
+            page.choice("event", &it.event, "When:", &EVENTS.iter().map(|it| (String::from(it.0), String::from(it.1))).collect::<Vec<(String, String)>>(), "What lets the trigger act.");
+            if !filter.is_empty() {
+                page.text("filter", &it.filter, &format!("{}:", filter), "", "");
+            }
+            let actions: Vec<(String, String)> = ACTIONS.iter().filter(|action| it.event == "text" || !ONLY_TEXT.contains(&action.0)).map(|it| (String::from(it.0), String::from(it.1))).collect();
+            page.choice("action", &it.action, "Action:", &actions, "");
+            let hint = ACTIONS.iter().find(|action| action.0 == it.action).map_or("", |it| it.2);
+            if !hint.is_empty() {
+                page.text("with", &it.with, "Parameter:", hint, "\\0 is what was found, \\1 to \\9 are its groups, and \\n, \\e and \\x1b are letters.");
+            }
+            page.text("job", &it.job, "Only while this job runs:", "Any", "");
+            if it.event == "text" {
+                page.switch("instant", it.is_instant, "Instant", "As soon as the text is there, and not only when its line is complete. Password prompts need this.");
+            }
+            page.switch("on", it.is_on, "Enabled", "");
+            if it.event == "text" && !it.filter.is_empty() {
+                if let Err(why) = crate::regex::Regex::new(&it.filter, false) {
+                    page.note(&format!("⚠ The regular expression has a mistake: {}", why));
+                }
+            }
+        }
+    }
+
+    /// Writes the triggers of a profile, and gives them to its sessions.
+    pub fn save_triggers(&mut self, profile: &str, all: &[Trigger]) {
+        let texts: Vec<String> = all.iter().map(|it| it.write().write()).collect();
+        self.save_numbered(profile, "trigger", &texts);
+        let ids: Vec<u64> = self.sessions.iter().filter(|it| it.1.profile.name == profile).map(|it| *it.0).collect();
+        for id in ids {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.triggers = crate::events::arm(&session.profile);
+            }
+        }
+        self.menus_changed();
+    }
+
+    /// Writes numbered lines, like `trigger.1`, and takes those away that are too many. No profile is the whole app.
+    pub fn save_numbered(&mut self, profile: &str, prefix: &str, values: &[String]) {
+        self.reload();
+        let section = if profile.is_empty() { None } else { self.config.section(profile).map(String::from) };
+        let known = if profile.is_empty() { self.config.values.clone() } else { self.config.profile(profile).values.clone() };
+        let old: Vec<String> = known.0.into_keys().filter(|it| it.strip_prefix(prefix).map_or(false, |it| it.starts_with('.'))).collect();
+        let mut text = self.config.text.clone();
+        for name in old {
+            text = config::edit(&text, section.as_deref(), &name, None);
+        }
+        for (at, value) in values.iter().enumerate() {
+            text = config::edit(&text, section.as_deref(), &format!("{}.{}", prefix, at + 1), Some(value));
+        }
+        self.save_config(&text);
+    }
+
+    pub fn save_config(&mut self, text: &str) {
+        if text != self.config.text {
+            if !config::write_file(&config::path(), text) {
+                self.menu.notify("Settings can't be saved", &config::path());
+            }
+            let given = std::mem::take(&mut self.config.given);
+            self.apply(config::Config::read(text, given));
+            self.requests.push(Request::Settings);
+            self.refresh_panel();
+        }
+    }
+
+    pub fn set_in_profile(&mut self, profile: &str, name: &str, value: &str) {
+        self.reload();
+        let section = self.config.section(profile).map(String::from);
+        let text = config::edit(&self.config.text.clone(), section.as_deref(), name, Some(value).filter(|it| !it.is_empty()));
+        self.save_config(&text);
+    }
+
+    /// Opens the editor with a new trigger that has this text as its expression.
+    pub fn add_trigger(&mut self, id: u64, text: &str) {
+        let Some(profile) = self.sessions.get(&id).map(|it| it.profile.name.clone()) else {
+            return;
+        };
+        let mut all = self.config.profile(&profile).triggers.clone();
+        let quoted: String = text.chars().flat_map(|it| if "\\.+*?()|[]{}^$".contains(it) { vec!['\\', it] } else { vec![it] }).collect();
+        all.push(Trigger { event: String::from("text"), filter: quoted, action: String::from("highlight"), with: String::from("{#ffffff,#d00000}"), is_on: true, ..Trigger::default() });
+        self.save_triggers(&profile, &all);
+        self.open_board(Kind::Triggers, id);
+        self.set_in_board("triggers", id, "chosen", &(all.len() - 1).to_string());
+    }
+
+    fn describe_rules(&mut self, board: &mut Board, page: &mut Page) {
+        let name = self.edited_profile(board);
+        let rules = self.config.profile(&name).rules.clone();
+        let chosen = board.get("chosen").parse::<usize>().unwrap_or(0).min(rules.len().saturating_sub(1));
+        page.note("Four clicks select what one of these finds at the pointer. The most precise ones come first, and then the longest match.");
+        let rows: Vec<Row> = rules.iter().enumerate().map(|(at, it)| Row::new(&at.to_string(), &it.name).below(&it.regex).mark(&format!("right={}", crate::trigger::PRECISIONS[it.precision.min(4) as usize]))).collect();
+        page.rows("chosen", &chosen.to_string(), "Rules", "", &rows);
+        page.bar();
+        page.button("add", "+", "New rule");
+        page.button("remove", "−", "Delete this rule");
+        page.fill();
+        page.button("defaults", "Load Defaults", "");
+        page.end_bar();
+        if let Some(rule) = rules.get(chosen) {
+            page.title("Rule");
+            page.text("name", &rule.name, "Name:", "", "");
+            page.text("regex", &rule.regex, "Regular expression:", "", "");
+            let precisions: Vec<(String, String)> = crate::trigger::PRECISIONS.iter().enumerate().map(|(at, it)| (at.to_string(), String::from(*it))).collect();
+            page.choice("precision", &rule.precision.to_string(), "Precision:", &precisions, "How sure it is that a match is what was meant.");
+            page.title("Action for Ctrl-click and the context menu");
+            let (title, action, with) = rule.actions.first().cloned().unwrap_or_default();
+            let mut kinds = pairs(&crate::trigger::SMART_ACTIONS);
+            kinds.insert(0, (String::new(), String::from("None")));
+            page.choice("action", &action, "Action:", &kinds, "");
+            if !action.is_empty() {
+                page.text("title", &title, "Title in the menu:", "", "");
+                page.text("with", &with, "Parameter:", "\\0", "\\0 is the match, \\1 to \\9 its groups, \\d the directory, \\u the user and \\h the host.");
+            }
+        }
+    }
+
+    // ---- Clippings ----
+
+    fn describe_clippings(&self, board: &mut Board, page: &mut Page) {
+        let Some(session) = self.sessions.get(&self.clippings_owner(board.session)) else {
+            return;
+        };
+        let count = session.clipping_history.len();
+        let at = board.get("at").parse::<usize>().unwrap_or(count).min(count);
+        let shown = session.clipping_history.get(at).unwrap_or(&session.clippings);
+        let chosen = String::from(board.get("chosen"));
+        let has_chosen = shown.iter().any(|it| chosen.split('\x1f').any(|id| id == it.id));
+        page.bar();
+        page.tool("before", "go-previous-symbolic", "", at > 0, "Older");
+        page.add("label", "", "", true, &if count > 0 { format!("{} of {}", at + 1, count + 1) } else { String::new() }, "", "");
+        page.tool("next", "go-next-symbolic", "", at < count, "Newer");
+        page.fill();
+        page.tool("add", "list-add-symbolic", "", at == count, "New clipping");
+        page.tool("remove", "list-remove-symbolic", "", has_chosen && at == count, "Delete");
+        page.tool("archive", "folder-symbolic", "", at == count && !shown.is_empty(), "Put these aside, and start with an empty list");
+        page.end_bar();
+        let rows: Vec<Row> = shown.iter().map(|it| Row::new(&it.id, if it.title.is_empty() { it.detail.lines().next().unwrap_or("") } else { &it.title }).below(it.detail.lines().next().unwrap_or("")).mark_if(!it.kind.is_empty(), &format!("right={}", it.kind))).collect();
+        page.rows("chosen", &chosen, "", "send=Send to Terminal|copy=Copy", &rows);
+        page.bar();
+        page.button_if(has_chosen, "send", "Send", "Types them into the terminal");
+        page.button_if(has_chosen, "copy", "Copy", "");
+        page.end_bar();
+    }
+
+    /// Types all clippings of a group into its main session, as one text.
+    pub fn send_clippings(&mut self, id: u64) {
+        let owner = self.clippings_owner(id);
+        let all = self.sessions.get(&owner).map_or(Vec::new(), |it| it.clippings.clone());
+        if all.is_empty() {
+            return;
+        }
+        let between = format!("\n{}\n", self.config.values.get("clipping_separator"));
+        let text = all.iter().map(|it| if it.detail.is_empty() { it.title.clone() } else { format!("{}\n{}", it.title, it.detail) }).collect::<Vec<String>>().join(&between);
+        self.paste_text(owner, &text, &Plan { is_asked: true, ..Plan::default() });
+        self.archive_clippings(owner);
+    }
+
+    /// The sessions of a workgroup share the clippings of their leader.
+    pub fn clippings_owner(&self, id: u64) -> u64 {
+        self.workgroups.iter().find(|it| it.has(id)).map_or(id, |it| it.leader)
+    }
+
+    pub fn add_clipping(&mut self, id: u64, kind: &str, title: &str, detail: &str) -> String {
+        let owner = self.clippings_owner(id);
+        let name = crate::session::new_uuid();
+        if let Some(session) = self.sessions.get_mut(&owner) {
+            session.clippings.push(Clipping { id: name.clone(), kind: String::from(kind), title: String::from(title), detail: String::from(detail) });
+        }
+        if !self.has_board("clippings", id) {
+            self.open_board(Kind::Clippings, id);
+        }
+        self.is_fresh = false;
+        name
+    }
+
+    pub fn delete_clipping(&mut self, id: u64, name: &str) {
+        let owner = self.clippings_owner(id);
+        if let Some(session) = self.sessions.get_mut(&owner) {
+            session.clippings.retain(|it| it.id != name);
+        }
+        self.is_fresh = false;
+    }
+
+    pub fn archive_clippings(&mut self, id: u64) {
+        let owner = self.clippings_owner(id);
+        if let Some(session) = self.sessions.get_mut(&owner).filter(|it| !it.clippings.is_empty()) {
+            let all = std::mem::take(&mut session.clippings);
+            session.clipping_history.push(all);
+        }
+        self.is_fresh = false;
+    }
+
+    /// Some clippings as text: the title in bold above the text.
+    fn clippings_text(&self, board: &Board) -> String {
+        let Some(session) = self.sessions.get(&self.clippings_owner(board.session)) else {
+            return String::new();
+        };
+        let count = session.clipping_history.len();
+        let at = board.get("at").parse::<usize>().unwrap_or(count).min(count);
+        let shown = session.clipping_history.get(at).unwrap_or(&session.clippings);
+        let one = |it: &Clipping| if it.title.is_empty() { it.detail.clone() } else { format!("**{}**\n{}", it.title, it.detail) };
+        let texts: Vec<String> = shown.iter().filter(|it| board.get("chosen").split('\x1f').any(|id| id == it.id)).map(one).collect();
+        texts.join(&format!("\n{}\n", self.config.values.get("clipping_separator")))
+    }
+
+    // ---- Cockpit ----
+
+    fn describe_cockpit(&mut self, board: &mut Board, page: &mut Page) {
+        let (order, filter, query) = (String::from(board.get("order")), String::from(board.get("only")), String::from(board.get("query")));
+        page.bar();
+        page.choice("order", &order, "", &pairs(&[("status", "Status"), ("window", "Window"), ("workgroup", "Workgroup")]), "How the list is grouped");
+        page.search("query", &query, "Search");
+        page.tool("bell", "preferences-system-notifications-symbolic", "", !board.get("chosen").is_empty(), "Tell me when the chosen session's status changes");
+        page.end_bar();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for session in self.sessions.values() {
+            *counts.entry(session.status_text()).or_insert(0) += 1;
+        }
+        let mut options = vec![(String::new(), format!("All ({})", self.sessions.len()))];
+        options.extend(counts.iter().filter(|it| !it.0.is_empty()).map(|(name, count)| (name.clone(), format!("{} ({})", name, count))));
+        page.choice("only", &filter, "", &options, "");
+        let ranks = self.config.values.words("status_order");
+        let rank = |text: &str| ranks.iter().position(|it| text.to_lowercase().contains(&it.to_lowercase())).unwrap_or(ranks.len());
+        let mut rows: Vec<Row> = Vec::new();
+        let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
+        if order == "workgroup" {
+            for group in self.workgroups.iter() {
+                groups.push((group.name.clone(), group.sessions()));
+            }
+        } else {
+            for (at, window) in self.windows.iter().enumerate() {
+                groups.push((format!("{}. {}", at + 1, window.title), window.tabs.iter().flat_map(panes_of).collect()));
+            }
+            if !self.buried.is_empty() {
+                groups.push((String::from("Buried"), self.buried.clone()));
+            }
+        }
+        for (name, mut ids) in groups {
+            if order == "status" {
+                ids.sort_by_key(|id| self.sessions.get(id).map_or(99, |it| rank(&it.status_text())));
+            }
+            let shown: Vec<Row> = ids
+                .iter()
+                .filter_map(|id| {
+                    let session = self.sessions.get(id)?;
+                    let status = session.shown_status().unwrap_or_default();
+                    let is_wanted = (filter.is_empty() || status.text == filter) && (query.is_empty() || score(&session.shown_title, &query).is_some());
+                    if !is_wanted {
+                        return None;
+                    }
+                    let below = [status.text.as_str(), status.detail.as_str()].iter().filter(|it| !it.is_empty()).copied().collect::<Vec<&str>>().join(" – ");
+                    Some(Row::new(&id.to_string(), &session.shown_title).below(&below).mark("depth=1").mark_if(status.dot != 0, &format!("dot=#{:06x}", status.dot & 0xffffff)).mark_if(!session.job.is_empty(), &format!("right={}", session.job)))
+                })
+                .collect();
+            if !shown.is_empty() {
+                rows.push(Row::new("", &name).mark("bold=1").mark("head=1"));
+                rows.extend(shown);
+            }
+        }
+        page.rows("chosen", board.get("chosen"), "", "", &rows);
+        page.area("text", board.get("text"), "", "A command for the chosen sessions. Shift+Return sends it");
+        page.bar();
+        let count = board.get("chosen").split('\x1f').filter(|it| !it.is_empty()).count();
+        page.note(&if count == 0 { String::from("Choose sessions to send to") } else { format!("To {} {}", count, if count == 1 { "session" } else { "sessions" }) });
+        page.fill();
+        page.button_if(count > 0, "send", "Send", "");
+        page.end_bar();
+    }
+
+    // ---- What the user does with panels ----
+
+    /// Something in a panel was used. Names with `!` at their end are for Return or a double click.
+    pub fn board_set(&mut self, id: u64, name: &str, value: &str) {
+        let Some(at) = self.boards.all.iter().position(|it| it.id == id) else {
+            return;
+        };
+        self.is_fresh = false;
+        if name == "!close" {
+            return self.close_board(id);
+        }
+        if name == "!place" {
+            let numbers: Vec<f32> = value.split(',').filter_map(|it| it.parse().ok()).collect();
+            if let [x, y, width, height] = numbers[..] {
+                self.board_moved(at, (x, y, width, height));
+            }
+            return;
+        }
+        if name == "open_page" {
+            // From a host that can't show the page itself.
+            return self.requests.push(Request::Url(String::from(value)));
+        }
+        let value = unlines(value);
+        let is_enter = name.ends_with('!');
+        let plain = name.trim_end_matches('!');
+        if !is_enter && !name.contains(':') {
+            self.boards.all[at].put(plain, &value);
+            // The host has what it just told us.
+            let board = &mut self.boards.all[at];
+            board.told.clear();
+        }
+        let (kind, session) = (self.boards.all[at].kind.clone(), self.boards.all[at].session);
+        let get = |app: &App, name: &str| app.boards.all.get(at).map_or(String::new(), |it| String::from(it.get(name)));
+        match kind {
+            Kind::Find => self.find_set(id, session, plain, &value, is_enter),
+            Kind::Filter => match plain {
+                "query" if !is_enter => {
+                    let (case, is_regex) = (case_of(self.config.values.get("find_case")), get(self, "regex") == "yes");
+                    if let Some(session) = self.sessions.get_mut(&session) {
+                        if value.is_empty() { session.lens = None } else { session.filter(&value, case, is_regex) }
+                    }
+                    self.stale_session(session);
+                }
+                "option" => {
+                    self.board_option(id, &value);
+                    let query = get(self, "query");
+                    self.board_set(id, "query", &query);
+                }
+                _ => {}
+            },
+            Kind::FindGlobally => match (plain, is_enter) {
+                ("option", _) => self.board_option(id, &value),
+                ("result", _) => {
+                    let (to, line) = value.split_once(':').unwrap_or(("0", ""));
+                    let to = to.parse::<u64>().unwrap_or(0);
+                    let query = get(self, "query");
+                    let (case, is_regex) = (case_of(self.config.values.get("find_case")), get(self, "regex") == "yes");
+                    self.reveal_session(to);
+                    if let (Some(index), Some(session)) = (self.window_of(to), self.sessions.get_mut(&to)) {
+                        session.search_with(&query, case, is_regex);
+                        if let Ok(line) = line.parse::<u64>() {
+                            session.reveal(line);
+                            let at = session.search.as_ref().and_then(|it| it.matches.iter().position(|it| it.0.0 == line));
+                            if let (Some(at), Some(search)) = (at, &mut session.search) {
+                                search.current = at;
+                            }
+                        }
+                        self.redraw(index);
+                    }
+                }
+                _ => {}
+            },
+            Kind::Quickly | Kind::Complete | Kind::Commands | Kind::Folders | Kind::Pastes | Kind::Pages | Kind::Pick => {
+                if plain == "query" && !is_enter {
+                    let query = get(self, "query");
+                    self.boards.all[at].put("chosen", "");
+                    if kind == Kind::Pick && query.chars().count() == 1 {
+                        self.close_board(id);
+                        self.chose(&kind, session, &query, "");
+                    }
+                    return;
+                }
+                if let Some(option) = name.strip_prefix("chosen:") {
+                    return self.chose(&kind, session, &value, option);
+                }
+                if is_enter || name == "tab" {
+                    let chosen = if plain == "chosen" && !value.is_empty() { value } else { get(self, "chosen") };
+                    if let Some(query) = chosen.strip_prefix("query:") {
+                        let query = String::from(query);
+                        self.boards.all[at].put("query", &query);
+                        return;
+                    }
+                    self.close_board(id);
+                    if !chosen.is_empty() {
+                        self.chose(&kind, session, &chosen, if name == "tab" { "tab" } else { "" });
+                    }
+                }
+            }
+            Kind::Paste => {
+                let board = &self.boards.all[at];
+                let tab = board.get("tab").parse::<usize>().unwrap_or(4);
+                let changes = board.all_on("do.");
+                let new = |board: &Board| paste::change(board.get("text"), &changes, tab, board.get("regex"), board.get("with"));
+                match plain {
+                    "apply" => {
+                        let text = new(board);
+                        let board = &mut self.boards.all[at];
+                        board.put("text", &text);
+                        board.put("regex", "");
+                        paste::CHANGES.iter().filter(|it| it.0 != "bracket").for_each(|it| board.put(&format!("do.{}", it.0), "no"));
+                    }
+                    "ok" => {
+                        let plan = Plan { is_asked: true, is_plain: !changes.iter().any(|it| it == "bracket"), chunk: board.get("chunk").parse().unwrap_or(0), delay: board.get("delay").parse::<f64>().unwrap_or(0.0) / 1000.0, ..Plan::default() };
+                        let text = new(board);
+                        self.close_board(id);
+                        self.paste_text(session, &text, &plan);
+                    }
+                    _ => {}
+                }
+            }
+            Kind::PasteQuestion(_, text, is_tabs) => {
+                let text = match plain {
+                    "ok" => text,
+                    "one" => text.lines().map(|it| it.trim()).collect::<Vec<&str>>().join(" "),
+                    "trim" => String::from(text.trim_end_matches(['\n', '\r'])),
+                    "tabs" => text.replace('\t', &" ".repeat(self.config.values.number("tab_spaces", 1.0, 16.0) as usize)),
+                    _ => return,
+                };
+                if get(self, "never") == "yes" {
+                    let is_line = text.trim_end().lines().count() <= 1;
+                    self.set(if is_tabs { "warn_tabs" } else if is_line { "warn_newline" } else { "warn_lines" }, "no");
+                }
+                self.close_board(id);
+                self.paste_text(session, &text, &Plan { is_asked: true, ..Plan::default() });
+            }
+            Kind::Composer => match plain {
+                "text" if is_enter => self.send_composed(id, session, &value),
+                "ok" => {
+                    let text = get(self, "text");
+                    self.send_composed(id, session, &text);
+                }
+                "history" => self.open_board(Kind::Commands, session),
+                "ai" => {
+                    let text = get(self, "text");
+                    self.ask_for_command(id, session, &text);
+                }
+                _ => {}
+            },
+            Kind::Note => match plain {
+                "text" => {
+                    if let Some(note) = self.sessions.get_mut(&session).and_then(|it| it.note.as_mut()) {
+                        note.text = value;
+                    }
+                }
+                "collapse" => {
+                    if let Some(note) = self.sessions.get_mut(&session).and_then(|it| it.note.as_mut()) {
+                        note.is_collapsed = !note.is_collapsed;
+                    }
+                }
+                _ => {}
+            },
+            Kind::Annotation(tag) => match plain {
+                "text" if !is_enter => {
+                    if let Some(Note::Annotation { text, .. }) = self.sessions.get_mut(&session).and_then(|it| it.screen.notes.get_mut(&tag)) {
+                        *text = value;
+                    }
+                    self.stale_session(session);
+                }
+                "delete" => {
+                    if let Some(session) = self.sessions.get_mut(&session) {
+                        let line = session.screen.find_tag(tag).map(|it| it.0);
+                        session.screen.untag(tag);
+                        line.map(|it| session.screen.touch(it));
+                    }
+                    self.close_board(id);
+                }
+                _ => self.close_board(id),
+            },
+            Kind::Info(command) => {
+                if plain == "again" {
+                    self.close_board(id);
+                }
+                self.command_menu(session, &format!("{} {}", plain, command));
+            }
+            Kind::Triggers => self.triggers_set(at, name, &value),
+            Kind::Rules => self.rules_set(at, plain, &value),
+            Kind::Clippings => self.clippings_set(id, session, name, &value),
+            Kind::Profiles => {
+                let chosen: Vec<String> = get(self, "chosen").split('\x1f').filter(|it| !it.is_empty()).map(String::from).collect();
+                let what = match (plain, is_enter) {
+                    ("query" | "chosen", true) => if value == "shift" { "window" } else { "tab" },
+                    ("window" | "tab" | "beside" | "below" | "float" | "tabs", _) => plain,
+                    ("edit", _) | ("chosen:edit", _) => {
+                        self.editor.show_profile(chosen.first().map_or("", |it| it.as_str()));
+                        self.requests.push(Request::ShowSettings);
+                        self.requests.push(Request::Settings);
+                        return;
+                    }
+                    ("closes", _) => {
+                        self.boards.all[at].put("stays", if value == "yes" { "no" } else { "yes" });
+                        return;
+                    }
+                    _ => return,
+                };
+                if !self.boards.all[at].is_on("stays") {
+                    self.close_board(id);
+                }
+                for (at, name) in chosen.iter().enumerate() {
+                    let what = match what {
+                        "beside" => "split_beside",
+                        "below" => "split_below",
+                        "float" => "new_floating",
+                        "tabs" if at == 0 => "new_window",
+                        "window" => "new_window",
+                        _ => "new_tab",
+                    };
+                    let front = self.front_session().unwrap_or(0);
+                    self.run(front, &Deed::new(what, name));
+                }
+            }
+            Kind::Cockpit => match (plain, is_enter) {
+                ("chosen", true) => self.reveal_session(value.parse().unwrap_or(0)),
+                ("chosen", false) if !value.contains('\x1f') => self.reveal_session(value.parse().unwrap_or(0)),
+                ("send", _) | ("text", true) => {
+                    let text = get(self, "text");
+                    let to: Vec<u64> = get(self, "chosen").split('\x1f').filter_map(|it| it.parse().ok()).collect();
+                    for id in to.iter() {
+                        if let Some(session) = self.sessions.get_mut(id) {
+                            session.send(format!("{}\r", text).as_bytes());
+                        }
+                    }
+                    self.boards.all[at].put("text", "");
+                }
+                ("bell", _) => {
+                    let to = get(self, "chosen").split('\x1f').next().and_then(|it| it.parse::<u64>().ok());
+                    if let Some(index) = to.and_then(|it| self.window_of(it)) {
+                        self.windows[index].watches_status = true;
+                        self.menus_changed();
+                    }
+                }
+                _ => {}
+            },
+            Kind::Toolbelt => self.tool_set(at, name, &value),
+            Kind::Popover(..) => {}
+            Kind::Suppressed => {
+                match plain {
+                    "one" => drop(self.remembered.remove(&get(self, "chosen"))),
+                    "all" => self.remembered.clear(),
+                    _ => return,
+                }
+                self.save_remembered();
+            }
+            Kind::Tip => match plain {
+                "next" | "before" => {
+                    let count = crate::help::TIPS.len();
+                    let at_tip = get(self, "at").parse::<usize>().unwrap_or(0);
+                    let next = (at_tip + if plain == "next" { 1 } else { count - 1 }) % count;
+                    self.boards.all[at].put("at", &next.to_string());
+                    self.remembered.insert(String::from("last_tip"), next.to_string());
+                    self.save_remembered();
+                }
+                "daily" => self.set("show_tips", &value),
+                _ => {}
+            },
+            Kind::Shortcuts => {
+                if plain == "edit" {
+                    self.editor.go_to("keys");
+                    self.requests.push(Request::ShowSettings);
+                    self.requests.push(Request::Settings);
+                } else if is_enter {
+                    if let Some(action) = actions::by_id(&value) {
+                        let index = self.front_index().unwrap_or(0);
+                        self.act(index, action);
+                    }
+                }
+            }
+            Kind::Console => match plain {
+                "stop" | "script:stop" => {
+                    let name = get(self, "script");
+                    self.stop_script(&name);
+                }
+                "clear" => self.scripts.log.clear(),
+                _ => {}
+            },
+            Kind::Remote => self.remote_set(at, plain, &value, is_enter),
+            Kind::Passwords => self.passwords_set(id, name, &value),
+            Kind::Dashboard => self.dashboard_set(at, name, &value),
+            Kind::StatusBar => self.status_editor_set(at, name, &value),
+            Kind::Chat | Kind::InlineChat => self.chat_set(id, session, name, &value),
+            Kind::Claude | Kind::ClaudeRemove => {
+                if plain == "ok" {
+                    let result = if kind == Kind::Claude { crate::claude::install(&crate::app::data_folder()) } else { crate::claude::remove() };
+                    if kind == Kind::Claude && result.is_ok() {
+                        self.add_claude_triggers();
+                    }
+                    self.close_board(id);
+                    self.menus_changed();
+                    match result {
+                        Ok(text) => self.show_alert("Claude Code Integration", &text, Vec::new()),
+                        Err(why) => self.show_alert("That didn't work", &why, Vec::new()),
+                    }
+                }
+            }
+            Kind::Workgroup => self.workgroup_set(at, name, &value),
+            Kind::Review(_) => {
+                if is_enter || plain == "ok" {
+                    let text = get(self, "text");
+                    self.close_board(id);
+                    self.start_review(session, &text);
+                }
+            }
+            Kind::Ask(what, _) => {
+                if is_enter || plain == "ok" {
+                    let text = get(self, "text");
+                    let detail = get(self, "detail");
+                    if let Some(at) = self.boards.all.iter().position(|it| it.id == id) {
+                        self.boards.all.remove(at);
+                        self.panel_gone(id);
+                    }
+                    self.answered(what, &text, &detail);
+                }
+            }
+            Kind::Path(_) => {
+                if is_enter || plain == "ok" {
+                    let path = config::full_path(get(self, "text").trim());
+                    self.forget_board(id);
+                    self.file_chosen(&path);
+                }
+            }
+            Kind::Alert(_, _, _) => {
+                if let Some(at) = plain.strip_prefix("answer:").and_then(|it| it.parse::<usize>().ok()) {
+                    self.alert_closed(id, at);
+                    self.forget_board(id);
+                }
+            }
+            Kind::Command(_, _, _) => {
+                if !matches!(plain, "here" | "tab" | "window") {
+                    return;
+                }
+                let (command, folder, host) = (get(self, "command"), get(self, "folder"), get(self, "host"));
+                self.close_board(id);
+                let mut line = if folder.trim().is_empty() { command } else { format!("cd {} && {}", paste::shell_word(&config::full_path(folder.trim())), command) };
+                if !host.trim().is_empty() {
+                    line = format!("ssh -t {} {}", paste::shell_word(host.trim()), paste::shell_word(&line));
+                }
+                match plain {
+                    "here" => self.send_to(session, format!("{}\r", line).as_bytes()),
+                    _ => self.run_in_window(&line, plain == "window"),
+                }
+            }
+            Kind::Import(text) => {
+                if plain == "ok" {
+                    let own = get(self, "profile");
+                    let own = if own.is_empty() { self.config.profiles[self.config.main].name.clone() } else { own };
+                    let mut all = self.config.profile(&own).triggers.clone();
+                    all.extend(Json::read(&text).map_or(Vec::new(), |it| it.items().iter().filter_map(Trigger::read).collect()));
+                    self.close_board(id);
+                    self.save_triggers(&own, &all);
+                }
+            }
+            Kind::About => {}
+        }
+        if let Some(index) = self.window_of(session) {
+            self.redraw(index);
+        }
+    }
+
+    fn board_moved(&mut self, at: usize, place: (f32, f32, f32, f32)) {
+        let board = &mut self.boards.all[at];
+        board.place = Some(place);
+        let (kind, session, window) = (board.kind.clone(), board.session, board.window);
+        if kind == Kind::Note {
+            if let Some(note) = self.sessions.get_mut(&session).and_then(|it| it.note.as_mut()) {
+                note.place = Some(place);
+            }
+        }
+        let _ = window;
+    }
+
+    fn board_option(&mut self, id: u64, option: &str) {
+        match option {
+            "regex" => {
+                if let Some(board) = self.board_mut(id) {
+                    let is_on = board.is_on("regex");
+                    board.put("regex", if is_on { "no" } else { "yes" });
+                }
+            }
+            case => self.set("find_case", case),
+        }
+    }
+
+    // ---- Find and filter ----
+
+    pub fn open_find(&mut self, index: usize, id: u64, query: Option<String>) {
+        if !self.has_boards {
+            self.windows[index].is_finding = true;
+            self.windows[index].is_stale = true;
+        }
+        let case = case_of(self.config.values.get("find_case"));
+        if let Some(session) = self.sessions.get_mut(&id) {
+            // The last query, or what is selected if that is part of a line.
+            let selected = query.or(session.selected_text().filter(|text| !text.is_empty() && !text.contains('\n')));
+            let query = selected.or(session.search.as_ref().map(|it| it.query.clone())).unwrap_or(String::new());
+            session.search_with(&query, case, false);
+        }
+        if self.has_boards {
+            self.open_board(Kind::Find, id);
+        }
+    }
+
+    fn find_set(&mut self, id: u64, session: u64, name: &str, value: &str, is_enter: bool) {
+        let case = case_of(self.config.values.get("find_case"));
+        let is_swapped = self.config.is_on("find_swapped");
+        match name {
+            "option" => return self.find_option(0, session, value),
+            "filter" => {
+                let query = self.sessions.get(&session).and_then(|it| it.search.as_ref()).map_or(String::new(), |it| it.query.clone());
+                self.close_board(id);
+                self.open_board(Kind::Filter, session);
+                if let Some(board) = self.boards.all.iter().find(|it| it.kind == Kind::Filter && it.session == session).map(|it| it.id) {
+                    self.board_set(board, "query", &query);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.sessions.get(&session).map_or(false, |it| it.is_web()) {
+            match (name, is_enter) {
+                ("query", false) => self.tell_web(session, &format!("find {}", value)),
+                ("query", true) => self.tell_web(session, if value == "shift" { "find-before" } else { "find-next" }),
+                ("next", _) => self.tell_web(session, "find-next"),
+                ("before", _) => self.tell_web(session, "find-before"),
+                _ => {}
+            }
+            return;
+        }
+        let Some(own) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        match (name, is_enter) {
+            // From the end upwards is what people want in a terminal.
+            ("query", true) => own.next_match((value != "shift") != is_swapped),
+            ("query", false) => {
+                let is_regex = own.search.as_ref().map_or(false, |it| it.is_regex);
+                own.search_with(value, case, is_regex);
+            }
+            ("next", _) => own.next_match(false),
+            ("before", _) => own.next_match(true),
+            ("tab", _) => {
+                // Copying without a mouse: the match becomes the selection, and Tab makes it longer.
+                if own.selection.is_none() {
+                    own.select_match();
+                } else {
+                    own.move_selection(value == "shift", if value == "shift" { "-1 word" } else { "1 word" });
+                }
+                if let Some(text) = own.selected_text() {
+                    self.copy(1, text);
+                }
+            }
+            _ => {}
+        }
+        self.stale_session(session);
+    }
+
+    pub fn find_option(&mut self, _index: usize, id: u64, option: &str) {
+        if option != "regex" {
+            self.set("find_case", option);
+        }
+        let case = case_of(self.config.values.get("find_case"));
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some((query, is_regex)) = session.search.as_ref().map(|it| (it.query.clone(), it.is_regex)) {
+                session.search_with(&query, case, is_regex != (option == "regex"));
+            }
+        }
+        self.stale_session(id);
+    }
+
+    pub fn end_filter(&mut self, id: u64) {
+        let board = self.boards.all.iter().find(|it| it.kind == Kind::Filter && it.session == id).map(|it| it.id);
+        if let Some(board) = board {
+            self.forget_board(board);
+        }
+        if let Some(session) = self.sessions.get_mut(&id) {
+            // What was looked at stays in sight.
+            let line = session.lens.as_ref().map(|_| session.line_at(0));
+            session.lens = None;
+            if let Some(line) = line {
+                session.scroll_to(line);
+            }
+        }
+        self.stale_session(id);
+        self.menus_changed();
+    }
+
+    // ---- Lists ----
+
+    fn chose(&mut self, kind: &Kind, id: u64, key: &str, option: &str) {
+        let host = self.host_key(id);
+        match (kind, option) {
+            (Kind::Commands | Kind::Folders, "forget") => self.history.forget(&host, key),
+            (Kind::Folders, "star") => self.history.star_folder(&host, key),
+            (Kind::Commands, "copy") => self.copy(0, String::from(key)),
+            (Kind::Commands, "folder") => {
+                let folder = self.history.commands_of(&host).iter().find(|it| it.text == key).map(|it| it.folder.clone());
+                if let Some(folder) = folder {
+                    self.send_to(id, format!("cd {}\r", paste::escape(&folder)).as_bytes());
+                }
+            }
+            (Kind::Pastes, option) => {
+                let at = key.parse::<usize>().unwrap_or(usize::MAX);
+                if let Some(text) = self.pastes.get(at).cloned() {
+                    match option {
+                        "copy" => self.copy(0, text),
+                        "forget" => drop(self.pastes.remove(at)),
+                        _ => self.paste_text(id, &text, &Plan::default()),
+                    }
+                }
+            }
+            (Kind::Commands, _) => {
+                // For the composer, if that is open.
+                if self.has_board("composer", id) {
+                    self.set_in_board("composer", id, "text", key);
+                } else {
+                    self.replace_typed(id, key);
+                }
+            }
+            (Kind::Folders, _) => {
+                let is_empty = self.sessions.get(&id).map_or(true, |it| it.is_at_prompt() && it.screen.typed().trim().is_empty());
+                let path = paste::escape(key);
+                self.send_to(id, if is_empty { format!("cd {}\r", path) } else { path }.as_bytes());
+            }
+            (Kind::Pages, "tab") => self.open_page(id, key, "tab"),
+            (Kind::Pages, "copy") => self.copy(0, String::from(key)),
+            (Kind::Pages, "forget") => self.forget_page(key),
+            (Kind::Pages, _) => self.tell_web(id, &format!("go {}", key)),
+            (Kind::Complete, _) => {
+                let rest: String = key.chars().skip(1).collect();
+                self.send_to(id, rest.as_bytes());
+                if option == "tab" {
+                    // The next word can be completed at once.
+                    self.open_board(Kind::Complete, id);
+                }
+            }
+            (Kind::Pick, _) => {
+                let letters = "asdfghjklqwertyuiopzxcvbnm1234567890";
+                let at = letters.chars().position(|it| key.starts_with(it)).unwrap_or(usize::MAX);
+                let found = self.sessions.get(&id).and_then(|it| {
+                    let (from, to) = *it.search.as_ref()?.matches.iter().rev().nth(at)?;
+                    Some((it.text_range(from, to), from))
+                });
+                if let Some((text, place)) = found {
+                    self.open_target(id, &text, Some(place));
+                }
+            }
+            (Kind::Quickly, _) => self.run(id, &Deed::read(key)),
+            _ => {}
+        }
+    }
+
+    /// Puts a command at the prompt instead of what is typed there.
+    fn replace_typed(&mut self, id: u64, text: &str) {
+        let typed = self.sessions.get(&id).map_or(String::new(), |it| it.screen.typed());
+        if !typed.trim().is_empty() {
+            // Ctrl+E and Ctrl+U clear the line in every shell.
+            self.send_to(id, b"\x05\x15");
+        }
+        self.send_to(id, text.as_bytes());
+    }
+
+    fn send_composed(&mut self, board: u64, id: u64, text: &str) {
+        let typed = self.board(board).map_or(String::new(), |it| String::from(it.get("typed")));
+        if !typed.trim().is_empty() {
+            self.send_to(id, b"\x05\x15");
+        }
+        self.close_board(board);
+        let lines = text.trim_end_matches('\n');
+        let is_bracketed = self.sessions.get(&id).map_or(false, |it| it.screen.modes.bracketed) && lines.contains('\n');
+        let data = if is_bracketed { format!("\x1b[200~{}\x1b[201~\r", lines) } else { format!("{}\r", lines.replace('\n', "\r")) };
+        self.send_to(id, data.as_bytes());
+    }
+
+    /// Something about a command: "copy 12" and so on.
+    pub fn command_menu(&mut self, id: u64, what: &str) {
+        let (what, command) = what.split_once(' ').unwrap_or((what, "0"));
+        let command = command.parse::<u32>().unwrap_or(0);
+        let Some((text, folder, host)) = self.sessions.get(&id).and_then(|it| it.command(command)).map(|it| (it.text.clone(), it.folder.clone(), if it.host.is_empty() { String::new() } else { format!("{}@{}", it.user, it.host) })) else {
+            return;
+        };
+        match what {
+            "again" => self.send_to(id, format!("{}\r", text).as_bytes()),
+            "copy" => self.copy(0, text),
+            "output" | "select" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    if let Some((from, to)) = session.output_lines(command) {
+                        if what == "output" {
+                            let text = session.text_between(from, to);
+                            self.copy(0, text);
+                        } else {
+                            session.selection = Some(crate::session::Selection::new(crate::session::Grain::Letters, (from, 0), (to - 1, session.screen.columns)));
+                            session.reveal(from);
+                        }
+                    }
+                }
+            }
+            "both" => {
+                let text = self.command_text(id, command);
+                self.copy(0, text);
+            }
+            "url" => {
+                let place = if host.is_empty() { String::new() } else { format!("//{}", host) };
+                let encode = |text: &str| crate::vars::url_encode(text).replace('&', "%26").replace('+', "%2B").replace('=', "%3D");
+                self.copy(0, format!("iterm2:{}/command?c={}&d={}", place, encode(&text), encode(&folder)));
+            }
+            "info" => self.open_board(Kind::Info(command), id),
+            "mark" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    if let Some((line, _)) = session.screen.find_tag(command) {
+                        let name = if text.is_empty() { String::from("Prompt") } else { text };
+                        session.screen.tag(line, 0, 0, Note::Mark(name));
+                        session.screen.touch(line);
+                    }
+                }
+                self.menus_changed();
+            }
+            "save" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.chosen = Some(command);
+                }
+                self.ask_file(Ask::Contents(id), ">Command.txt");
+            }
+            "fold" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    if let Some((from, to)) = session.output_lines(command) {
+                        session.screen.fold(from, to);
+                        session.printed += 1;
+                    }
+                }
+            }
+            "chat" => self.ask_ai(id, true),
+            _ => {}
+        }
+        self.session_changed(id);
+    }
+
+    // ---- Answers ----
+
+    fn answered(&mut self, what: Ask, text: &str, detail: &str) {
+        match what {
+            Ask::NamedMark(id) => {
+                if let Some(session) = self.sessions.get_mut(&id).filter(|_| !text.trim().is_empty()) {
+                    let line = if session.view.is_some() { session.top() } else { session.screen.cursor_line() };
+                    session.screen.tag(line, 0, 0, Note::Mark(String::from(text.trim())));
+                    session.screen.touch(line);
+                }
+                self.menus_changed();
+            }
+            Ask::Coprocess(id) if !text.trim().is_empty() => self.start_coprocess(id, text, false),
+            Ask::WindowTitle(id) => {
+                if let Some(index) = self.window(id) {
+                    self.windows[index].title_format = String::from(text);
+                    self.windows[index].is_bar_stale = true;
+                    self.refresh_title(index);
+                }
+            }
+            Ask::TabTitle(id) => {
+                if let Some((index, at)) = self.tab_place(id) {
+                    self.windows[index].tabs[at].title = String::from(text);
+                    self.windows[index].is_bar_stale = true;
+                    self.refresh_title(index);
+                    self.redraw(index);
+                    let active = self.windows[index].tabs[at].active;
+                    self.tmux_renamed(active, text);
+                }
+            }
+            Ask::TabColor(id) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.tab_color = crate::parser::parse_color(text);
+                }
+                self.session_changed(id);
+            }
+            Ask::GroupTab(tab, is_sub) => drop(self.group_tab(tab, text, is_sub)),
+            Ask::GroupName(group) => self.change_group(group, "name", text),
+            Ask::SaveArrangement => self.set("!save", text),
+            Ask::SaveWindow(window) => {
+                self.only_window = Some(window);
+                self.set("!save", text);
+                self.only_window = None;
+            }
+            Ask::SaveGroup(group) => {
+                let name = text.replace(['/', '|', '=', '\0'], " ");
+                if !name.trim().is_empty() {
+                    let lines = self.group_text(group);
+                    config::write_file(&format!("{}/arrangements/{}", config::folder(), name.trim()), &lines);
+                    self.menus_changed();
+                }
+            }
+            Ask::NewScript => self.new_script(text),
+            Ask::TmuxCommand(id) => self.tmux_command(id, text),
+            Ask::TmuxRename(id, target) => self.tmux_command(id, &format!("rename-{} -t {} {}", if target.starts_with('$') { "session" } else { "window" }, target, paste::shell_word(text))),
+            Ask::NewClipping(id) => drop(self.add_clipping(id, "", text, detail)),
+            Ask::SessionName(id) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.name = String::from(text);
+                }
+                self.refresh_texts(id);
+            }
+            Ask::Script(call) => self.answer_script(call, Json::from(text)),
+            Ask::WebAddress(id) => self.go_to(id, text),
+            _ => {}
+        }
+        self.is_fresh = false;
+    }
+
+    /// The user has chosen a file, or none.
+    pub fn file_chosen(&mut self, path: &str) {
+        let Some(what) = self.boards.asked_file.take() else {
+            return;
+        };
+        if path.is_empty() {
+            if let Ask::ScriptFile(call) = what {
+                self.answer_script(call, Json::Null);
+            }
+            return;
+        }
+        let write = |app: &mut App, text: &str| {
+            if !config::write_file(path, text) {
+                app.show_alert("The file can't be written", path, Vec::new());
+            }
+        };
+        match what {
+            Ask::Contents(id) => {
+                let text = self.sessions.get(&id).map_or(String::new(), |it| {
+                    let (from, to) = it.region();
+                    String::from(it.text_between(from, to).trim_end()) + "\n"
+                });
+                write(self, &text);
+            }
+            Ask::Selection(id) => {
+                let text = self.sessions.get(&id).and_then(|it| it.selected_text()).unwrap_or(String::new());
+                write(self, &text);
+            }
+            Ask::SaveArchive(id) => {
+                let path = with_ending(path, "ot2archive");
+                if !self.archive(id, &path) {
+                    self.show_alert("The archive can't be written", &path, Vec::new());
+                }
+            }
+            Ask::Archive => self.restore_archive(path),
+            Ask::SaveArrangementFile => {
+                let text = self.arrangement(crate::keep::Detail::Full);
+                let path = with_ending(path, "ot2windows");
+                if !config::write_private(&path, &text) {
+                    self.show_alert("The file can't be written", &path, Vec::new());
+                }
+            }
+            Ask::Arrangement => {
+                let text = std::fs::read_to_string(path).unwrap_or(String::new());
+                if !self.restore_text(&text, false) {
+                    self.show_alert("There are no windows in this file", path, Vec::new());
+                }
+            }
+            Ask::Log(id) => self.log_to(id, path),
+            Ask::ExportReplay(id) => {
+                let text = self.sessions.get(&id).map_or(String::new(), crate::view::write_cast);
+                write(self, &text);
+            }
+            Ask::ImportReplay => self.play_cast(path),
+            Ask::Screenshot(id) => {
+                let bytes = self.screenshot(id);
+                if std::fs::write(with_ending(path, "png"), bytes).is_err() {
+                    self.show_alert("The picture can't be written", path, Vec::new());
+                }
+            }
+            Ask::ImportScript => {
+                let folder = crate::scripts::folder();
+                let _ = std::fs::create_dir_all(&folder);
+                let name = path.rsplit('/').next().unwrap_or("script.py");
+                if std::fs::copy(path, format!("{}/{}", folder, name)).is_err() {
+                    self.show_alert("The script can't be copied", path, Vec::new());
+                }
+                self.menus_changed();
+            }
+            Ask::Upload(id) => self.upload_chosen(id, path),
+            Ask::ExportTriggers(which) => {
+                let profile = self.boards.all.iter().find(|it| it.kind == Kind::Triggers).map(|it| self.edited_profile(it));
+                let all = profile.map_or(Vec::new(), |it| self.config.profile(&it).triggers.clone());
+                let chosen: Vec<Json> = which.iter().filter_map(|it| all.get(*it)).map(|it| it.write()).collect();
+                config::write_file(&with_ending(path, "it2triggers"), &Json::List(chosen).write_pretty());
+            }
+            Ask::ImportTriggers => {
+                let json = std::fs::read_to_string(path).ok().and_then(|it| Json::read_any(&it)).unwrap_or_default();
+                let items = json.get("Triggers").or(json.get("triggers")).unwrap_or(&json);
+                let new: Vec<Trigger> = items.items().iter().filter_map(Trigger::read).collect();
+                let profile = self.boards.all.iter().find(|it| it.kind == Kind::Triggers).map(|it| self.edited_profile(it));
+                match profile.filter(|_| !new.is_empty()) {
+                    Some(profile) => {
+                        let mut all = self.config.profile(&profile).triggers.clone();
+                        all.extend(new);
+                        self.save_triggers(&profile, &all);
+                    }
+                    None => self.show_alert("There are no triggers in this file", path, Vec::new()),
+                }
+            }
+            Ask::ExportPasswords | Ask::ImportPasswords => self.password_file(what == Ask::ExportPasswords, path),
+            Ask::ScriptFile(call) => self.answer_script(call, Json::from(path)),
+            _ => {}
+        }
+    }
+
+    // ---- Changing triggers, rules and clippings ----
+
+    fn triggers_set(&mut self, at: usize, name: &str, value: &str) {
+        let profile = self.edited_profile(&self.boards.all[at]);
+        let mut all = self.config.profile(&profile).triggers.clone();
+        let chosen: Vec<usize> = self.boards.all[at].get("chosen").split('\x1f').filter_map(|it| it.parse().ok()).filter(|it| *it < all.len()).collect();
+        let first = chosen.first().copied().or(if all.is_empty() { None } else { Some(0) });
+        let is_new = |all: &[Trigger]| *all != self.config.profile(&profile).triggers[..];
+        match name {
+            "add" => {
+                all.push(Trigger { event: String::from("text"), action: String::from("highlight"), with: String::from("{#ffffff,#d00000}"), is_on: true, ..Trigger::default() });
+                self.boards.all[at].put("chosen", &(all.len() - 1).to_string());
+            }
+            "remove" => {
+                let gone = if chosen.is_empty() { first.into_iter().collect() } else { chosen };
+                let mut index = 0;
+                all.retain(|_| {
+                    index += 1;
+                    !gone.contains(&(index - 1))
+                });
+                self.boards.all[at].put("chosen", "");
+            }
+            "import" => return self.ask_file(Ask::ImportTriggers, "<Triggers|*.it2triggers"),
+            "export" => return self.ask_file(Ask::ExportTriggers(if chosen.is_empty() { first.into_iter().collect() } else { chosen }), ">Triggers.it2triggers"),
+            "url" => {
+                let which = if chosen.is_empty() { first.into_iter().collect() } else { chosen };
+                let encode = |text: &str| crate::vars::url_encode(text).replace('&', "%26").replace('+', "%2B").replace('=', "%3D").replace('?', "%3F");
+                let parts: Vec<String> = which.iter().filter_map(|it| all.get(*it)).map(|it| encode(&it.write().write())).collect();
+                return self.copy(0, format!("iterm2:triggers?{}", parts.join("&")));
+            }
+            _ => {
+                let Some(own) = (if name.starts_with("chosen") { value.parse::<usize>().ok().filter(|it| *it < all.len()) } else { first }) else {
+                    return;
+                };
+                let next = match name {
+                    "chosen:up" if own > 0 => Some(own - 1),
+                    "chosen:down" if own + 1 < all.len() => Some(own + 1),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    all.swap(own, next);
+                    self.boards.all[at].put("chosen", &next.to_string());
+                    return self.save_triggers(&profile, &all);
+                }
+                let it = &mut all[own];
+                match name.trim_end_matches('!') {
+                    "chosen:toggle" | "chosen:check" => it.is_on = !it.is_on,
+                    "name" => it.name = String::from(value),
+                    "event" => {
+                        it.event = String::from(value);
+                        it.filter.clear();
+                        if value != "text" && ONLY_TEXT.contains(&it.action.as_str()) {
+                            it.action = String::from("notify");
+                            it.with.clear();
+                        }
+                    }
+                    "filter" => it.filter = String::from(value),
+                    "action" => {
+                        if it.action != value {
+                            it.with = String::from(if value.starts_with("highlight") { "{#ffffff,#d00000}" } else { "" });
+                        }
+                        it.action = String::from(value);
+                    }
+                    "with" => it.with = String::from(value),
+                    "job" => it.job = String::from(value),
+                    "instant" => it.is_instant = value == "yes",
+                    "on" => it.is_on = value == "yes",
+                    _ => return,
+                }
+            }
+        }
+        if is_new(&all) {
+            self.save_triggers(&profile, &all);
+        }
+    }
+
+    fn rules_set(&mut self, at: usize, name: &str, value: &str) {
+        let profile = self.edited_profile(&self.boards.all[at]);
+        let mut all = (*self.config.profile(&profile).rules).clone();
+        let own = self.boards.all[at].get("chosen").parse::<usize>().unwrap_or(0).min(all.len().saturating_sub(1));
+        match name {
+            "add" => {
+                all.push(crate::trigger::Rule { name: String::from("New Rule"), regex: String::from("\\S+"), precision: 2, actions: Vec::new() });
+                self.boards.all[at].put("chosen", &(all.len() - 1).to_string());
+            }
+            "remove" if all.len() > 1 => drop(all.remove(own)),
+            "defaults" => all = crate::trigger::usual_rules(),
+            _ => {
+                let Some(rule) = all.get_mut(own) else {
+                    return;
+                };
+                match name {
+                    "name" => rule.name = String::from(value),
+                    "regex" => rule.regex = String::from(value),
+                    "precision" => rule.precision = value.parse().unwrap_or(2),
+                    "action" if value.is_empty() => rule.actions.clear(),
+                    "action" | "title" | "with" => {
+                        if rule.actions.is_empty() {
+                            rule.actions.push((String::new(), String::new(), String::from("\\0")));
+                        }
+                        let own = &mut rule.actions[0];
+                        match name {
+                            "action" => {
+                                own.1 = String::from(value);
+                                if own.0.is_empty() {
+                                    own.0 = crate::trigger::SMART_ACTIONS.iter().find(|it| it.0 == value).map_or(String::new(), |it| String::from(it.1));
+                                }
+                            }
+                            "title" => own.0 = String::from(value),
+                            _ => own.2 = String::from(value),
+                        }
+                    }
+                    _ => return,
+                }
+            }
+        }
+        let texts: Vec<String> = if all == crate::trigger::usual_rules() { Vec::new() } else { all.iter().map(|it| it.write().write()).collect() };
+        self.save_numbered(&profile, "smart", &texts);
+    }
+
+    fn clippings_set(&mut self, id: u64, session: u64, name: &str, value: &str) {
+        let owner = self.clippings_owner(session);
+        let count = self.sessions.get(&owner).map_or(0, |it| it.clipping_history.len());
+        let at = self.board(id).map_or(count, |it| it.get("at").parse::<usize>().unwrap_or(count).min(count));
+        match name {
+            "add" => self.ask_text(Ask::NewClipping(session), "Title:", ""),
+            "remove" => {
+                let chosen: Vec<String> = self.board(id).map_or(Vec::new(), |it| it.get("chosen").split('\x1f').map(String::from).collect());
+                chosen.iter().for_each(|it| self.delete_clipping(session, it));
+            }
+            "archive" => self.archive_clippings(session),
+            "before" | "next" => {
+                let to = if name == "before" { at.saturating_sub(1) } else { at + 1 };
+                if let Some(board) = self.board_mut(id) {
+                    board.put("at", &if to >= count { String::new() } else { to.to_string() });
+                    board.put("chosen", "");
+                }
+            }
+            "send" | "copy" | "chosen!" | "chosen:send" | "chosen:copy" => {
+                if name.starts_with("chosen") {
+                    if let Some(board) = self.board_mut(id) {
+                        board.put("chosen", value);
+                    }
+                }
+                let text = self.board(id).map_or(String::new(), |it| self.clippings_text(it));
+                if name.ends_with("copy") { self.copy(0, text) } else { self.paste_text(owner, &text, &Plan { is_asked: true, ..Plan::default() }) }
+            }
+            _ => {}
+        }
+    }
+
+    /// Something in a menu of ours that belongs to a panel.
+    pub fn board_menu_chosen(&mut self, what: &str) {
+        let (id, rest) = what.split_once(' ').unwrap_or((what, ""));
+        let (name, value) = rest.split_once(' ').unwrap_or((rest, ""));
+        self.board_set(id.parse().unwrap_or(0), name, value);
+    }
+
+    pub fn show_about(&mut self) {
+        self.open_board(Kind::About, 0);
+    }
+
+    pub fn popup_items(&self) -> &[MenuItem] {
+        &self.popup
+    }
+
+    pub fn triggers_json(all: &[Trigger]) -> Json {
+        map([("Triggers", Json::List(all.iter().map(|it| it.write()).collect()))])
+    }
+}
+
+pub fn case_of(text: &str) -> Case {
+    match text {
+        "ignore" => Case::Ignore,
+        "match" => Case::Match,
+        _ => Case::Smart,
+    }
+}
+
+/// The menu for how to search, with a dot at what is on.
+fn find_options(case: &str, is_regex: bool) -> String {
+    let dot = |on: bool| if on { "● " } else { "    " };
+    let case = if matches!(case, "ignore" | "match") { case } else { "smart" };
+    format!(
+        "smart={}Smart Case Sensitivity|match={}Case Sensitive|ignore={}Case Insensitive|-=-|regex={}Regular Expression",
+        dot(case == "smart"),
+        dot(case == "match"),
+        dot(case == "ignore"),
+        dot(is_regex)
+    )
+}
+
+pub fn with_ending(path: &str, ending: &str) -> String {
+    if path.rsplit('/').next().map_or(false, |it| it.contains('.')) { String::from(path) } else { format!("{}.{}", path, ending) }
+}
+

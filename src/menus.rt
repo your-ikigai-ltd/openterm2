@@ -1,0 +1,549 @@
+//! The menus as they are now: which entries can be chosen, which have a check mark, and what is in the lists that come and
+//! go. Hosts and the bus get them as a flat list, where each item says how deep it is.
+
+use crate::actions::{self, Action, Deed, Item};
+use crate::app::{App, Request, panes_of, title_of};
+use crate::config;
+use crate::screen::Note;
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct MenuItem {
+    pub depth: usize,
+    /// 0 is a menu, or a line between groups if the label is "-".
+    pub number: usize,
+    pub is_on: bool,
+    pub checked: Option<bool>,
+    pub keys: (u32, u32),
+    pub label: String,
+}
+
+/// The eight colours that tabs and groups can have, as in browsers, and their names.
+pub const TAB_COLORS: [(&str, u32); 8] = [
+    ("Red", 0xfffb4b46),
+    ("Orange", 0xfff5a623),
+    ("Yellow", 0xfff7d02c),
+    ("Green", 0xff6bc04b),
+    ("Blue", 0xff4a90e2),
+    ("Purple", 0xffa066d3),
+    ("Pink", 0xfff06292),
+    ("Gray", 0xff8e8e93),
+];
+
+/// The styles of windows: their names in the settings, and as iTerm2 has them.
+pub const STYLES: [(&str, &str); 14] = [
+    ("normal", "Normal"),
+    ("full", "Full Screen"),
+    ("maximized", "Maximized"),
+    ("bare", "No Title Bar"),
+    ("centered", "Centered"),
+    ("centered_bare", "Centered, No Title Bar"),
+    ("bottom_wide", "Full-Width Bottom of Screen"),
+    ("top_wide", "Full-Width Top of Screen"),
+    ("left_tall", "Full-Height Left of Screen"),
+    ("right_tall", "Full-Height Right of Screen"),
+    ("bottom", "Bottom of Screen"),
+    ("top", "Top of Screen"),
+    ("left", "Left of Screen"),
+    ("right", "Right of Screen"),
+];
+
+/// How keys are reported, as in Session > Terminal State.
+const KEY_MODES: [(&str, &str); 9] = [
+    ("usual", "Standard Key Reporting Mode"),
+    ("other1", "modifyOtherKeys Mode 1"),
+    ("other2", "modifyOtherKeys Mode 2"),
+    ("1", "Disambiguate Escape"),
+    ("2", "Report All Event Types"),
+    ("4", "Report Alternate Keys"),
+    ("8", "Report All Keys as Escape Codes"),
+    ("16", "Report Associated Text"),
+    ("raw", "Raw Key Reporting Mode"),
+];
+
+/// Lines as hosts read them: depth, number, whether it can be chosen, its check mark or "-", its shortcut, and its label.
+pub fn spell(items: &[MenuItem]) -> String {
+    let mut text = String::new();
+    for it in items.iter() {
+        let mark = it.checked.map_or("-", |on| if on { "1" } else { "0" });
+        let label: String = it.label.chars().map(|it| if it.is_control() { ' ' } else { it }).collect();
+        text.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", it.depth, it.number, it.is_on as u8, mark, actions::spell(it.keys), label));
+    }
+    text
+}
+
+pub fn line(depth: usize) -> MenuItem {
+    MenuItem { depth, label: String::from("-"), ..MenuItem::default() }
+}
+
+pub fn submenu(depth: usize, label: &str) -> MenuItem {
+    MenuItem { depth, is_on: true, label: String::from(label), ..MenuItem::default() }
+}
+
+impl App {
+    /// The number of something to do, for a menu. Numbers stay the same as long as the app runs.
+    pub fn number_for(&mut self, deed: Deed) -> usize {
+        let at = self.deeds.iter().position(|it| *it == deed).unwrap_or_else(|| {
+            self.deeds.push(deed);
+            self.deeds.len() - 1
+        });
+        actions::DYNAMIC + at
+    }
+
+    pub fn item(&mut self, depth: usize, label: &str, deed: Deed) -> MenuItem {
+        MenuItem { depth, number: self.number_for(deed), is_on: true, checked: None, keys: (0, 0), label: String::from(label) }
+    }
+
+    /// The menu item of an action.
+    pub fn action_item(&self, depth: usize, action: Action) -> MenuItem {
+        let number = actions::number_of(action);
+        let entry = actions::entries().find(|it| it.action == action);
+        let (is_on, checked) = self.state(action);
+        let keys = entry.map_or((0, 0), |it| self.config.keys.of(it, self.has_mac_keys));
+        MenuItem { depth, number, is_on, checked, keys, label: entry.map_or(String::new(), |it| self.label_of(it.action, it.label)) }
+    }
+
+    /// Some labels say what will happen now.
+    fn label_of(&self, action: Action, label: &str) -> String {
+        let session = self.front_session().and_then(|id| self.sessions.get(&id));
+        String::from(match action {
+            Action::Replay if session.map_or(false, |it| it.replay.is_some()) => "Stop Instant Replay",
+            Action::Log if session.map_or(false, |it| it.log.is_some()) => "Stop Logging to File",
+            Action::CopyMode if session.map_or(false, |it| it.copy_mode.is_some()) => "Exit Copy Mode",
+            _ => label,
+        })
+    }
+
+    pub fn menus(&mut self) -> Vec<MenuItem> {
+        let mut to = Vec::new();
+        let is_web = self.front_session().and_then(|id| self.sessions.get(&id)).map_or(false, |it| it.is_web());
+        for (title, items) in actions::MENUS.iter() {
+            if *title == "Web" && !is_web {
+                continue;
+            }
+            to.push(submenu(0, title));
+            self.add_items(items, 1, &mut to);
+        }
+        to
+    }
+
+    /// Every entry with its path, like `Shell/New Tab`: the path, its number, and whether it is enabled and checked.
+    pub fn menu_paths(&mut self) -> Vec<(String, usize, bool, bool)> {
+        let mut path: Vec<String> = Vec::new();
+        let mut all = Vec::new();
+        for item in self.menus() {
+            path.truncate(item.depth);
+            path.push(item.label.replace('/', "∕"));
+            if item.number > 0 {
+                all.push((path.join("/"), item.number, item.is_on, item.checked == Some(true)));
+            }
+        }
+        all
+    }
+
+    fn add_items(&mut self, items: &'static [Item], depth: usize, to: &mut Vec<MenuItem>) {
+        let start = to.len();
+        for item in items {
+            match item {
+                Item::Line => {
+                    if to.len() > start && to.last().map_or(false, |it| it.label != "-") {
+                        to.push(line(depth));
+                    }
+                }
+                Item::Do(entry) => {
+                    if self.is_offered(entry.action) {
+                        to.push(self.action_item(depth, entry.action));
+                    }
+                }
+                Item::Sub(label, items) => {
+                    let mut own = Vec::new();
+                    self.add_items(items, depth + 1, &mut own);
+                    let mut menu = submenu(depth, label);
+                    menu.is_on = !own.is_empty();
+                    to.push(menu);
+                    to.append(&mut own);
+                }
+                Item::List(name) => {
+                    let list = self.list(name, depth);
+                    to.extend(list);
+                }
+            }
+        }
+        while to.len() > start && to.last().map_or(false, |it| it.label == "-") {
+            to.pop();
+        }
+    }
+
+    /// Some entries only make sense for some.
+    fn is_offered(&self, action: Action) -> bool {
+        match action {
+            Action::RemoveClaude => crate::claude::is_installed(),
+            Action::InstallClaude => !crate::claude::is_installed(),
+            Action::Minimize | Action::Quit => self.has_mac_keys,
+            _ => true,
+        }
+    }
+
+    fn list(&mut self, name: &str, depth: usize) -> Vec<MenuItem> {
+        let front = self.front_session();
+        let mut to = Vec::new();
+        let empty = |label: &str| MenuItem { depth, label: String::from(label), ..MenuItem::default() };
+        match name {
+            "profiles" => {
+                let profiles: Vec<(String, String)> = self.config.profiles.iter().map(|it| (it.name.clone(), String::from(it.values.get("shortcut")))).collect();
+                for (name, shortcut) in profiles {
+                    let mut item = self.item(depth, &name, Deed::new("new_tab", &name));
+                    item.keys = actions::parse(&shortcut).unwrap_or((0, 0));
+                    to.push(item);
+                }
+            }
+            "snippets" | "actions" => {
+                let (all, what): (Vec<String>, &str) = if name == "snippets" {
+                    (self.config.snippets().into_iter().map(|it| it.0).collect(), "snippet")
+                } else {
+                    (self.config.custom_actions().into_iter().map(|it| it.0).collect(), "run_action")
+                };
+                for title in all {
+                    to.push(self.item(depth, &title, Deed::new(what, &title)));
+                }
+                if to.is_empty() {
+                    to.push(empty(if what == "snippet" { "No Snippets" } else { "No Actions" }));
+                }
+                to.push(line(depth));
+                to.push(self.item(depth, "Edit…", Deed::new("choose", "settings:shortcuts")));
+            }
+            "arrangements" | "arrangements_as_tabs" => {
+                for saved in crate::settings::arrangement_names() {
+                    to.push(self.item(depth, &saved, Deed::new(if name == "arrangements" { "restore" } else { "restore_tabs" }, &saved)));
+                }
+                if to.is_empty() {
+                    to.push(empty("No Arrangements"));
+                }
+            }
+            "archives" => {
+                for path in self.recent_archives() {
+                    let name = String::from(path.rsplit('/').next().unwrap_or(&path));
+                    to.push(self.item(depth, &name, Deed::new("archive", &path)));
+                }
+                if !to.is_empty() {
+                    to.insert(0, line(depth));
+                }
+            }
+            "workgroups" => {
+                for group in self.config.workgroups() {
+                    let is_in = front.map_or(false, |id| self.workgroup_of(id).map_or(false, |it| it == group.name));
+                    let mut item = self.item(depth, &group.name, Deed::new("workgroup", &group.name));
+                    item.checked = Some(is_in);
+                    to.push(item);
+                }
+                if to.is_empty() {
+                    to.push(empty("No Workgroups"));
+                }
+            }
+            "marks" => {
+                let marks: Vec<(u32, String)> = front.and_then(|id| self.sessions.get(&id)).map_or(Vec::new(), |it| it.named_marks());
+                for (id, name) in marks {
+                    to.push(self.item(depth, &name, Deed::new("show_mark", &id.to_string())));
+                }
+                if to.is_empty() {
+                    to.push(empty("No Named Marks"));
+                }
+            }
+            "triggers" => {
+                let all: Vec<(String, bool)> = front.and_then(|id| self.sessions.get(&id)).map_or(Vec::new(), |it| it.triggers.iter().map(|it| (it.trigger.label(), it.trigger.is_on)).collect());
+                for (at, (label, is_on)) in all.into_iter().enumerate() {
+                    let mut item = self.item(depth, &label, Deed::new("trigger", &at.to_string()));
+                    item.checked = Some(is_on);
+                    to.push(item);
+                }
+            }
+            "key_modes" => {
+                let state = front.and_then(|id| self.sessions.get(&id)).map(|it| (it.screen.modes.other_keys, it.key_flags()));
+                for (id, label) in KEY_MODES {
+                    let mut item = self.item(depth, label, Deed::new("key_mode", id));
+                    let (other, flags) = state.unwrap_or((0, 0));
+                    item.checked = Some(match id {
+                        "usual" => other == 0 && flags == 0,
+                        "other1" => other == 1,
+                        "other2" => other == 2,
+                        "raw" => flags & 10 == 10,
+                        bit => bit.parse::<u32>().map_or(false, |it| flags & it != 0),
+                    });
+                    to.push(item);
+                }
+            }
+            "levels" => {
+                let level = front.and_then(|id| self.sessions.get(&id)).map_or(0, |it| it.screen.level);
+                for each in [100, 200, 300, 400, 500] {
+                    let mut item = self.item(depth, &format!("VT{}", each), Deed::new("level", &each.to_string()));
+                    item.checked = Some(level == each);
+                    to.push(item);
+                }
+            }
+            "buried" => {
+                for id in self.buried.clone() {
+                    let label = self.sessions.get(&id).map_or(String::new(), title_of);
+                    to.push(self.item(depth, &label, Deed::new("unbury", &id.to_string())));
+                }
+                if to.is_empty() {
+                    to.push(empty("No Buried Sessions"));
+                }
+            }
+            "scripts" => {
+                for path in crate::scripts::all() {
+                    let name = String::from(path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".py"));
+                    to.push(self.item(depth, &name, Deed::new("script", &path)));
+                }
+            }
+            "tab_colors" => {
+                let own = front.and_then(|id| self.sessions.get(&id)).and_then(|it| it.tab_color);
+                let mut none = self.item(depth, "None", Deed::new("tab_color", ""));
+                none.checked = Some(own.is_none());
+                to.push(none);
+                for (name, color) in TAB_COLORS {
+                    let mut item = self.item(depth, name, Deed::new("tab_color", &format!("#{:06x}", color & 0xffffff)));
+                    item.checked = Some(own == Some(color));
+                    to.push(item);
+                }
+                to.push(self.item(depth, "Other…", Deed::new("choose", "tab_color")));
+            }
+            "styles" => {
+                let own = self.window(self.front).map_or(String::new(), |index| self.windows[index].style.clone());
+                for (id, label) in STYLES {
+                    let mut item = self.item(depth, label, Deed::new("style", id));
+                    item.checked = Some(own == id);
+                    to.push(item);
+                }
+            }
+            "windows" => {
+                for index in 0..self.windows.len() {
+                    let (id, title) = (self.windows[index].id, self.windows[index].title.clone());
+                    let mut item = self.item(depth, &title, Deed::new("choose", &format!("window:{}", id)));
+                    item.checked = Some(id == self.front);
+                    if index < 9 && self.has_mac_keys {
+                        item.keys = (crate::keys::LOGO | crate::keys::ALT, '1' as u32 + index as u32);
+                    }
+                    to.push(item);
+                }
+            }
+            _ => {}
+        }
+        to
+    }
+
+    pub fn front_index(&self) -> Option<usize> {
+        self.window(self.front).or(if self.windows.is_empty() { None } else { Some(0) })
+    }
+
+    pub fn front_session(&self) -> Option<u64> {
+        self.front_index().and_then(|index| self.active_id(index))
+    }
+
+    /// Whether a menu's entry can be chosen now, and its check mark if it can have one.
+    pub fn state(&self, action: Action) -> (bool, Option<bool>) {
+        use Action::*;
+        let needs_nothing = matches!(
+            action,
+            NewWindow | About | Tip | Settings | Suppressed | MakeDefault | InstallShell | InstallClaude | RemoveClaude | Quit | RestoreArchive | LoadArrangement | OpenProfiles
+                | Shortcuts | Manual | NewScript | ScriptConsole | ScriptRepl | ScriptFolder | ImportScript | OpenChat | Cockpit | Passwords | ToggleApp | UndoClose
+        );
+        let config = &self.config;
+        let setting = |name: &str| (true, Some(config.is_on(name)));
+        match action {
+            UndoClose => return (!self.closed.is_empty(), None),
+            WarnLines => return setting("warn_lines"),
+            WarnAtPrompt => return (config.is_on("warn_lines"), Some(config.is_on("warn_lines_at_prompt"))),
+            WarnTabs => return setting("warn_tabs"),
+            WarnNewline => return setting("warn_newline"),
+            BroadcastStripes => return setting("broadcast_stripes"),
+            TabsInFull => return setting("tabs_in_full"),
+            SizeToProfile => return setting("size_to_profile"),
+            TriggersInApps => return setting("triggers_in_apps"),
+            _ => {}
+        }
+        let Some(index) = self.front_index() else {
+            return (needs_nothing, None);
+        };
+        let window = &self.windows[index];
+        let (Some(tab), Some(session)) = (window.tabs.get(window.active), self.active_session(index)) else {
+            return (needs_nothing, None);
+        };
+        let panes = panes_of(tab);
+        let is_float = tab.floats.iter().any(|it| it.id == tab.active);
+        let has_selection = session.selection.is_some();
+        let modes = &session.screen.modes;
+        let has_group = tab.group != 0;
+        match action {
+            ShowTab(tab) => ((tab as usize) < window.tabs.len(), Some(window.active == tab as usize)),
+            ZoomPane => (panes.len() > 1 || is_float, Some(tab.is_zoomed)),
+            BroadcastOff => (true, Some(!window.broadcast.is_on())),
+            Broadcast => (panes.len() > 1, Some(window.broadcast.is_tab(tab.id))),
+            BroadcastWindow => (window.tabs.iter().map(|it| panes_of(it).len()).sum::<usize>() > 1, Some(window.broadcast.is_window())),
+            BroadcastSession => (true, Some(window.broadcast.has(session.id))),
+            BufferInput => (true, Some(session.held_input.is_some())),
+            Copy | CopyStyled | CopyControls | SaveSelection | OpenSelection | JumpToSelection | AnnotateSelection | FoldSelection | ClearSelection | ZoomSelection | FindSelection => (has_selection, None),
+            CopyCommands | CopyOutput | CopyNoPrompts => (has_selection || session.chosen.is_some(), None),
+            PrintSelection => (has_selection, None),
+            OpaqueActive => (session.profile.style.opacity < 1.0, Some(config.is_on("opaque_active"))),
+            ClearFind => (session.search.is_some(), None),
+            RestoreSize | Wider | Narrower | Taller | Shorter => (!window.is_full && !window.is_maximized, None),
+            RenderNatively | PrettyJson | Encode64 | Decode64 => (has_selection && !session.screen.is_other, None),
+            PasteSelection => (has_selection || self.copied.is_some(), None),
+            CopyMode => (true, Some(session.copy_mode.is_some())),
+            SelectMatches => (session.search.as_ref().map_or(false, |it| !it.matches.is_empty()), None),
+            AlertNextMark => (true, Some(session.alerts_next)),
+            Filter => (true, Some(session.lens.is_some())),
+            Toolbelt => (true, Some(window.toolbelt.is_some())),
+            ToolActions | ToolCaptured | ToolCodecierge | ToolCommands | ToolJobs | ToolMarks | ToolNotes | ToolPastes | ToolProfiles | ToolFolders | ToolStatus | ToolSnippets => {
+                (true, Some(crate::tools::is_shown(config, action)))
+            }
+            Transparency => (session.profile.style.opacity < 1.0, Some(!window.is_opaque)),
+            ZoomOut => (session.lens.is_some(), None),
+            CursorGuide => (true, Some(session.shows_guide())),
+            Timestamps => (true, Some(session.shows_times)),
+            ShowNotes => (true, Some(session.shows_notes)),
+            Clippings => (true, Some(self.has_board("clippings", session.id))),
+            InlineChat => (true, Some(self.has_board("inline_chat", session.id))),
+            SessionNote => (true, Some(self.has_board("note", session.id))),
+            Composer => (true, Some(self.has_board("composer", session.id))),
+            AutoComposer => (true, Some(session.profile.values.is_on("auto_composer"))),
+            Replay => (!session.frames.is_empty(), Some(session.replay.is_some())),
+            StopCoprocess => (session.coprocess.is_some(), None),
+            RunCoprocess => (session.coprocess.is_none(), None),
+            RestartSession => (session.ended.is_some() || session.pty.is_some(), None),
+            StateOther => (true, Some(session.screen.is_other)),
+            StateFocus => (true, Some(modes.focus)),
+            StateMouse => (true, Some(modes.mouse != crate::screen::Mouse::Off)),
+            StateBrackets => (true, Some(modes.bracketed)),
+            StateCursor => (true, Some(modes.app_cursor)),
+            StateKeypad => (true, Some(modes.app_keypad)),
+            StateLiteral => (true, Some(modes.is_literal)),
+            Log => (true, Some(session.log.is_some())),
+            MoveToTab | MoveToWindow | MoveToFloating | SwapPane | EvenPanes | MoveToPane => (panes.len() > 1 && !window.is_locked, None),
+            TmuxDetach | TmuxForce | TmuxWindow | TmuxTab | TmuxDashboard | TmuxCommand => (!self.tmuxes.is_empty(), None),
+            SshDisconnect | SshDownload => (session.is_remote(), None),
+            SshAllow => (session.is_remote(), Some(session.may_control)),
+            ExitWorkgroup => (self.workgroup_of(session.id).is_some(), None),
+            NextTab | TabBefore | LastTab | LastTabBack | MoveTabLeft | MoveTabRight => (window.tabs.len() > 1, None),
+            MoveTabToWindow => (window.tabs.len() > 1 && !window.is_locked, None),
+            NextGroup | GroupBefore => (window.groups.len() > 0, None),
+            PinTab => (true, Some(tab.is_pinned)),
+            SubgroupTab => (has_group && window.group(tab.group).map_or(false, |it| it.parent == 0), None),
+            UngroupTab => (has_group, None),
+            NextPane | PaneBefore | PaneLeft | PaneRight | PaneAbove | PaneBelow => (panes.len() > 1, None),
+            NextPeer | PeerBefore => (self.peers_of(session.id).len() > 1, None),
+            FloatFront | FloatBack | FloatDock | FloatUp | FloatDown | FloatLeft | FloatRight => (is_float, None),
+            FloatNext => (!tab.floats.is_empty(), None),
+            FloatHide => (!tab.floats.is_empty(), Some(tab.hides_floats)),
+            WebBookmark => (true, Some(self.is_bookmarked(session.id))),
+            LockWidth => (true, Some(session.is_wide_locked)),
+            LockSize => (true, Some(window.has_fixed_size)),
+            LockLayout => (true, Some(window.is_locked)),
+            NotifyStatus => (true, Some(window.watches_status)),
+            PinHotkey => (window.is_hotkey, Some(window.is_pinned)),
+            MergeWindows => (self.windows.len() > 1, None),
+            _ => (true, None),
+        }
+    }
+
+    /// The menu that was asked for with a request `Context`, as `spell` has it.
+    pub fn context(&self) -> String {
+        spell(&self.popup)
+    }
+
+    /// Shows a menu at a place in a window, in points.
+    pub fn show_menu(&mut self, window: u64, x: f64, y: f64, items: Vec<MenuItem>) {
+        if items.is_empty() {
+            return;
+        }
+        self.popup = items;
+        if self.draws_panels {
+            return self.open_context(window, x as f32, y as f32);
+        }
+        self.requests.push(Request::Context(window, x as i32, y as i32));
+    }
+
+    /// What a click with the right button in a terminal offers.
+    pub fn terminal_menu(&mut self, id: u64, at: (u64, usize)) -> Vec<MenuItem> {
+        use Action::*;
+        let mut to: Vec<MenuItem> = Vec::new();
+        // What is under the pointer comes first.
+        self.add_facts(id, at, &mut to);
+        let group = |app: &App, actions: &[Action], to: &mut Vec<MenuItem>| {
+            if !to.is_empty() {
+                to.push(line(1));
+            }
+            to.extend(actions.iter().map(|it| app.action_item(1, *it)).filter(|it| it.is_on || it.number == actions::number_of(Copy)));
+        };
+        group(self, &[Copy, CopyStyled, Paste, PasteSelection, SelectAll], &mut to);
+        group(self, &[OpenSelection, SaveSelection, AnnotateSelection, FoldSelection, ZoomSelection, ZoomOut], &mut to);
+        group(self, &[SplitBeside, SplitBelow, NewFloating], &mut to);
+        if self.window_of(id).and_then(|index| self.tab_of_session(index, id)).map_or(false, |tab| tab.1 > 1) {
+            to.push(submenu(1, "Move Session"));
+            to.extend([MoveToWindow, MoveToTab, MoveToPane, MoveToFloating].iter().map(|it| self.action_item(2, *it)));
+            to.push(self.action_item(1, SwapPane));
+        }
+        group(self, &[Find, SelectOutput, SessionInfo, ClearBuffer], &mut to);
+        to.push(submenu(1, "Terminal State"));
+        to.extend([StateOther, StateFocus, StateMouse, StateBrackets, StateCursor, StateKeypad, StateLiteral, StateReset].iter().map(|it| self.action_item(2, *it)));
+        group(self, &[EditSession, RestartSession, DuplicateSession, Bury, Screenshot, ZoomPane, ClosePane], &mut to);
+        while to.last().map_or(false, |it| it.label == "-") {
+            to.pop();
+        }
+        let mut last = String::from("-");
+        to.retain(|it| {
+            let keeps = it.label != "-" || last != "-";
+            last = it.label.clone();
+            keeps
+        });
+        to
+    }
+
+    /// An entry of a menu was chosen, by its number.
+    pub fn choose(&mut self, window: u64, number: usize) {
+        // A shortcut that a menu has comes from there, also when the settings wait for one.
+        if let Some(id) = self.panel.as_ref().filter(|it| it.is_recording()).map(|it| it.id) {
+            if let Some(entry) = actions::entries().nth(number.wrapping_sub(1)) {
+                let keys = self.config.keys.of(entry, true);
+                self.with_panel(id, |panel| panel.record(keys));
+            }
+            return;
+        }
+        self.end_switch(true);
+        let index = self.window(window).or(self.window(self.front)).unwrap_or(0);
+        if let Some(action) = actions::by_number(number) {
+            self.act(index, action);
+        } else if let Some(deed) = number.checked_sub(actions::DYNAMIC).and_then(|at| self.deeds.get(at)).cloned() {
+            let id = self.active_id(index).unwrap_or(0);
+            self.run(id, &deed);
+        }
+    }
+
+    pub fn read_bus(&mut self) {
+        let menus = self.menus();
+        let mut chosen = Vec::new();
+        let mut others = Vec::new();
+        if let Some(name) = self.menu.read(&menus, &mut chosen, &mut others) {
+            self.requests.push(Request::Bus(name, String::from(crate::menu::PATH)));
+            self.bus_ready();
+        }
+        for number in chosen {
+            self.choose(self.front, number);
+        }
+        for message in others {
+            self.bus_message(message);
+        }
+    }
+
+    pub fn recent_archives(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(format!("{}/archives", config::state_folder())).unwrap_or(String::new());
+        text.lines().filter(|it| std::path::Path::new(it).exists()).take(10).map(String::from).collect()
+    }
+}
+
+/// Whether a note is one that menus and tools list as a named mark.
+pub fn mark_name(note: &Note) -> Option<&str> {
+    match note {
+        Note::Mark(name) if !name.is_empty() => Some(name),
+        _ => None,
+    }
+}

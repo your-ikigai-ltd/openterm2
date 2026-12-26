@@ -1,0 +1,1078 @@
+//! Kitty's graphics protocol: programs send images once, and then place them any number of times. This keeps the images and
+//! tells the terminal what to draw. It is described at https://sw.kovidgoyal.net/kitty/graphics-protocol/
+
+use crate::image;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+
+/// How many pixels are kept, which is 320 MB as in kitty.
+const MOST: usize = 80_000_000;
+/// The least that an image counts as, so that there can't be millions of tiny ones.
+const LEAST: usize = 4096;
+/// How much packed data one image can have.
+const MOST_PACKED: usize = 96 << 20;
+/// How many pixels an image can have when it is placed. That is four times what a 4K screen has.
+const MOST_PLACED: usize = 33_000_000;
+const MOST_PLACEMENTS: usize = 20_000;
+/// How many placements can each be relative to the next one.
+const DEEPEST: usize = 16;
+
+type Pixels = Rc<Vec<u32>>;
+
+/// Something that the terminal has to do.
+pub enum Action {
+    /// Send this to the program, as if it had been typed.
+    Reply(String),
+    Place(Placement),
+    /// Take these away. The bool is whether images that then aren't shown any more go too, which `gone` wants to know.
+    Delete(Area, bool),
+    /// Another frame of a moving image: show these pixels in this placement. They have the same size.
+    Show(u64, Pixels),
+}
+
+/// An image that is shown somewhere. It starts in the cell of the cursor, or if it has a parent relative to that one's.
+#[derive(Clone)]
+pub struct Placement {
+    /// This is its own. If there is a placement with this key already, the new one replaces it.
+    pub key: u64,
+    /// The numbers that the program gave, or 0.
+    pub image: u32,
+    pub placement: u32,
+    /// Premultiplied ARGB, already cut out and scaled. A text cell has to cut off what doesn't fit.
+    pub pixels: Pixels,
+    pub width: usize,
+    pub height: usize,
+    /// How many cells it takes.
+    pub columns: usize,
+    pub rows: usize,
+    /// Below zero is behind the text, and below -1073741824 also behind the background of cells that have their own.
+    pub z: i32,
+    /// Where the pixels start in the first cell. This can be further than that cell, if an image doesn't fill its place.
+    pub x: usize,
+    pub y: usize,
+    /// Whether the cursor goes to the right by `columns` and down by `rows` less one.
+    pub moves_cursor: bool,
+    /// Whether this isn't shown by itself, but where there are cells with the letter `PLACEHOLDER`.
+    pub is_virtual: bool,
+    /// The key of the placement that this one goes along with, and how many cells it is to the right and down of it.
+    pub parent: Option<(u64, i32, i32)>,
+}
+
+/// Which placements are deleted. Those with a place on the screen are only known to the terminal, so it has to look for them
+/// and then call `gone`, with the bool that came with this. Virtual ones aren't among them. Cells count from 0.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Area {
+    /// These, which the store has forgotten already.
+    Keys(Vec<u64>),
+    Visible,
+    Cursor,
+    /// Column and row, and maybe only those with this `z`.
+    Cell(usize, usize, Option<i32>),
+    Column(usize),
+    Row(usize),
+}
+
+/// The letters of a command, and their numbers or letters.
+#[derive(Clone)]
+struct Control([i64; 128]);
+
+impl Control {
+    fn read(text: &[u8]) -> Control {
+        let mut values = [0; 128];
+        for pair in text.split(|byte| *byte == b',') {
+            let [key @ (b'a'..=b'z' | b'A'..=b'Z'), b'=', value @ ..] = pair else {
+                continue;
+            };
+            values[*key as usize] = match (key, value) {
+                (b'a' | b't' | b'd' | b'o' | b'e', [letter, ..]) => (*letter & 127) as i64,
+                _ => {
+                    let number = std::str::from_utf8(value).ok().and_then(|it| it.parse::<i64>().ok()).unwrap_or(0);
+                    number.clamp(i32::MIN as i64, u32::MAX as i64)
+                }
+            };
+        }
+        Control(values)
+    }
+
+    fn letter(&self, key: u8, default: u8) -> u8 {
+        if self.0[key as usize] == 0 { default } else { self.0[key as usize] as u8 }
+    }
+
+    /// Below zero counts as zero.
+    fn number(&self, key: u8) -> usize {
+        self.0[key as usize].max(0) as usize
+    }
+
+    fn signed(&self, key: u8) -> i32 {
+        self.0[key as usize].min(i32::MAX as i64) as i32
+    }
+
+    fn image(&self) -> u32 {
+        self.number(b'i') as u32
+    }
+
+    fn own_number(&self) -> u32 {
+        self.number(b'I') as u32
+    }
+
+    fn placement(&self) -> u32 {
+        self.number(b'p') as u32
+    }
+}
+
+struct Frame {
+    /// How many milliseconds it shows. With 0 it is only there for other frames to be made from.
+    time: u32,
+    pixels: Pixels,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    Stopped,
+    /// After the last frame it waits for more.
+    Loading,
+    Looping,
+}
+
+struct Picture {
+    /// Its own number, since the program doesn't have to give any.
+    key: u64,
+    id: u32,
+    number: u32,
+    width: usize,
+    height: usize,
+    frames: Vec<Frame>,
+    current: usize,
+    run: Run,
+    /// How often it plays, or 0 for forever, and how often it has.
+    loops: u32,
+    played: u32,
+    /// When the current frame was first shown, and whether it has been long enough but there is no other one yet.
+    since: Option<u64>,
+    is_waiting: bool,
+}
+
+/// Which part of an image is shown, and in which size.
+#[derive(Clone, Copy, PartialEq)]
+struct Cut {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    wide: usize,
+    tall: usize,
+}
+
+struct Placed {
+    key: u64,
+    picture: u64,
+    id: u32,
+    z: i32,
+    is_virtual: bool,
+    parent: Option<u64>,
+    cut: Cut,
+}
+
+/// Pixels that were cut or scaled. They are kept by the terminal, and counted here for as long as they are.
+struct Scaled {
+    picture: u64,
+    cut: Cut,
+    /// What they were made from.
+    from: Weak<Vec<u32>>,
+    pixels: Weak<Vec<u32>>,
+}
+
+/// An image that comes in parts.
+struct Loading {
+    control: Control,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct Store {
+    /// From the oldest to the newest.
+    pictures: Vec<Picture>,
+    placed: Vec<Placed>,
+    scaled: Vec<Scaled>,
+    loading: Option<Loading>,
+    keys: u64,
+}
+
+/// What went wrong, as it is sent to the program.
+type Wrong = String;
+
+fn wrong<T>(text: &str) -> Result<T, Wrong> {
+    Err(String::from(text))
+}
+
+impl Store {
+    pub fn new() -> Store {
+        Store::default()
+    }
+
+    /// Does what a command says: the text between `ESC _ G` and `ESC \`. `cell` is the size of a cell in pixels.
+    pub fn command(&mut self, body: &[u8], cell: (usize, usize)) -> Vec<Action> {
+        let body = body.strip_prefix(b"G").unwrap_or(body);
+        let split = body.iter().position(|byte| *byte == b';').unwrap_or(body.len());
+        let control = Control::read(&body[..split]);
+        let data = body.get(split + 1..).unwrap_or(&[]);
+        let mut actions = Vec::new();
+        match control.letter(b'a', b't') {
+            b'q' if control.letter(b'e', 0) != 0 => {
+                if control.image() > 0 && control.number(b'q') == 0 {
+                    actions.push(Action::Reply(features(&control)));
+                }
+            }
+            b't' | b'T' | b'q' | b'f' => self.receive(control, data, cell, &mut actions),
+            b'p' => {
+                let result = self.find(&control).and_then(|index| {
+                    let id = self.pictures[index].id;
+                    self.place(index, &control, cell, &mut actions).map(|_| id)
+                });
+                answer(&control, result, &mut actions);
+            }
+            b'd' => {
+                self.loading = None;
+                self.delete(&control, &mut actions);
+            }
+            b'a' => {
+                let result = self.find(&control).map(|index| self.steer(index, &control, &mut actions));
+                // Nobody waits for an answer to these if there is nothing wrong.
+                if let Err(wrong) = result {
+                    answer(&control, Err(wrong), &mut actions);
+                }
+            }
+            b'c' => {
+                let result = self.find(&control).and_then(|index| {
+                    let id = self.pictures[index].id;
+                    self.compose(index, &control, &mut actions).map(|_| id)
+                });
+                answer(&control, result, &mut actions);
+            }
+            _ => {}
+        }
+        actions
+    }
+
+    /// The terminal has to call this when placements are no longer anywhere, because their text was erased or has left the
+    /// scrollback, or after an `Action::Delete`, whose bool is `frees`. Then images that aren't shown go too. The answer
+    /// has placements that were relative to these and now have to go as well.
+    pub fn gone(&mut self, keys: &[u64], frees: bool) -> Vec<u64> {
+        let all = self.forget(keys.to_vec(), frees);
+        all.into_iter().filter(|key| !keys.contains(key)).collect()
+    }
+
+    /// Forgets everything, as when a terminal is reset.
+    pub fn clear(&mut self) {
+        *self = Store { keys: self.keys, ..Store::default() };
+    }
+
+    /// Moves on the images that move. `now` is a time in milliseconds. Returns what to show, and when to call this next. It
+    /// has to be called after commands too, since those can start an image.
+    pub fn tick(&mut self, now: u64) -> (Vec<Action>, Option<u64>) {
+        let mut actions = Vec::new();
+        let mut next: Option<u64> = None;
+        for index in 0..self.pictures.len() {
+            let it = &mut self.pictures[index];
+            if it.run == Run::Stopped || it.frames.len() < 2 || it.frames.iter().all(|frame| frame.time == 0) {
+                continue;
+            }
+            let before = it.current;
+            let mut since = it.since.unwrap_or(now).min(now);
+            // If it was asleep for long, it goes on from here instead of catching up.
+            for step in 0..=it.frames.len() {
+                let end = since + it.frames[it.current].time as u64;
+                if now < end {
+                    next = Some(next.map_or(end, |next| next.min(end)));
+                    break;
+                }
+                if it.current + 1 == it.frames.len() {
+                    if it.run == Run::Loading {
+                        it.is_waiting = true;
+                        break;
+                    }
+                    it.played += 1;
+                    if it.loops > 0 && it.played >= it.loops {
+                        it.run = Run::Stopped;
+                        break;
+                    }
+                }
+                it.current = (it.current + 1) % it.frames.len();
+                since = if step < it.frames.len() && !it.is_waiting { end } else { now };
+                it.is_waiting = false;
+                if step == it.frames.len() {
+                    next = Some(now + 1);
+                }
+            }
+            it.since = Some(since);
+            if it.current != before {
+                self.show(index, &mut actions);
+            }
+        }
+        (actions, next)
+    }
+
+    // ---- Images ----
+
+    /// The image that a command is about: the one with its id, or the newest one with its number.
+    fn find(&self, control: &Control) -> Result<usize, Wrong> {
+        let (id, number) = (control.image(), control.own_number());
+        if id > 0 && number > 0 {
+            return wrong("EINVAL:Must not specify both image id and image number");
+        }
+        let place = self.pictures.iter().rposition(|it| if id > 0 { it.id == id } else { number > 0 && it.number == number });
+        place.ok_or_else(|| format!("ENOENT:There is no image with id {id} and number {number}"))
+    }
+
+    /// Takes a command that has data, or a part of it.
+    fn receive(&mut self, control: Control, data: &[u8], cell: (usize, usize), actions: &mut Vec<Action>) {
+        let mut loading = match self.loading.take() {
+            // Later parts only have `m` and `q`, or say the same again.
+            Some(mut it) if control.image() == 0 && control.own_number() == 0
+                || (control.image(), control.own_number()) == (it.control.image(), it.control.own_number()) =>
+            {
+                it.control.0[b'm' as usize] = control.0[b'm' as usize];
+                it.control.0[b'q' as usize] = it.control.0[b'q' as usize].max(control.0[b'q' as usize]);
+                it
+            }
+            _ => Loading { control, data: Vec::new() },
+        };
+        loading.data.extend_from_slice(&image::from_base64(data));
+        let control = &loading.control;
+        let result = match self.most_data(control) {
+            Ok(most) if loading.data.len() > most => wrong("EFBIG:Too much data"),
+            Ok(_) if control.number(b'm') == 1 => {
+                self.loading = Some(loading);
+                return;
+            }
+            Ok(_) => self.complete(control, loading.data, cell, actions),
+            Err(wrong) => Err(wrong),
+        };
+        answer(control, result, actions);
+    }
+
+    /// Checks a command before its data is there, and returns how much of that there can be.
+    fn most_data(&self, control: &Control) -> Result<usize, Wrong> {
+        if control.image() > 0 && control.own_number() > 0 {
+            return wrong("EINVAL:Must not specify both image id and image number");
+        }
+        if !matches!(control.letter(b't', b'd'), b'd' | b'f' | b't' | b's') {
+            return wrong("EINVAL:Unknown transmission type");
+        }
+        if !matches!(control.letter(b'o', 0), 0 | b'z') {
+            return wrong("EINVAL:Unknown compression");
+        }
+        let (width, height) = (control.number(b's'), control.number(b'v'));
+        let bytes = match control.number(b'f') {
+            0 | 32 => 4,
+            24 => 3,
+            100 => return Ok(MOST_PACKED),
+            _ => return wrong("EINVAL:Unknown image format"),
+        };
+        if width == 0 || height == 0 {
+            return wrong("EINVAL:Zero width/height not allowed");
+        }
+        if width.saturating_mul(height) > MOST {
+            return wrong("EFBIG:Image too large");
+        }
+        // Data that can't be packed gets a little larger from trying. A path is never long.
+        let size = width * height * bytes;
+        Ok(if control.letter(b't', b'd') == b'd' { size + size / 64 + 1024 } else { 1 << 16 })
+    }
+
+    /// Does what a command says once all of its data is there. Returns the id of its image.
+    fn complete(
+        &mut self, control: &Control, data: Vec<u8>, cell: (usize, usize), actions: &mut Vec<Action>,
+    ) -> Result<u32, Wrong> {
+        let kind = control.letter(b'a', b't');
+        // Whether there is an image to add a frame to shouldn't depend on the data.
+        let index = if kind == b'f' { self.find(control)? } else { 0 };
+        let (width, height, pixels) = load(control, data)?;
+        if width.saturating_mul(height) > MOST {
+            return wrong("EFBIG:Image too large");
+        }
+        if kind == b'q' {
+            return Ok(control.image());
+        }
+        if kind == b'f' {
+            return self.add_frame(index, control, (width, height, pixels), actions);
+        }
+        let mut id = control.image();
+        if id > 0 {
+            // The new image replaces the one with the same id, and all of its placements.
+            if let Some(old) = self.pictures.iter().find(|it| it.id == id).map(|it| it.key) {
+                self.remove(old, actions);
+            }
+        } else if control.own_number() > 0 {
+            // The lowest number that is free.
+            let used: HashSet<u32> = self.pictures.iter().map(|it| it.id).collect();
+            id = (1..).find(|id| !used.contains(id)).unwrap_or(0);
+        } else if kind == b't' {
+            // Nobody could ever show it.
+            return Ok(0);
+        }
+        self.make_room(pixels.len(), None, actions)?;
+        self.keys += 1;
+        self.pictures.push(Picture {
+            key: self.keys,
+            id,
+            number: control.own_number(),
+            width,
+            height,
+            frames: vec![Frame { time: 0, pixels: Rc::new(pixels) }],
+            current: 0,
+            run: Run::Stopped,
+            loops: 0,
+            played: 0,
+            since: None,
+            is_waiting: false,
+        });
+        if kind == b'T' {
+            let (index, key) = (self.pictures.len() - 1, self.keys);
+            if let Err(wrong) = self.place(index, control, cell, actions) {
+                if id == 0 {
+                    self.drop_picture(key);
+                }
+                return Err(wrong);
+            }
+        }
+        Ok(id)
+    }
+
+    /// How many pixels are kept.
+    fn size(&self) -> usize {
+        let own: usize = self.pictures.iter().map(|it| (it.frames.len() * it.width * it.height).max(LEAST)).sum();
+        own + self.scaled.iter().filter(|it| it.pixels.strong_count() > 0).map(|it| it.cut.wide * it.cut.tall).sum::<usize>()
+    }
+
+    /// Removes old images until there is room for so many more pixels. First those go that aren't shown.
+    fn make_room(&mut self, size: usize, kept: Option<u64>, actions: &mut Vec<Action>) -> Result<(), Wrong> {
+        self.scaled.retain(|it| it.pixels.strong_count() > 0);
+        let mut used = self.size();
+        while used + size.max(LEAST) > MOST {
+            let can_go = |it: &&Picture| Some(it.key) != kept;
+            let shown: HashSet<u64> = self.placed.iter().map(|it| it.picture).collect();
+            let oldest = self.pictures.iter().filter(can_go).find(|it| !shown.contains(&it.key));
+            let Some(key) = oldest.or(self.pictures.iter().find(can_go)).map(|it| it.key) else {
+                return wrong("ENOSPC:No room for the image");
+            };
+            self.remove(key, actions);
+            used = self.size();
+        }
+        Ok(())
+    }
+
+    /// Removes an image and its placements.
+    fn remove(&mut self, picture: u64, actions: &mut Vec<Action>) {
+        let keys = self.placed.iter().filter(|it| it.picture == picture).map(|it| it.key).collect();
+        let keys = self.forget(keys, false);
+        self.drop_picture(picture);
+        if !keys.is_empty() {
+            actions.push(Action::Delete(Area::Keys(keys), false));
+        }
+    }
+
+    fn drop_picture(&mut self, picture: u64) {
+        self.pictures.retain(|it| it.key != picture);
+        self.scaled.retain(|it| it.picture != picture);
+    }
+
+    /// Forgets placements, and those that are relative to them, and returns all of these. If an image then isn't shown any
+    /// more it goes too if `frees`, or if it has no id to show it again with.
+    fn forget(&mut self, mut keys: Vec<u64>, frees: bool) -> Vec<u64> {
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        for it in self.placed.iter() {
+            if let Some(parent) = it.parent {
+                children.entry(parent).or_default().push(it.key);
+            }
+        }
+        let mut seen: HashSet<u64> = keys.iter().copied().collect();
+        let mut at = 0;
+        while at < keys.len() {
+            let own = children.remove(&keys[at]).unwrap_or_default();
+            keys.extend(own.into_iter().filter(|key| seen.insert(*key)));
+            at += 1;
+        }
+        let mut touched: HashSet<u64> = HashSet::new();
+        self.placed.retain(|it| {
+            let stays = !seen.contains(&it.key);
+            if !stays {
+                touched.insert(it.picture);
+            }
+            stays
+        });
+        for it in self.placed.iter() {
+            touched.remove(&it.picture);
+        }
+        let goes = |it: &Picture| touched.contains(&it.key) && (it.id == 0 || frees);
+        let old: Vec<u64> = self.pictures.iter().filter(|it| goes(it)).map(|it| it.key).collect();
+        old.iter().for_each(|key| self.drop_picture(*key));
+        keys
+    }
+
+    // ---- Placements ----
+
+    fn place(&mut self, index: usize, control: &Control, cell: (usize, usize), actions: &mut Vec<Action>) -> Result<(), Wrong> {
+        let it = &self.pictures[index];
+        let (picture, image) = (it.key, it.id);
+        let cell = (cell.0.max(1), cell.1.max(1));
+        let (left, top) = (control.number(b'x').min(it.width), control.number(b'y').min(it.height));
+        let size = |named: usize, most: usize| if named == 0 { most } else { named.min(most) };
+        let (width, height) = (size(control.number(b'w'), it.width - left), size(control.number(b'h'), it.height - top));
+        if width == 0 || height == 0 {
+            return wrong("EINVAL:The source rectangle is outside of the image");
+        }
+
+        // How large it is, in pixels and in cells.
+        let (mut columns, mut rows) = (control.number(b'c'), control.number(b'r'));
+        let (mut x, mut y) = (control.number(b'X').min(cell.0 - 1), control.number(b'Y').min(cell.1 - 1));
+        if columns > 1 << 16 || rows > 1 << 16 {
+            return wrong("EINVAL:Too many columns or rows");
+        }
+        let share = |size: usize, of: usize, whole: usize| ((size * of + whole / 2) / whole).max(1);
+        let (wide, tall) = match (columns * cell.0, rows * cell.1) {
+            (0, 0) => (width, height),
+            (wide, 0) => (wide, share(wide, height, width)),
+            (0, tall) => (share(tall, width, height), tall),
+            // It keeps its shape, and is in the middle of a place with another one.
+            (wide, tall) => {
+                let is_wider = wide * height <= tall * width;
+                let fit = if is_wider { (wide, share(wide, height, width)) } else { (share(tall, width, height), tall) };
+                let fit = (fit.0.min(wide), fit.1.min(tall));
+                (x, y) = (x + (wide - fit.0) / 2, y + (tall - fit.1) / 2);
+                fit
+            }
+        };
+        if wide.saturating_mul(tall) > MOST_PLACED {
+            return wrong("EINVAL:The placement is too large");
+        }
+        if columns == 0 {
+            columns = (wide + if rows == 0 { x } else { 0 }).div_ceil(cell.0);
+        }
+        if rows == 0 {
+            rows = (tall + if control.number(b'c') == 0 { y } else { 0 }).div_ceil(cell.1);
+        }
+
+        // Without ids there can be any number of placements. One with the same ids as another replaces that one.
+        let id = if image == 0 { 0 } else { control.placement() };
+        let old = self.placed.iter().position(|it| id > 0 && it.picture == picture && it.id == id);
+        let is_virtual = control.number(b'U') == 1;
+        let parent = self.find_parent(control, old.map(|old| self.placed[old].key))?;
+        if is_virtual && parent.is_some() {
+            return wrong("EINVAL:A virtual placement can't be relative to another one");
+        }
+        if old.is_none() && self.placed.len() >= MOST_PLACEMENTS {
+            let keys = self.forget(vec![self.placed[0].key], false);
+            actions.push(Action::Delete(Area::Keys(keys), false));
+        }
+        let cut = Cut { x: left, y: top, width, height, wide, tall };
+        let pixels = self.pixels(picture, cut, Some(actions))?;
+        let key = old.map_or(self.keys + 1, |old| self.placed[old].key);
+        self.keys = self.keys.max(key);
+        let z = control.signed(b'z');
+        let placed = Placed { key, picture, id, z, is_virtual, parent, cut };
+        match self.placed.iter_mut().find(|it| it.key == key) {
+            Some(it) => *it = placed,
+            None => self.placed.push(placed),
+        }
+        actions.push(Action::Place(Placement {
+            key,
+            image,
+            placement: id,
+            pixels,
+            width: wide,
+            height: tall,
+            columns,
+            rows,
+            z,
+            x,
+            y,
+            moves_cursor: control.number(b'C') != 1 && !is_virtual && parent.is_none(),
+            is_virtual,
+            parent: parent.map(|key| (key, control.signed(b'H'), control.signed(b'V'))),
+        }));
+        Ok(())
+    }
+
+    /// The placement that a new one, or a new version of the one with the key `own`, is relative to.
+    fn find_parent(&self, control: &Control, own: Option<u64>) -> Result<Option<u64>, Wrong> {
+        let (image, placement) = (control.number(b'P') as u32, control.number(b'Q') as u32);
+        if image == 0 {
+            return Ok(None);
+        }
+        let picture = self.pictures.iter().find(|it| it.id == image).map(|it| it.key);
+        let is_it = |it: &&Placed| Some(it.picture) == picture && (placement == 0 || it.id == placement);
+        let Some(parent) = self.placed.iter().rfind(is_it) else {
+            return wrong("ENOPARENT:The parent placement does not exist");
+        };
+        let mut above = Some(parent.key);
+        for _ in 0..DEEPEST {
+            let Some(key) = above else {
+                return Ok(Some(parent.key));
+            };
+            if Some(key) == own {
+                return wrong("ECYCLE:The placement would be relative to itself");
+            }
+            above = self.placed.iter().find(|it| it.key == key).and_then(|it| it.parent);
+        }
+        wrong("ETOODEEP:Too many placements are relative to each other")
+    }
+
+    /// The pixels of a part of an image's current frame. Those that are shown already are used again. Others can remove old
+    /// images to make room, but not without `actions` to tell that.
+    fn pixels(&mut self, picture: u64, cut: Cut, actions: Option<&mut Vec<Action>>) -> Result<Pixels, Wrong> {
+        let Some(it) = self.pictures.iter().find(|it| it.key == picture) else {
+            return wrong("ENOENT:The image is gone");
+        };
+        let (width, height, from) = (it.width, it.height, it.frames[it.current].pixels.clone());
+        if (cut.width, cut.height, cut.wide, cut.tall) == (width, height, width, height) {
+            return Ok(from);
+        }
+        let is_it = |it: &&Scaled| it.picture == picture && it.cut == cut && std::ptr::eq(it.from.as_ptr(), Rc::as_ptr(&from));
+        if let Some(pixels) = self.scaled.iter().find(is_it).and_then(|it| it.pixels.upgrade()) {
+            return Ok(pixels);
+        }
+        match actions {
+            Some(actions) => self.make_room(cut.wide * cut.tall, Some(picture), actions)?,
+            None if self.size() + cut.wide * cut.tall > MOST + MOST_PLACED => return wrong("ENOSPC:No room for the frame"),
+            None => {}
+        }
+        let mut part = Vec::new();
+        let is_whole = (cut.width, cut.height) == (width, height);
+        if !is_whole {
+            part.reserve(cut.width * cut.height);
+            for line in from.chunks_exact(width).skip(cut.y).take(cut.height) {
+                part.extend_from_slice(&line[cut.x..cut.x + cut.width]);
+            }
+        }
+        if (cut.width, cut.height) != (cut.wide, cut.tall) {
+            part = image::scale(if is_whole { &from } else { &part }, cut.width, cut.height, cut.wide, cut.tall);
+        }
+        let pixels = Rc::new(part);
+        self.scaled.push(Scaled { picture, cut, from: Rc::downgrade(&from), pixels: Rc::downgrade(&pixels) });
+        Ok(pixels)
+    }
+
+    fn delete(&mut self, control: &Control, actions: &mut Vec<Action>) {
+        let kind = control.letter(b'd', b'a');
+        let frees = kind.is_ascii_uppercase();
+        let (x, y) = (control.number(b'x').saturating_sub(1), control.number(b'y').saturating_sub(1));
+        let area = match kind.to_ascii_lowercase() {
+            b'a' => Area::Visible,
+            b'c' => Area::Cursor,
+            b'p' => Area::Cell(x, y, None),
+            b'q' => Area::Cell(x, y, Some(control.signed(b'z'))),
+            b'x' => Area::Column(x),
+            b'y' => Area::Row(y),
+            b'z' => {
+                let is_it = |it: &&Placed| !it.is_virtual && it.z == control.signed(b'z');
+                Area::Keys(self.placed.iter().filter(is_it).map(|it| it.key).collect())
+            }
+            b'f' => {
+                if let Ok(index) = self.find(control) {
+                    self.delete_frame(index, control.number(b'r'), frees, actions);
+                }
+                return;
+            }
+            // By id, by number, or all ids from one to another.
+            b'i' | b'n' | b'r' => {
+                let first = control.number(b'x') as u32;
+                let ids = first.max(1)..=control.number(b'y') as u32;
+                let chosen: Vec<u64> = if kind.to_ascii_lowercase() == b'r' {
+                    self.pictures.iter().filter(|it| ids.contains(&it.id)).map(|it| it.key).collect()
+                } else {
+                    self.find(control).ok().map(|index| self.pictures[index].key).into_iter().collect()
+                };
+                let placement = if kind.to_ascii_lowercase() == b'r' { 0 } else { control.placement() };
+                let is_it = |it: &&Placed| chosen.contains(&it.picture) && (placement == 0 || it.id == placement);
+                let keys: Vec<u64> = self.placed.iter().filter(is_it).map(|it| it.key).collect();
+                let keys = self.forget(keys, frees);
+                if frees {
+                    // Also those that weren't shown at all.
+                    let is_shown = |key: u64| self.placed.iter().any(|it| it.picture == key);
+                    let old: Vec<u64> = chosen.into_iter().filter(|key| !is_shown(*key)).collect();
+                    old.iter().for_each(|key| self.drop_picture(*key));
+                }
+                if !keys.is_empty() {
+                    actions.push(Action::Delete(Area::Keys(keys), frees));
+                }
+                return;
+            }
+            _ => return,
+        };
+        match area {
+            Area::Keys(keys) if keys.is_empty() => {}
+            Area::Keys(keys) => actions.push(Action::Delete(Area::Keys(self.forget(keys, frees)), frees)),
+            area => actions.push(Action::Delete(area, frees)),
+        }
+    }
+
+    // ---- Moving images ----
+
+    /// Shows the current frame in all placements of an image.
+    fn show(&mut self, index: usize, actions: &mut Vec<Action>) {
+        let picture = self.pictures[index].key;
+        let placed: Vec<(u64, Cut)> = self.placed.iter().filter(|it| it.picture == picture).map(|it| (it.key, it.cut)).collect();
+        self.scaled.retain(|it| it.pixels.strong_count() > 0);
+        for (key, cut) in placed {
+            if let Ok(pixels) = self.pixels(picture, cut, None) {
+                actions.push(Action::Show(key, pixels));
+            }
+        }
+    }
+
+    fn add_frame(
+        &mut self, index: usize, control: &Control, data: (usize, usize, Vec<u32>), actions: &mut Vec<Action>,
+    ) -> Result<u32, Wrong> {
+        let it = &self.pictures[index];
+        let (key, id, width, height) = (it.key, it.id, it.width, it.height);
+        let (x, y) = (control.number(b'x'), control.number(b'y'));
+        if x + data.0 > width || y + data.1 > height {
+            return wrong("EINVAL:The frame is larger than the image");
+        }
+        let edited = control.number(b'r');
+        let is_new = edited == 0 || edited > it.frames.len();
+        let base = control.number(b'c');
+        if is_new && base > it.frames.len() {
+            return wrong("ENOENT:There is no frame with the number that the new one is based on");
+        }
+        let mut index = index;
+        let time = control.signed(b'z');
+        let time_or = |default: u32| if time == 0 { default } else { time.max(0) as u32 };
+        let number = if is_new {
+            self.make_room(width * height, Some(key), actions)?;
+            index = self.pictures.iter().position(|it| it.key == key).unwrap_or(0);
+            let it = &mut self.pictures[index];
+            let pixels = if base > 0 {
+                it.frames[base - 1].pixels.to_vec()
+            } else {
+                let color = control.number(b'Y') as u32;
+                vec![image::pixel(color >> 24, color >> 16 & 255, color >> 8 & 255, color & 255); width * height]
+            };
+            it.frames.push(Frame { time: time_or(40), pixels: Rc::new(pixels) });
+            it.frames.len() - 1
+        } else {
+            let frame = &mut self.pictures[index].frames[edited - 1];
+            frame.time = time_or(frame.time);
+            edited - 1
+        };
+        let it = &mut self.pictures[index];
+        let pixels = Rc::make_mut(&mut it.frames[number].pixels);
+        for (row, line) in data.2.chunks_exact(data.0).enumerate() {
+            let start = (y + row) * width + x;
+            draw(&mut pixels[start..start + data.0], line, control.number(b'X') == 1);
+        }
+        if number == it.current {
+            self.show(index, actions);
+        }
+        Ok(id)
+    }
+
+    /// Copies a part of one frame onto another one.
+    fn compose(&mut self, index: usize, control: &Control, actions: &mut Vec<Action>) -> Result<(), Wrong> {
+        let it = &mut self.pictures[index];
+        let (from, to) = (control.number(b'r'), control.number(b'c'));
+        if from == 0 || to == 0 || from > it.frames.len() || to > it.frames.len() {
+            return wrong("ENOENT:There is no frame with this number");
+        }
+        let size = |named: usize, whole: usize| if named == 0 { whole } else { named };
+        let (wide, tall) = (size(control.number(b'w'), it.width), size(control.number(b'h'), it.height));
+        let (from_x, from_y) = (control.number(b'X'), control.number(b'Y'));
+        let (x, y) = (control.number(b'x'), control.number(b'y'));
+        if from_x.max(x) + wide > it.width || from_y.max(y) + tall > it.height {
+            return wrong("EINVAL:The rectangle is outside of the image");
+        }
+        if from == to && from_x.abs_diff(x) < wide && from_y.abs_diff(y) < tall {
+            return wrong("EINVAL:The rectangles overlap");
+        }
+        let source = it.frames[from - 1].pixels.clone();
+        let pixels = Rc::make_mut(&mut it.frames[to - 1].pixels);
+        for row in 0..tall {
+            let (start, end) = ((from_y + row) * it.width + from_x, (y + row) * it.width + x);
+            draw(&mut pixels[end..end + wide], &source[start..start + wide], control.number(b'C') == 1);
+        }
+        if to - 1 == it.current {
+            self.show(index, actions);
+        }
+        Ok(())
+    }
+
+    /// Starts and stops a moving image, and changes its times.
+    fn steer(&mut self, index: usize, control: &Control, actions: &mut Vec<Action>) {
+        let it = &mut self.pictures[index];
+        let (frame, time) = (control.number(b'r'), control.signed(b'z'));
+        if frame > 0 && frame <= it.frames.len() && time != 0 {
+            it.frames[frame - 1].time = time.max(0) as u32;
+        }
+        match control.number(b'v') {
+            0 => {}
+            loops => it.loops = loops as u32 - 1,
+        }
+        match control.number(b's') {
+            1 => it.run = Run::Stopped,
+            state @ (2 | 3) => {
+                if it.run == Run::Stopped {
+                    (it.played, it.since, it.is_waiting) = (0, None, false);
+                }
+                it.run = if state == 2 { Run::Loading } else { Run::Looping };
+            }
+            _ => {}
+        }
+        let current = control.number(b'c');
+        if current > 0 && current <= it.frames.len() && current - 1 != it.current {
+            (it.current, it.since, it.is_waiting) = (current - 1, None, false);
+            self.show(index, actions);
+        }
+    }
+
+    /// Removes one frame, or all but the first. If there is no other one the image goes, if that is wanted.
+    fn delete_frame(&mut self, index: usize, number: usize, frees: bool, actions: &mut Vec<Action>) {
+        let it = &mut self.pictures[index];
+        if it.frames.len() == 1 {
+            let key = it.key;
+            if frees {
+                self.remove(key, actions);
+            }
+            return;
+        }
+        let before = it.frames[it.current].pixels.clone();
+        if number == 0 {
+            it.frames.truncate(1);
+        } else if number <= it.frames.len() {
+            it.frames.remove(number - 1);
+            if number - 1 < it.current {
+                it.current -= 1;
+            }
+        }
+        it.current = it.current.min(it.frames.len() - 1);
+        if !Rc::ptr_eq(&before, &it.frames[it.current].pixels) {
+            it.since = None;
+            self.show(index, actions);
+        }
+    }
+}
+
+/// Draws a line of pixels onto another one, or replaces that.
+fn draw(to: &mut [u32], from: &[u32], replaces: bool) {
+    if replaces {
+        to.copy_from_slice(from);
+    } else {
+        to.iter_mut().zip(from.iter()).for_each(|(to, from)| *to = image::over(*from, *to));
+    }
+}
+
+// ---- Answers ----
+
+/// Answers a command, if it has an id or a number and wants an answer.
+fn answer(control: &Control, result: Result<u32, Wrong>, actions: &mut Vec<Action>) {
+    let quiet = control.number(b'q');
+    let id = result.as_ref().copied().unwrap_or(control.image());
+    if quiet >= 2 || (quiet == 1 && result.is_ok()) || (control.image() == 0 && control.own_number() == 0) {
+        return;
+    }
+    let parts = [('i', id), ('I', control.own_number()), ('p', control.placement())];
+    let about: Vec<String> = parts.iter().filter(|it| it.1 > 0).map(|(name, value)| format!("{name}={value}")).collect();
+    let text = result.err().unwrap_or(String::from("OK"));
+    actions.push(Action::Reply(format!("\x1b_G{};{text}\x1b\\", about.join(","))));
+}
+
+/// Which of a command's letters are understood with the numbers that they have, for a program that wants to know.
+fn features(control: &Control) -> String {
+    const PLACING: &[u8] = b"pxywhXYcrzPQHVCU";
+    let kind = control.letter(b'e', 0);
+    let known: Vec<u8> = match kind {
+        b't' | b'q' => b"ftsvSOo".to_vec(),
+        b'T' => [b"ftsvSOo", PLACING].concat(),
+        b'p' => PLACING.to_vec(),
+        b'f' => b"ftsvSOoxycrzXY".to_vec(),
+        b'a' => b"srzcv".to_vec(),
+        b'c' => b"rcxywhXYC".to_vec(),
+        b'd' => b"dpxyzr".to_vec(),
+        _ => Vec::new(),
+    };
+    let mut text = format!("\x1b_Gi={}", control.image());
+    if !known.is_empty() {
+        text += &format!(",e={}", kind as char);
+    }
+    for key in known {
+        let value = control.0[key as usize];
+        let is_fine = match (kind, key) {
+            (_, b'f') => matches!(value, 24 | 100),
+            (_, b't') => matches!(value as u8, b'f' | b't' | b's'),
+            (_, b'o') => value as u8 == b'z',
+            (_, b'd') => b"AcCfFnNiIpPqQrRxXyYzZ".contains(&(value as u8)),
+            (_, b'C' | b'U') | (b'f', b'X') => value == 1,
+            (b'a', b's') => (1..=3).contains(&value),
+            (_, b'z' | b'H' | b'V') => value != 0,
+            _ => value > 0,
+        };
+        if is_fine && matches!(key, b't' | b'o' | b'd') {
+            text += &format!(",{}={}", key as char, value as u8 as char);
+        } else if is_fine {
+            text += &format!(",{}={value}", key as char);
+        }
+    }
+    text + ";OK\x1b\\"
+}
+
+// ---- Loading ----
+
+/// The pixels that a command sends, or that are in the file it names.
+fn load(control: &Control, data: Vec<u8>) -> Result<(usize, usize, Vec<u32>), Wrong> {
+    let medium = control.letter(b't', b'd');
+    if medium == b'd' {
+        return unpack(control, data);
+    }
+    // A program that can't read a file must not learn anything about it from here, so there is just one answer.
+    load_file(control, &data, medium).ok_or(String::from("EBADF:Failed to read image file"))
+}
+
+fn load_file(control: &Control, name: &[u8], medium: u8) -> Option<(usize, usize, Vec<u32>)> {
+    let path = if medium == b's' {
+        // The names of shared memory are those of files in this folder.
+        let name = name.strip_prefix(b"/").unwrap_or(name);
+        if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." {
+            return None;
+        }
+        Path::new("/dev/shm").join(Path::new(std::ffi::OsStr::from_bytes(name)))
+    } else {
+        PathBuf::from(std::ffi::OsStr::from_bytes(name))
+    };
+    if !path.is_absolute() {
+        return None;
+    }
+    let real = std::fs::canonicalize(&path).ok()?;
+    // What is in these isn't files, and reading it can have effects.
+    let is_special = |path: &Path| {
+        ["/proc", "/sys", "/dev"].iter().any(|folder| path.starts_with(folder)) && !path.starts_with("/dev/shm")
+    };
+    if is_special(&path) || is_special(&real) || !std::fs::metadata(&real).ok()?.is_file() || (medium == b's' && real != path) {
+        return None;
+    }
+    // This flag is O_NONBLOCK: if it has become a pipe since, that doesn't wait for anyone to write to it.
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(0o4000).open(&real).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.seek(SeekFrom::Start(control.number(b'O') as u64)).ok()?;
+    let is_packed = control.number(b'f') == 100 || control.letter(b'o', 0) != 0;
+    let bytes = if control.number(b'f') == 24 { 3 } else { 4 };
+    let whole = if is_packed { MOST_PACKED } else { control.number(b's') * control.number(b'v') * bytes };
+    let named = control.number(b'S');
+    let mut data = Vec::new();
+    file.take(if named > 0 { named.min(whole) } else { whole } as u64).read_to_end(&mut data).ok()?;
+    if medium == b't' && is_temporary(&real) {
+        std::fs::remove_file(&real).ok();
+    }
+    if data.len() < named.min(whole) {
+        return None;
+    }
+    let result = unpack(control, data).ok()?;
+    // It is up to the terminal to remove this. But it stays if it was something else, that another program needs.
+    if medium == b's' {
+        std::fs::remove_file(&real).ok();
+    }
+    Some(result)
+}
+
+/// Whether a file was made to be sent and removed. Others could be anything, so they are never deleted.
+fn is_temporary(real: &Path) -> bool {
+    let own = std::env::temp_dir();
+    let folders = [Path::new("/tmp"), Path::new("/dev/shm"), Path::new("/var/tmp"), own.as_path()];
+    let is_inside = folders.iter().filter_map(|it| std::fs::canonicalize(it).ok()).any(|folder| real.starts_with(folder));
+    is_inside && real.as_os_str().as_bytes().windows(21).any(|part| part == b"tty-graphics-protocol")
+}
+
+fn unpack(control: &Control, data: Vec<u8>) -> Result<(usize, usize, Vec<u32>), Wrong> {
+    let is_packed = control.letter(b'o', 0) == b'z';
+    if control.number(b'f') == 100 {
+        let data = if is_packed {
+            let most = MOST_PACKED;
+            match image::inflate_some(&data, most) {
+                Some(data) if data.len() <= most => data,
+                _ => return wrong("EINVAL:Failed to inflate image data"),
+            }
+        } else {
+            data
+        };
+        // The size comes first, so an image that is too large isn't even looked at.
+        let side = |at: usize| data.get(at..at + 4).map_or(0, |it| u32::from_be_bytes([it[0], it[1], it[2], it[3]]) as usize);
+        if side(16).saturating_mul(side(20)) > MOST {
+            return wrong("EFBIG:Image too large");
+        }
+        return image::decode(&data).ok_or(String::from("EBADPNG:Failed to read PNG data"));
+    }
+    let (width, height) = (control.number(b's'), control.number(b'v'));
+    let bytes = if control.number(b'f') == 24 { 3 } else { 4 };
+    let size = width * height * bytes;
+    let data = if is_packed {
+        image::inflate(&data, size).ok_or(String::from("EINVAL:Failed to inflate image data"))?
+    } else {
+        data
+    };
+    if data.len() < size {
+        return Err(format!("ENODATA:Insufficient image data: {} < {size}", data.len()));
+    }
+    let part = |it: &[u8]| image::pixel(it[0] as u32, it[1] as u32, it[2] as u32, it.get(3).copied().unwrap_or(255) as u32);
+    Ok((width, height, data[..size].chunks_exact(bytes).map(|it| part(it)).collect()))
+}
+
+// ---- Images as text ----
+
+/// The letter that stands for a piece of an image. Its colour is the image's id, and accents on it tell which piece.
+pub const PLACEHOLDER: char = '\u{10eeee}';
+
+/// A piece of an image as large as a cell: which image and placement it is from, or 0 for any, and its row and column.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Piece {
+    pub image: u32,
+    pub placement: u32,
+    pub row: u32,
+    pub column: u32,
+}
+
+/// Which piece a `PLACEHOLDER` stands for. `color` is the lower 24 bits of the image's id: the text's colour as 0xRRGGBB, or
+/// its number from a table. `placement` is the same from the underline's colour, or 0. `marks` are the accents, for the row,
+/// the column and the id's highest byte. Those that are missing follow from the cell on the left, if that is one too.
+pub fn piece(color: u32, placement: u32, marks: &[char], left: Option<Piece>) -> Piece {
+    let mark = |index: usize| marks.get(index).and_then(|letter| mark_number(*letter));
+    let left = left.filter(|it| it.image & 0xffffff == color & 0xffffff && it.placement == placement);
+    let (row, column, high) = (mark(0), mark(1), mark(2));
+    let own = left.filter(|it| row.map_or(true, |row| row == it.row) && column.map_or(true, |column| column == it.column + 1));
+    let high = high.unwrap_or(own.map_or(0, |it| it.image >> 24)) & 255;
+    Piece {
+        image: high << 24 | color & 0xffffff,
+        placement,
+        row: row.or(own.map(|it| it.row)).unwrap_or(0),
+        column: column.or(own.map(|it| it.column + 1)).unwrap_or(0),
+    }
+}
+
+/// Which number an accent stands for. These are all accents above letters in Unicode 6.0 that never merge with a letter.
+pub fn mark_number(letter: char) -> Option<u32> {
+    // The first one of each run, and how many there are.
+    #[rustfmt::skip]
+    const MARKS: [(u32, u32); 86] = [
+        (0x305, 1), (0x30d, 2), (0x310, 1), (0x312, 1), (0x33d, 3), (0x346, 1), (0x34a, 3), (0x350, 3), (0x357, 1), (0x35b, 1),
+        (0x363, 13), (0x483, 5), (0x592, 4), (0x597, 3), (0x59c, 6), (0x5a8, 2), (0x5ab, 2), (0x5af, 1), (0x5c4, 1), (0x610, 8),
+        (0x657, 5), (0x65d, 2), (0x6d6, 7), (0x6df, 4), (0x6e4, 1), (0x6e7, 2), (0x6eb, 2), (0x730, 1), (0x732, 2), (0x735, 2),
+        (0x73a, 1), (0x73d, 1), (0x73f, 3), (0x743, 1), (0x745, 1), (0x747, 1), (0x749, 2), (0x7eb, 7), (0x7f3, 1), (0x816, 4),
+        (0x81b, 9), (0x825, 3), (0x829, 5), (0x951, 1), (0x953, 2), (0xf82, 2), (0xf86, 2), (0x135d, 3), (0x17dd, 1), (0x193a, 1),
+        (0x1a17, 1), (0x1a75, 8), (0x1b6b, 1), (0x1b6d, 7), (0x1cd0, 3), (0x1cda, 2), (0x1ce0, 1), (0x1dc0, 2), (0x1dc3, 7),
+        (0x1dcb, 2), (0x1dd1, 22), (0x1dfe, 1), (0x20d0, 2), (0x20d4, 4), (0x20db, 2), (0x20e1, 1), (0x20e7, 1), (0x20e9, 1),
+        (0x20f0, 1), (0x2cef, 3), (0x2de0, 32), (0xa66f, 1), (0xa67c, 2), (0xa6f0, 2), (0xa8e0, 18), (0xaab0, 1), (0xaab2, 2),
+        (0xaab7, 2), (0xaabe, 2), (0xaac1, 1), (0xfe20, 7), (0x10a0f, 1), (0x10a38, 1), (0x1d185, 5), (0x1d1aa, 4), (0x1d242, 3),
+    ];
+    let mut before = 0;
+    for (first, count) in MARKS {
+        if (first..first + count).contains(&(letter as u32)) {
+            return Some(before + letter as u32 - first);
+        }
+        before += count;
+    }
+    None
+}

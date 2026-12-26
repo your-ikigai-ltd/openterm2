@@ -1,0 +1,67 @@
+#!/bin/sh
+# ssh that takes openTerm2's shell integration and it2 along, without installing anything for the other computer.
+# Usage: it2ssh [--no-shell-integration] [SSH-OPTIONS] HOST [COMMAND...]
+#   --no-shell-integration  only ssh. It has to come first.
+# What it takes along stays in ~/.cache/openterm2-ssh there. COMMAND runs as with ssh, and can use it2 if there is a -t.
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+case ${1--h} in
+  -h|--help) usage $(($# == 0 ? 2 : 0)) ;;
+  --no-shell-integration) shift; exec ssh "$@" ;;
+esac
+data=$(dirname "$(readlink -f "$0")")/..
+
+# ssh's options and the host go to the end of the list, one by one, until the command begins.
+left=$# host= plain=
+while [ $left -gt 0 ]; do
+  case $1 in
+    -?*)
+      letters=${1#-}
+      while [ -n "$letters" ]; do
+        letter=${letters%"${letters#?}"}; letters=${letters#?}
+        case $letter in
+          # These have no shell at the other end.
+          [NTWOQGVsf]) plain=1 ;;
+        esac
+        case $letter in
+          [BbcDEeFIiJLlmOopPQRSWw])
+            # The value is the rest of the word, or the next one.
+            if [ -z "$letters" ] && [ $left -gt 1 ]; then set -- "$@" "$1"; shift; left=$((left - 1)); fi
+            letters= ;;
+        esac
+      done ;;
+    *) [ -z "$host" ] || break; host=$1 ;;
+  esac
+  set -- "$@" "$1"; shift; left=$((left - 1))
+done
+command=
+while [ $left -gt 0 ]; do command="$command${command:+ }$1"; shift; left=$((left - 1)); done
+if [ -z "$host$plain" ]; then exec ssh "$@"; fi
+if [ -n "$plain" ] || [ ! -d "$data/shell" ] || ssh -G "$@" 2>/dev/null | grep -qi '^remotecommand '; then
+  if [ -n "$command" ]; then exec ssh "$@" "$command"; else exec ssh "$@"; fi
+fi
+
+# This runs there. $2 has the files, and $3 the command.
+script='
+  umask 077; to=${XDG_CACHE_HOME:-$HOME/.cache}/openterm2-ssh
+  mkdir -p "$to" 2>/dev/null && printf %s "$2" | $decode | tar -xzf - -C "$to" 2>/dev/null || to=
+  : "${SHELL:=/bin/sh}"
+  export SHELL TERM_PROGRAM=openTerm2 LC_TERMINAL=openTerm2 COLORTERM=truecolor
+  if [ -n "$to" ]; then PATH=$PATH:$to/utilities; export PATH OPENTERM2_REMOTE=1; fi
+  umask 022
+  if [ "$3" != - ]; then exec "$SHELL" -c "$(printf %s "$3" | $decode)"; fi
+  [ -e ~/.hushlogin ] || cat /run/motd.dynamic /etc/motd 2>/dev/null
+  [ -n "$to" ] || exec "$SHELL" -l
+  case ${SHELL##*/} in
+    bash) OPENTERM2_BASH=login exec "$SHELL" --rcfile "$to/shell/integration.bash" ;;
+    zsh) [ -z "${ZDOTDIR+x}" ] || export OPENTERM2_ZDOTDIR="$ZDOTDIR"; ZDOTDIR=$to/shell/zsh exec "$SHELL" -l ;;
+    fish|nu) OPENTERM2_DATA_DIRS=${XDG_DATA_DIRS-} XDG_DATA_DIRS=$to/shell:${XDG_DATA_DIRS:-/usr/local/share:/usr/share} exec "$SHELL" -l ;;
+    tcsh) OPENTERM2_HOME=$HOME HOME=$to/shell/tcsh exec "$SHELL" -l ;;
+    xonsh) OPENTERM2_XONSHRC_DIR=${XONSHRC_DIR-} XONSHRC_DIR=${XONSHRC_DIR:-/etc/xonsh/rc.d:${XDG_CONFIG_HOME:-$HOME/.config}/xonsh/rc.d}:$to/shell/xonsh exec "$SHELL" -l ;;
+    *) exec "$SHELL" -l ;;
+  esac'
+code() { base64 | tr -d '\n'; }
+# The other computer has to read this with a shell that nobody knows, so there is nothing in it but words and one pair of quotes.
+remote="exec /bin/sh -c 'decode=\"base64 -d\"; command -v base64 > /dev/null || decode=\"openssl base64 -d -A\"; eval \"\$(echo \$1 | \$decode)\"' openterm2"
+remote="$remote $(printf %s "$script" | code) $(tar -czf - --owner=0 --group=0 --numeric-owner -C "$data" shell utilities | code)"
+if [ -n "$command" ]; then exec ssh "$@" "$remote $(printf %s "$command" | code)"; fi
+exec ssh -t "$@" "$remote -"

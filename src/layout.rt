@@ -1,0 +1,209 @@
+//! How a tab is split into panes: a tree, whose leaves are terminals.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Area {
+    pub fn has(&self, x: f64, y: f64) -> bool {
+        x >= self.x as f64 && y >= self.y as f64 && x < (self.x + self.width) as f64 && y < (self.y + self.height) as f64
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Pane(u64),
+    /// Two parts, beside each other or one above the other. `share` is how much of the room the first one has.
+    Split { is_beside: bool, share: f32, parts: Box<(Node, Node)> },
+}
+
+/// The line between two parts, and the area of both. `path` says which split it is: at each step, whether it is in the
+/// second part.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Divider {
+    pub area: Area,
+    pub whole: Area,
+    pub is_beside: bool,
+    pub path: Vec<bool>,
+}
+
+#[derive(Default)]
+pub struct Places {
+    pub panes: Vec<(u64, Area)>,
+    pub dividers: Vec<Divider>,
+}
+
+impl Node {
+    pub fn places(&self, area: Area, line: i32) -> Places {
+        let mut places = Places::default();
+        self.place(area, line, &mut Vec::new(), &mut places);
+        places
+    }
+
+    fn place(&self, area: Area, line: i32, path: &mut Vec<bool>, places: &mut Places) {
+        let Node::Split { is_beside, share, parts } = self else {
+            if let Node::Pane(id) = self {
+                places.panes.push((*id, area));
+            }
+            return;
+        };
+        let (mut first, mut second, mut between) = (area, area, area);
+        if *is_beside {
+            first.width = ((area.width - line) as f32 * share).round() as i32;
+            between.x += first.width;
+            between.width = line;
+            second.x = between.x + line;
+            second.width = area.width - first.width - line;
+        } else {
+            first.height = ((area.height - line) as f32 * share).round() as i32;
+            between.y += first.height;
+            between.height = line;
+            second.y = between.y + line;
+            second.height = area.height - first.height - line;
+        }
+        places.dividers.push(Divider { area: between, whole: area, is_beside: *is_beside, path: path.clone() });
+        path.push(false);
+        parts.0.place(first, line, path, places);
+        path.pop();
+        path.push(true);
+        parts.1.place(second, line, path, places);
+        path.pop();
+    }
+
+    pub fn panes(&self) -> Vec<u64> {
+        match self {
+            Node::Pane(id) => vec![*id],
+            Node::Split { parts, .. } => {
+                let mut all = parts.0.panes();
+                all.extend(parts.1.panes());
+                all
+            }
+        }
+    }
+
+    /// Sets the shares so that panes get sizes near those that are wanted. Returns what this part would like to have, if anybody
+    /// said something about it.
+    pub fn fit(&mut self, wanted: &dyn Fn(u64) -> Option<(f64, f64)>) -> Option<(f64, f64)> {
+        match self {
+            Node::Pane(id) => wanted(*id),
+            Node::Split { is_beside, share, parts } => {
+                let (one, two) = (parts.0.fit(wanted), parts.1.fit(wanted));
+                let (one, two) = (one.or(two)?, two.or(one)?);
+                let (a, b) = if *is_beside { (one.0, two.0) } else { (one.1, two.1) };
+                *share = ((a / (a + b).max(1.0)) as f32).max(0.05).min(0.95);
+                Some(if *is_beside { (one.0 + two.0, one.1.max(two.1)) } else { (one.0.max(two.0), one.1 + two.1) })
+            }
+        }
+    }
+
+    /// Splits a pane in two halves, of which the second is the new one.
+    pub fn split(&mut self, id: u64, new: u64, is_beside: bool) {
+        match self {
+            Node::Pane(own) if *own == id => {
+                *self = Node::Split { is_beside, share: 0.5, parts: Box::new((Node::Pane(id), Node::Pane(new))) };
+            }
+            Node::Pane(_) => {}
+            Node::Split { parts, .. } => {
+                parts.0.split(id, new, is_beside);
+                parts.1.split(id, new, is_beside);
+            }
+        }
+    }
+
+    /// What is left without a pane. The other part of its split gets the room.
+    pub fn without(self, id: u64) -> Option<Node> {
+        match self {
+            Node::Pane(own) => if own == id { None } else { Some(self) },
+            Node::Split { is_beside, share, parts } => {
+                let (first, second) = *parts;
+                match (first.without(id), second.without(id)) {
+                    (Some(first), Some(second)) => Some(Node::Split { is_beside, share, parts: Box::new((first, second)) }),
+                    (first, second) => first.or(second),
+                }
+            }
+        }
+    }
+
+    /// Gives every pane of a row or a column the same room.
+    pub fn even(&mut self) {
+        fn count(node: &Node, beside: bool) -> usize {
+            match node {
+                Node::Split { is_beside, parts, .. } if *is_beside == beside => count(&parts.0, beside) + count(&parts.1, beside),
+                _ => 1,
+            }
+        }
+        if let Node::Split { is_beside, share, parts } = self {
+            let (one, two) = (count(&parts.0, *is_beside), count(&parts.1, *is_beside));
+            *share = one as f32 / (one + two) as f32;
+            parts.0.even();
+            parts.1.even();
+        }
+    }
+
+    /// Puts other sessions into the places of some.
+    pub fn exchange(&mut self, with: &dyn Fn(u64) -> u64) {
+        match self {
+            Node::Pane(id) => *id = with(*id),
+            Node::Split { parts, .. } => {
+                parts.0.exchange(with);
+                parts.1.exchange(with);
+            }
+        }
+    }
+
+    /// Splits a pane, with the new one on a side of it, and how much of the room that gets.
+    pub fn split_at(&mut self, id: u64, new: u64, side: &str, room: f32) {
+        match self {
+            Node::Pane(own) if *own == id => {
+                let is_first = matches!(side, "left" | "above");
+                let parts = if is_first { (Node::Pane(new), Node::Pane(id)) } else { (Node::Pane(id), Node::Pane(new)) };
+                *self = Node::Split { is_beside: matches!(side, "left" | "right"), share: if is_first { room } else { 1.0 - room }, parts: Box::new(parts) };
+            }
+            Node::Pane(_) => {}
+            Node::Split { parts, .. } => {
+                parts.0.split_at(id, new, side, room);
+                parts.1.split_at(id, new, side, room);
+            }
+        }
+    }
+
+    pub fn set_share(&mut self, path: &[bool], to: f32) {
+        if let Node::Split { share, parts, .. } = self {
+            match path.split_first() {
+                None => *share = to.max(0.05).min(0.95),
+                Some((true, rest)) => parts.1.set_share(rest, to),
+                Some((false, rest)) => parts.0.set_share(rest, to),
+            }
+        }
+    }
+}
+
+/// The pane next to another in a direction, preferring the one that is closest to its middle.
+pub fn neighbour(panes: &[(u64, Area)], id: u64, dx: i32, dy: i32) -> Option<u64> {
+    let from = panes.iter().find(|it| it.0 == id)?.1;
+    let middle = |area: &Area| (area.x * 2 + area.width, area.y * 2 + area.height);
+    let (fx, fy) = middle(&from);
+    let mut best: Option<(i32, u64)> = None;
+    for (other, area) in panes.iter() {
+        let is_there = match (dx, dy) {
+            (-1, _) => area.x + area.width <= from.x,
+            (1, _) => area.x >= from.x + from.width,
+            (_, -1) => area.y + area.height <= from.y,
+            _ => area.y >= from.y + from.height,
+        };
+        if *other == id || !is_there {
+            continue;
+        }
+        let (x, y) = middle(area);
+        // Distance along the direction counts most.
+        let away = if dx != 0 { (x - fx).abs() * 4 + (y - fy).abs() } else { (y - fy).abs() * 4 + (x - fx).abs() };
+        if best.map_or(true, |it| away < it.0) {
+            best = Some((away, *other));
+        }
+    }
+    best.map(|it| it.1)
+}

@@ -1,0 +1,387 @@
+//! What the hosts in ui/ call. shim/openterm2.h describes it.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+
+use crate::actions;
+use crate::app::{App, Request};
+use crate::icons;
+use crate::paint::Picture;
+
+type Host = unsafe extern "C" fn(*mut c_void, c_int, u64, i64, i64, *const c_char, usize);
+
+pub struct Handle {
+    app: App,
+    host: Host,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+pub struct OtPicture {
+    pixels: *const u32,
+    width: c_int,
+    height: c_int,
+    top: c_int,
+    bottom: c_int,
+}
+
+fn text_of(text: *const c_char) -> String {
+    if text.is_null() { String::new() } else { unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned() }
+}
+
+/// Changes the app, and then passes its requests to the host. The host may call back from there, and so the app must not
+/// be borrowed by then.
+fn with<T>(handle: *mut Handle, change: impl FnOnce(&mut App) -> T) -> T {
+    let (result, requests, host, data) = unsafe {
+        let handle = &mut *handle;
+        let result = change(&mut handle.app);
+        handle.app.plan();
+        (result, std::mem::take(&mut handle.app.requests), handle.host, handle.data)
+    };
+    for request in requests {
+        let send = |kind: c_int, window: u64, a: i64, b: i64, text: &str| {
+            let length = text.len();
+            let text = CString::new(text.replace('\0', "")).unwrap_or_default();
+            unsafe { host(data, kind, window, a, b, text.as_ptr(), length) }
+        };
+        match request {
+            Request::Watch(fd, on) => send(0, 0, fd as i64, on as i64, ""),
+            Request::Timer(milliseconds) => send(1, 0, milliseconds as i64, 0, ""),
+            Request::Redraw(window) => send(2, window, 0, 0, ""),
+            Request::Open(window, width, height) => send(3, window, width as i64, height as i64, ""),
+            Request::Close(window) => send(4, window, 0, 0, ""),
+            Request::Title(window, title) => send(5, window, 0, 0, &title),
+            Request::Menus => send(6, 0, 0, 0, ""),
+            Request::Copy(which, text) => send(7, 0, which as i64, 0, &text),
+            Request::Paste(window, which) => send(8, window, which as i64, 0, ""),
+            Request::Pointer(window, shape) => send(9, window, shape as i64, 0, ""),
+            Request::Url(address) => send(10, 0, 0, 0, &address),
+            Request::FullScreen(window) => send(11, window, 0, 0, ""),
+            Request::Bell(window) => send(12, window, 0, 0, ""),
+            Request::Bus(name, path) => send(13, 0, 0, 0, &format!("{}\n{}", name, path)),
+            Request::Tabs(window) => send(14, window, 0, 0, ""),
+            Request::Ask(window, text) => send(15, window, 0, 0, &text),
+            Request::Context(window, x, y) => send(16, window, x as i64, y as i64, ""),
+            Request::ShowSettings => send(17, 0, 0, 0, ""),
+            Request::Settings => send(18, 0, 0, 0, ""),
+            Request::Panel(panel, window) => send(19, window, panel as i64, 0, ""),
+            Request::PanelGone(panel) => send(20, 0, panel as i64, 0, ""),
+            Request::Raise(window) => send(21, window, 0, 0, ""),
+            Request::Resize(window, width, height) => send(22, window, width as i64, height as i64, ""),
+            Request::Style(window, style, on) => send(23, window, on as i64, 0, &style),
+            Request::Attention(window, on) => send(24, window, on as i64, 0, ""),
+            Request::File(window, how) => send(25, window, 0, 0, &how),
+            Request::CopyStyled(html, plain) => send(26, 0, plain.len() as i64, 0, &format!("{}{}", plain, html)),
+            Request::Print(window, html) => send(27, window, 0, 0, &html),
+            Request::Web(window, session, what) => send(28, window, session as i64, 0, &what),
+            Request::PointerName(window, name) => send(29, window, 0, 0, &name),
+            Request::Awake(on) => send(30, 0, on as i64, 0, ""),
+            Request::Quit => send(31, 0, 0, 0, ""),
+            Request::Hide(on) => send(32, 0, on as i64, 0, ""),
+            Request::Sound(path) => send(33, 0, 0, 0, &path),
+            Request::Token(token) => send(34, 0, 0, 0, &token),
+            Request::Drag(window, edges) => send(35, window, edges as i64, 0, ""),
+            Request::Ground(window, kind) => send(36, window, kind as i64, 0, ""),
+        }
+    }
+    result
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_start(host: Host, data: *mut c_void, count: c_int, arguments: *const *const c_char, mac_keys: bool) -> *mut Handle {
+    let all: Vec<String> = (1..count.max(1) as usize).map(|index| text_of(unsafe { *arguments.add(index) })).collect();
+    Box::into_raw(Box::new(Handle { app: App::new(&all, mac_keys), host, data }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_open(handle: *mut Handle) {
+    with(handle, |app| app.open_first());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_connect(handle: *mut Handle) {
+    with(handle, |app| app.connect_bus());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_look(handle: *mut Handle, dark: bool, accent: u32, window: u32, text: u32, font: *const c_char) {
+    with(handle, |app| app.set_look(dark, accent, window, text, &text_of(font)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_font(handle: *mut Handle, family: *const c_char, size: f64) {
+    with(handle, |app| app.set_font(&text_of(family), size as f32));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_own_controls(handle: *mut Handle) {
+    with(handle, |app| app.has_own_controls = true);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_own_frame(handle: *mut Handle, buttons: *const c_char, edges: bool) {
+    with(handle, |app| app.set_frame(&text_of(buttons), edges));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_frame(handle: *mut Handle, window: u64) -> *mut c_char {
+    give(with(handle, |app| app.frame_text(window)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_can_blur(handle: *mut Handle, can: bool) {
+    with(handle, |app| {
+        app.can_blur = can;
+        app.editor.can_blur = can;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_own_panels(handle: *mut Handle) {
+    with(handle, |app| app.has_boards = true);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_own_web(handle: *mut Handle) {
+    with(handle, |app| app.has_web = true);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_web(handle: *mut Handle, session: u64, name: *const c_char, value: *const c_char) {
+    with(handle, |app| app.web_said(session, &text_of(name), &text_of(value)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_web_key(handle: *mut Handle, session: u64, sym: u32, held: u32) -> bool {
+    with(handle, |app| app.web_key(session, sym, held))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_draw_panels(handle: *mut Handle) {
+    with(handle, |app| app.draw_panels());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_panel(handle: *mut Handle, panel: u64) -> *mut c_char {
+    give(with(handle, |app| app.panel_text(panel)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_panel_set(handle: *mut Handle, panel: u64, name: *const c_char, value: *const c_char) {
+    with(handle, |app| app.board_set(panel, &text_of(name), &text_of(value)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_file(handle: *mut Handle, path: *const c_char) {
+    with(handle, |app| app.file_chosen(&text_of(path)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_drop(handle: *mut Handle, window: u64, x: f64, y: f64, paths: *const c_char, held: u32) {
+    let paths: Vec<String> = text_of(paths).lines().map(String::from).collect();
+    with(handle, |app| app.dropped(window, x, y, &paths, held & crate::keys::ALT != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_key_up(handle: *mut Handle, window: u64, sym: u32, held: u32) {
+    with(handle, |app| app.key_released(window, sym, held));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_state(handle: *mut Handle, window: u64, name: *const c_char, on: bool) {
+    with(handle, |app| app.window_state(window, &text_of(name), on));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_caret(handle: *mut Handle, window: u64, place: *mut f64) {
+    let caret = with(handle, |app| app.window(window).map_or((0.0, 0.0, 0.0), |it| app.windows[it].caret));
+    unsafe {
+        *place = caret.0;
+        *place.add(1) = caret.1;
+        *place.add(2) = caret.2;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_run(handle: *mut Handle, action: *const c_char) {
+    with(handle, |app| app.run_by_name(&text_of(action)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_end(handle: *mut Handle) {
+    with(handle, |app| app.end());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_open_empty(handle: *mut Handle) -> u64 {
+    with(handle, |app| app.open_empty_window())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_tabs(handle: *mut Handle, window: u64) -> *mut c_char {
+    give(with(handle, |app| app.tabs(window)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_show_tab(handle: *mut Handle, tab: u64) {
+    with(handle, |app| app.show_tab_by_id(tab));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_close_tab(handle: *mut Handle, tab: u64) {
+    with(handle, |app| app.close_tab_by_id(tab));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_place_tab(handle: *mut Handle, tab: u64, window: u64, at: c_int) {
+    with(handle, |app| app.place_tab(tab, window, at.max(0) as usize));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_answer(handle: *mut Handle, window: u64, closes: bool) {
+    with(handle, |app| app.answer(window, closes));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_context(handle: *mut Handle, window: u64) -> *mut c_char {
+    let _ = window;
+    give(with(handle, |app| app.context()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_ready(handle: *mut Handle, fd: c_int) {
+    with(handle, |app| app.ready(fd));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_tick(handle: *mut Handle) {
+    with(handle, |app| app.tick());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_resize(handle: *mut Handle, window: u64, width: c_int, height: c_int, scale: f64) {
+    with(handle, |app| app.resize(window, width, height, scale as f32));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_focus(handle: *mut Handle, window: u64, on: bool) {
+    with(handle, |app| app.focus(window, on));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_close(handle: *mut Handle, window: u64) {
+    with(handle, |app| app.close_window(window));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_key(handle: *mut Handle, window: u64, sym: u32, held: u32, text: *const c_char) -> bool {
+    with(handle, |app| app.key(window, sym, held, &text_of(text)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_text(handle: *mut Handle, window: u64, text: *const c_char) {
+    with(handle, |app| app.text(window, &text_of(text)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_paste(handle: *mut Handle, window: u64, text: *const u8, length: usize) {
+    let bytes = if text.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(text, length) } };
+    with(handle, |app| app.paste(window, &String::from_utf8_lossy(bytes)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_move(handle: *mut Handle, window: u64, x: f64, y: f64, held: u32) {
+    with(handle, |app| app.moved(window, x, y, held));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_leave(handle: *mut Handle, window: u64) {
+    with(handle, |app| app.left(window));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_button(handle: *mut Handle, window: u64, button: c_int, pressed: bool, clicks: c_int, x: f64, y: f64, held: u32) {
+    with(handle, |app| app.button(window, button.max(0) as u32, pressed, clicks.max(0) as u32, x, y, held));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_scroll(handle: *mut Handle, window: u64, dx: f64, dy: f64, held: u32) {
+    with(handle, |app| app.scrolled(window, dx, dy, held));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_draw(handle: *mut Handle, window: u64, picture: *mut OtPicture) -> bool {
+    with(handle, |app| match app.draw(window) {
+        Some((width, height, pixels, top, bottom)) => {
+            let made = OtPicture {
+                pixels: pixels.as_ptr(),
+                width: width as c_int,
+                height: height as c_int,
+                top: top as c_int,
+                bottom: bottom as c_int,
+            };
+            unsafe { *picture = made };
+            true
+        }
+        None => false,
+    })
+}
+
+fn give(text: String) -> *mut c_char {
+    CString::new(text.replace('\0', "")).unwrap_or_default().into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_menus(handle: *mut Handle) -> *mut c_char {
+    give(with(handle, |app| {
+        let menus = app.menus();
+        crate::menus::spell(&menus)
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_choose(handle: *mut Handle, window: u64, number: c_int) {
+    with(handle, |app| app.choose(window, number.max(0) as usize));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_settings(handle: *mut Handle) -> *mut c_char {
+    give(with(handle, |app| app.settings()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_open_settings(handle: *mut Handle) {
+    with(handle, |app| app.open_panel());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_setting(handle: *mut Handle, name: *const c_char) -> *mut c_char {
+    give(with(handle, |app| app.setting(&text_of(name))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_set(handle: *mut Handle, name: *const c_char, value: *const c_char) {
+    with(handle, |app| app.set(&text_of(name), &text_of(value)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_shortcut(sym: u32, held: u32) -> *mut c_char {
+    give(actions::shortcut(sym, held).map_or(String::new(), actions::spell))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_icon(name: *const c_char, side: c_int, color: u32, to: *mut u32) {
+    let picture: Picture = icons::draw(&text_of(name), side.max(1) as usize, color);
+    unsafe { std::ptr::copy_nonoverlapping(picture.pixels.as_ptr(), to, picture.pixels.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_screen(handle: *mut Handle) -> *mut c_char {
+    give(with(handle, |app| app.active_text()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ot_free(text: *mut c_char) {
+    if !text.is_null() {
+        drop(unsafe { CString::from_raw(text) });
+    }
+}

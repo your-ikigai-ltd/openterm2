@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=openTerm2
+GenericName=Terminal
+Comment=A terminal with panes, instant replay and shell integration
+Exec=openterm2
+Icon=openterm2
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;
+StartupNotify=true
+StartupWMClass=openterm2
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=openterm2

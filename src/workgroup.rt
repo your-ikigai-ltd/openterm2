@@ -1,0 +1,668 @@
+//! Workgroups: sessions that belong to a main one, and come and go with it. Some share its pane, and only one of these is
+//! shown at a time. Others are beside it, or in tabs. What belongs to a group is in the settings, as JSON in `workgroup.N`:
+//! `{"name":"…","items":[{"kind":"main|peer|split|tab","name":"…","mode":"run|diff|review","command":"…", …}]}`
+
+use std::collections::BTreeMap;
+
+use crate::actions::Deed;
+use crate::app::{App, Tab, folder_of, panes_of};
+use crate::boards::{Board, Kind};
+use crate::config;
+use crate::expr::{Missing, Template};
+use crate::json::{Json, map};
+use crate::layout::Node;
+use crate::menus::{MenuItem, line};
+use crate::monitor::Git;
+use crate::paste::shell_word;
+use crate::ui::{Page, Row, pairs};
+use crate::vars::{About, Scope};
+
+pub struct Member {
+    pub id: u64,
+    pub item: Json,
+    /// The revision that changes are compared with, and the file that was chosen.
+    pub base: String,
+    pub file: String,
+    pub model: String,
+    /// Its command runs, or has run. Those for changes and reviews wait first.
+    pub is_started: bool,
+    /// What it does by itself once it has nothing to do.
+    pub is_automatic: bool,
+}
+
+pub struct Running {
+    pub name: String,
+    pub leader: u64,
+    pub members: Vec<Member>,
+    /// Which of those that share a pane is in it.
+    pub shown: u64,
+}
+
+impl Running {
+    pub fn has(&self, id: u64) -> bool {
+        self.members.iter().any(|it| it.id == id)
+    }
+
+    pub fn sessions(&self) -> Vec<u64> {
+        self.members.iter().map(|it| it.id).collect()
+    }
+
+    fn peers(&self) -> Vec<u64> {
+        self.members.iter().filter(|it| matches!(it.item.text("kind").as_str(), "main" | "peer")).map(|it| it.id).collect()
+    }
+}
+
+const KINDS: [(&str, &str); 3] = [("peer", "Peer, in the same pane"), ("split", "Split pane"), ("tab", "Tab")];
+const MODES: [(&str, &str); 3] = [("run", "Regular"), ("diff", "Diff: waits for changes"), ("review", "Code review: asks first")];
+/// What a session's bar can have besides its name.
+const TOOLS: [(&str, &str); 6] = [
+    ("git", "Git status"),
+    ("files", "Changed files"),
+    ("base", "Git base"),
+    ("steps", "Back and forward"),
+    ("reload", "Reload"),
+    ("auto", "Go on when idle"),
+];
+
+const DIFF: &str = "git --no-pager diff --color=always \\(gitBase) | less -R";
+const FILE_DIFF: &str = "git --no-pager diff --color=always \\(gitBase) -- \\(file) | less -R";
+const REVIEW: &str = "claude --settings \\(codeReviewSettingsFile) --append-system-prompt-file \\(codeReviewSystemPromptFile) \\(codeReviewModelFlag) \\(codeReviewPrompt)";
+
+/// What a review is told besides the user's own words. The findings become clippings, which the whole group sees.
+const REVIEW_PROMPT: &str = "You review the uncommitted changes in this repository. Don't change any files.
+
+Before you begin, run `it2 session archive-clippings`, so that the findings of an earlier review are out of the way.
+
+Look for mistakes that somebody would want to know about before a commit: wrong results, crashes, lost data, security problems, and \
+changes that break something else in the repository. Check each one against the code before you report it. Leave out matters of taste.
+
+Report each finding on its own, as soon as you are sure about it:
+
+    it2 session add-clipping --type TYPE --title 'file.c:12 What is wrong' --detail 'Why, and how it could be fixed'
+
+TYPE is one word: bug, security, performance or question. The command prints a number. If you find out later that a finding was \
+wrong, take it back with `it2 session delete-clipping NUMBER`.
+
+At the end, say in a few sentences what you looked at and what you found.
+";
+
+fn or(text: String, other: &str) -> String {
+    if text.is_empty() { String::from(other) } else { text }
+}
+
+fn item(fields: &[(&str, &str)], tools: &[&str]) -> Json {
+    let mut all: Vec<(String, Json)> = fields.iter().map(|it| (String::from(it.0), Json::from(it.1))).collect();
+    all.push((String::from("tools"), Json::List(tools.iter().map(|it| Json::from(*it)).collect())));
+    Json::Map(all)
+}
+
+/// Groups to start from: a program that writes code with the changes beside it, and with a review or without.
+pub fn preset(has_review: bool, name: &str) -> Json {
+    let mut items = vec![
+        item(&[("kind", "main"), ("name", "Chat")], &["git"]),
+        item(&[("kind", "peer"), ("name", "Diff"), ("mode", "diff"), ("command", DIFF), ("file_command", FILE_DIFF)], &["files", "steps", "base", "reload"]),
+    ];
+    if has_review {
+        items.push(item(&[("kind", "peer"), ("name", "Review"), ("mode", "review"), ("command", REVIEW)], &["reload", "auto"]));
+    }
+    map([("name", name.into()), ("items", Json::List(items))])
+}
+
+impl App {
+    fn group_with(&self, id: u64) -> Option<usize> {
+        self.workgroups.iter().position(|it| it.has(id))
+    }
+
+    fn member(&mut self, id: u64) -> Option<&mut Member> {
+        self.workgroups.iter_mut().flat_map(|it| it.members.iter_mut()).find(|it| it.id == id)
+    }
+
+    pub fn workgroup_of(&self, id: u64) -> Option<String> {
+        self.group_with(id).map(|it| self.workgroups[it].name.clone())
+    }
+
+    // ---- Entering and leaving ----
+
+    pub fn enter_workgroup(&mut self, id: u64, name: &str) {
+        // Triggers may fire more than once.
+        let Some(index) = self.window_of(id).filter(|_| self.group_with(id).is_none()) else {
+            return;
+        };
+        let Some(group) = self.config.workgroups().into_iter().find(|it| it.name == name) else {
+            return self.log_problem(&format!("There is no workgroup “{}”", name));
+        };
+        let items = group.json.get("items").map_or(Vec::new(), |it| it.items().to_vec());
+        let folder = self.sessions.get(&id).map_or(String::new(), folder_of);
+        let window = self.windows[index].id;
+        let new = |id: u64, item: Json, is_started: bool| Member { id, item, base: String::from("HEAD"), file: String::new(), model: String::new(), is_started, is_automatic: false };
+        let main = items.iter().find(|it| it.text("kind") == "main").cloned().unwrap_or(item(&[("kind", "main"), ("name", "Main")], &[]));
+        self.workgroups.push(Running { name: String::from(name), leader: id, members: vec![new(id, main, true)], shown: id });
+        for item in items.into_iter().filter(|it| it.text("kind") != "main") {
+            let kind = item.text("kind");
+            let waits = matches!(item.text("mode").as_str(), "diff" | "review");
+            let own = self.member_settings(id, None, &item);
+            let base = if item.text("profile").is_empty() { self.sessions.get(&id).map_or(String::new(), |it| it.profile.name.clone()) } else { item.text("profile") };
+            let profile = self.config.with_own(&self.config.profile(&base), &own);
+            let Some(index) = self.window(window) else {
+                return;
+            };
+            self.next_own = own;
+            self.starts_empty = waits;
+            let session = self.start_session(index, &folder, &profile);
+            self.starts_empty = false;
+            self.next_own.clear();
+            let size = self.sessions.get(&id).map(|it| (it.screen.columns, it.screen.rows, it.screen.cell));
+            let now = self.now();
+            if let (Some(own), Some(size)) = (self.sessions.get_mut(&session), size) {
+                own.name = item.text("name");
+                own.folder = folder.clone();
+                if kind == "peer" {
+                    own.resize(size);
+                }
+                if waits {
+                    let text = if item.text("mode") == "diff" { "There are no changes yet. This starts by itself once there are some." } else { "The review hasn't started yet." };
+                    own.feed(format!("\x1b[2m{}\x1b[0m\r\n\x1b[?25l", text).as_bytes(), now);
+                }
+            }
+            match kind.as_str() {
+                "split" => {
+                    let side = if item.text("side").is_empty() { String::from("right") } else { item.text("side") };
+                    let share = item.number("share").unwrap_or(50.0) as f32 / 100.0;
+                    if let Some(root) = self.windows[index].tabs.iter_mut().find(|it| panes_of(it).contains(&id)).and_then(|it| it.root.as_mut()) {
+                        root.split_at(id, session, &side, share.max(0.05).min(0.95));
+                    }
+                }
+                "tab" => {
+                    let tab = self.next_id();
+                    let at = self.windows[index].tabs.iter().position(|it| panes_of(it).contains(&id)).unwrap_or(0);
+                    self.windows[index].tabs.insert(at + 1, Tab::new(tab, Node::Pane(session), session));
+                }
+                _ => {}
+            }
+            if let Some(group) = self.workgroups.last_mut() {
+                group.members.push(new(session, item, !waits));
+            }
+        }
+        self.window_changed(id);
+        self.look_at_workgroups();
+        self.menus_changed();
+    }
+
+    /// Ends the group, and all of it but the main session.
+    pub fn exit_workgroup(&mut self, id: u64, only_leader: bool) {
+        let Some(at) = self.group_with(id).filter(|at| !only_leader || self.workgroups[*at].leader == id) else {
+            return;
+        };
+        let leader = self.workgroups[at].leader;
+        self.show_peer(leader);
+        let group = self.workgroups.remove(at);
+        for member in group.members.iter().filter(|it| it.id != leader) {
+            self.take_pane(member.id);
+            self.end_session(member.id);
+        }
+        if let Some(index) = self.window_of(leader) {
+            self.arrange(index);
+        }
+        self.menus_changed();
+    }
+
+    /// Before a session goes, so that its pane doesn't go with it as long as the main one waits behind it.
+    pub fn before_leaving(&mut self, id: u64) {
+        if let Some(at) = self.group_with(id) {
+            let (leader, shown) = (self.workgroups[at].leader, self.workgroups[at].shown);
+            if leader == id {
+                self.exit_workgroup(id, true);
+            } else if shown == id {
+                self.show_peer(leader);
+            }
+        }
+    }
+
+    /// A session has gone.
+    pub fn left_workgroup(&mut self, id: u64) {
+        let Some(at) = self.group_with(id) else {
+            return;
+        };
+        if self.workgroups[at].leader != id {
+            self.workgroups[at].members.retain(|it| it.id != id);
+            return;
+        }
+        let group = self.workgroups.remove(at);
+        for member in group.members.iter().filter(|it| it.id != id) {
+            self.take_pane(member.id);
+            self.end_session(member.id);
+        }
+    }
+
+    // ---- Those that share a pane ----
+
+    /// The sessions that share a pane with this one, and their names. None if it is alone there.
+    pub fn peers_of(&self, id: u64) -> Vec<(u64, String)> {
+        let Some(group) = self.group_with(id).map(|it| &self.workgroups[it]) else {
+            return Vec::new();
+        };
+        let peers = group.peers();
+        if peers.len() < 2 || !peers.contains(&id) {
+            return Vec::new();
+        }
+        group.members.iter().filter(|it| peers.contains(&it.id)).map(|it| (it.id, it.item.text("name"))).collect()
+    }
+
+    pub fn next_peer(&mut self, id: u64, is_forward: bool) {
+        let peers = self.peers_of(id);
+        if let Some(at) = peers.iter().position(|it| it.0 == id) {
+            let next = if is_forward { at + 1 } else { at + peers.len() - 1 } % peers.len();
+            self.show_peer(peers[next].0);
+        }
+    }
+
+    /// The first is 0. A number after the last one means the last one.
+    pub fn show_peer_at(&mut self, id: u64, at: usize) {
+        let peers = self.peers_of(id);
+        if let Some(peer) = peers.get(at).or(peers.last().filter(|_| at >= 8)) {
+            self.show_peer(peer.0);
+        }
+    }
+
+    /// Puts a session into the pane that it shares.
+    pub fn show_peer(&mut self, id: u64) {
+        let Some(at) = self.group_with(id) else {
+            return;
+        };
+        let group = &mut self.workgroups[at];
+        let before = group.shown;
+        if !group.peers().contains(&id) || before == id {
+            return;
+        }
+        group.shown = id;
+        for window in self.windows.iter_mut() {
+            for tab in window.tabs.iter_mut().filter(|it| panes_of(it).contains(&before)) {
+                let with = |it: u64| if it == before { id } else { it };
+                if let Some(root) = &mut tab.root {
+                    root.exchange(&with);
+                }
+                tab.floats.iter_mut().for_each(|it| it.id = with(it.id));
+                tab.order.iter_mut().for_each(|it| *it = with(*it));
+                tab.active = with(tab.active);
+                window.is_stale = true;
+                window.link = None;
+            }
+        }
+        let is_floating = self.sessions.get_mut(&before).map_or(false, |it| std::mem::take(&mut it.is_floating));
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.is_floating = is_floating;
+            session.has_news = false;
+        }
+        self.window_changed(id);
+        let review = self.member(id).filter(|it| it.item.text("mode") == "review" && !it.is_started).map(|it| it.item.text("name"));
+        if let Some(name) = review {
+            self.open_board(Kind::Review(name), id);
+        }
+        self.look_at_workgroups();
+        self.is_fresh = false;
+    }
+
+    // ---- Their commands ----
+
+    /// The settings of a member's session that differ from its profile's.
+    fn member_settings(&mut self, leader: u64, member: Option<u64>, item: &Json) -> BTreeMap<String, String> {
+        let command = self.member_command(leader, member, &item.text("command"), "");
+        let mut own = BTreeMap::new();
+        if !command.trim().is_empty() {
+            own.insert(String::from("start"), String::from("command"));
+            own.insert(String::from("command"), format!("/bin/sh -c {}", shell_word(&command)));
+        }
+        own.insert(String::from("after_end"), String::from("keep"));
+        own
+    }
+
+    /// Fills in what commands can use. Everything that comes from elsewhere is one word for the shell.
+    fn member_command(&mut self, leader: u64, member: Option<u64>, command: &str, prompt: &str) -> String {
+        let (base, file, model) = member.and_then(|it| self.member(it)).map_or((String::from("HEAD"), String::new(), String::new()), |it| (it.base.clone(), it.file.clone(), it.model.clone()));
+        let folder = config::state_folder();
+        let word = |text: &str| Json::from(shell_word(text));
+        let extra = vec![
+            (String::from("gitBase"), word(&base)),
+            (String::from("file"), word(&file)),
+            (String::from("codeReviewPrompt"), word(prompt)),
+            (String::from("codeReviewModelFlag"), Json::from(if model.is_empty() { String::new() } else { format!("--model {}", shell_word(&model)) })),
+            (String::from("codeReviewSystemPromptFile"), word(&format!("{}/review.md", folder))),
+            (String::from("codeReviewSettingsFile"), word(&format!("{}/review.json", folder))),
+        ];
+        Template::new(command).text(&mut Scope { app: self, about: About::Session(leader), extra, may_act: false }, Missing::Empty)
+    }
+
+    /// Runs a command in a member's session, in place of what is there.
+    fn run_member(&mut self, id: u64, command: &str, prompt: &str) {
+        let Some(at) = self.group_with(id) else {
+            return;
+        };
+        let leader = self.workgroups[at].leader;
+        let command = self.member_command(leader, Some(id), command, prompt);
+        let folder = self.sessions.get(&leader).map_or(String::new(), folder_of);
+        if let Some(member) = self.member(id) {
+            member.is_started = true;
+        }
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.own.insert(String::from("start"), String::from("command"));
+            session.own.insert(String::from("command"), format!("/bin/sh -c {}", shell_word(&command)));
+            session.folder = folder;
+            session.profile = self.config.with_own(&self.config.profile(&session.profile.name), &session.own);
+            let now = self.start.elapsed().as_secs_f64();
+            session.feed(b"\x1b[?25h\x1b[H\x1b[2J\x1b[3J", now);
+        }
+        self.restart(id);
+        self.stale_session(id);
+    }
+
+    fn reload_member(&mut self, id: u64) {
+        let Some((item, file)) = self.member(id).map(|it| (it.item.clone(), it.file.clone())) else {
+            return;
+        };
+        match item.text("mode").as_str() {
+            "review" => self.open_board(Kind::Review(item.text("name")), id),
+            _ if !file.is_empty() && !item.text("file_command").is_empty() => self.run_member(id, &item.text("file_command"), ""),
+            _ => self.run_member(id, &item.text("command"), ""),
+        }
+    }
+
+    /// The user has said what a review should look at.
+    pub fn start_review(&mut self, id: u64, text: &str) {
+        let Some(item) = self.member(id).map(|it| it.item.clone()) else {
+            return;
+        };
+        let folder = config::state_folder();
+        let own = self.config.values.text("ai_review_prompt");
+        config::write_private(&format!("{}/review.md", folder), if own.trim().is_empty() { REVIEW_PROMPT } else { &own });
+        // Only these three commands go without a question, since they do nothing but write down findings.
+        let allowed: Vec<Json> = ["add-clipping", "delete-clipping", "archive-clippings"].iter().map(|it| Json::from(format!("Bash(it2 session {}:*)", it))).collect();
+        config::write_private(&format!("{}/review.json", folder), &map([("permissions", map([("allow", Json::List(allowed))]))]).write_pretty());
+        let text = if text.trim().is_empty() { "Review the uncommitted changes." } else { text };
+        self.run_member(id, &item.text("command"), text);
+    }
+
+    // ---- Changes in the repository ----
+
+    /// Asks about the repositories of groups that want to know. The answers come to `git_changed`.
+    pub fn look_at_workgroups(&mut self) {
+        let wants = |it: &Member| it.item.text("mode") == "diff" && !it.is_started || it.item.get("tools").map_or(false, |it| it.items().iter().any(|it| matches!(it.as_text(), Some("git" | "files" | "steps"))));
+        let folders: Vec<String> = self.workgroups.iter().filter(|it| it.members.iter().any(wants)).filter_map(|it| self.sessions.get(&it.leader)).map(folder_of).collect();
+        folders.into_iter().for_each(|it| self.look_at_git(&it, 2.0));
+    }
+
+    pub fn git_changed(&mut self, folder: &str, git: &Git) {
+        if !git.is_dirty {
+            return;
+        }
+        let mut ready = Vec::new();
+        for group in self.workgroups.iter() {
+            if self.sessions.get(&group.leader).map(folder_of).as_deref() == Some(folder) {
+                ready.extend(group.members.iter().filter(|it| it.item.text("mode") == "diff" && !it.is_started).map(|it| it.id));
+            }
+        }
+        ready.into_iter().for_each(|it| self.reload_member(it));
+    }
+
+    /// A session of a group has nothing to do any more, so what the user wants to happen by itself does.
+    pub fn workgroup_idle(&mut self, id: u64) {
+        let Some(at) = self.group_with(id) else {
+            return;
+        };
+        let leader = self.workgroups[at].leader;
+        let reviews: Vec<(u64, bool)> = self.workgroups[at].members.iter().filter(|it| it.item.text("mode") == "review").map(|it| (it.id, it.is_automatic)).collect();
+        let is_on = self.member(id).map_or(false, |it| it.is_automatic);
+        if !is_on {
+            return;
+        }
+        if id == leader {
+            // With more than one, nobody knows which was meant.
+            if let [(review, _)] = reviews[..] {
+                self.start_review(review, "");
+            }
+        } else if reviews.iter().any(|it| it.0 == id) {
+            self.send_clippings(leader);
+        }
+    }
+
+    // ---- The bar above a pane ----
+
+    /// The buttons that a session's bar has, with what they do.
+    pub fn workgroup_tools(&self, id: u64) -> Vec<(String, Deed)> {
+        let Some(member) = self.group_with(id).and_then(|at| self.workgroups[at].members.iter().find(|it| it.id == id)) else {
+            return Vec::new();
+        };
+        let leader = self.group_with(id).map_or(id, |at| self.workgroups[at].leader);
+        let git = self.sessions.get(&leader).map(folder_of).and_then(|it| self.monitor.git.get(&it));
+        let mut all = Vec::new();
+        for tool in member.item.get("tools").map_or(&[][..], |it| it.items()).iter().filter_map(|it| it.as_text()) {
+            let deed = |what: &str| Deed::new("peer_tool", what);
+            match tool {
+                "git" => {
+                    if let Some(git) = git.filter(|it| !it.branch.is_empty()) {
+                        let changes = if git.added + git.removed > 0 { format!(" +{} −{}", git.added, git.removed) } else { String::new() };
+                        all.push((format!("{}{}{}", git.branch, if git.is_dirty { " •" } else { "" }, changes), Deed::new("copy", &git.branch)));
+                    }
+                }
+                "files" => {
+                    let name = member.file.rsplit('/').next().unwrap_or("");
+                    let count = git.map_or(0, |it| it.files.len());
+                    all.push((if name.is_empty() { format!("{} files ▾", count) } else { format!("{} ▾", name) }, deed("files")));
+                }
+                "base" => all.push((format!("{} ▾", member.base), deed("base"))),
+                "steps" => {
+                    all.push((String::from("‹"), deed("back")));
+                    all.push((String::from("›"), deed("next")));
+                }
+                "reload" => all.push((String::from("↻"), deed("reload"))),
+                "auto" => all.push((String::from(if member.is_automatic { "Auto ✓" } else { "Auto" }), deed("auto"))),
+                _ => {}
+            }
+        }
+        if member.item.text("mode") == "review" {
+            all.push((format!("{} ▾", if member.model.is_empty() { "Model" } else { &member.model }), Deed::new("peer_tool", "models")));
+        }
+        all
+    }
+
+    pub fn peer_tool(&mut self, id: u64, what: &str) {
+        let Some((leader, base, file)) = self.group_with(id).and_then(|at| {
+            let member = self.workgroups[at].members.iter().find(|it| it.id == id)?;
+            Some((self.workgroups[at].leader, member.base.clone(), member.file.clone()))
+        }) else {
+            return;
+        };
+        let folder = self.sessions.get(&leader).map_or(String::new(), folder_of);
+        let files = self.monitor.git.get(&folder).map_or(Vec::new(), |it| it.files.clone());
+        let (window, x, y) = self.window_of(id).map_or((self.front, 0.0, 0.0), |it| (self.windows[it].id, self.windows[it].pointer.0, self.windows[it].pointer.1));
+        let (word, rest) = what.split_once(':').unwrap_or((what, ""));
+        let mut items: Vec<MenuItem> = Vec::new();
+        match word {
+            "reload" => self.reload_member(id),
+            "auto" => {
+                if let Some(member) = self.member(id) {
+                    member.is_automatic = !member.is_automatic;
+                }
+            }
+            "files" => {
+                items.push(self.item(1, "All Files", Deed::new("peer_tool", "file:")));
+                items.push(line(1));
+                for name in files.iter().take(200) {
+                    let mut own = self.item(1, name, Deed::new("peer_tool", &format!("file:{}", name)));
+                    own.checked = Some(*name == file);
+                    items.push(own);
+                }
+            }
+            "back" | "next" if !files.is_empty() => {
+                let at = files.iter().position(|it| *it == file);
+                let to = match (at, word) {
+                    (None, "next") => 0,
+                    (None, _) => files.len() - 1,
+                    (Some(at), "next") => (at + 1) % files.len(),
+                    (Some(at), _) => (at + files.len() - 1) % files.len(),
+                };
+                self.peer_tool(id, &format!("file:{}", files[to]));
+            }
+            "file" => {
+                if let Some(member) = self.member(id) {
+                    member.file = String::from(rest);
+                }
+                self.reload_member(id);
+            }
+            "base" => {
+                let output = std::process::Command::new("git").args(["-C", &folder, "for-each-ref", "--sort=-committerdate", "--count=12", "--format=%(refname:short)", "refs/heads", "refs/remotes"]).output();
+                let names = output.map_or(String::new(), |it| String::from_utf8_lossy(&it.stdout).into_owned());
+                for name in ["HEAD", "HEAD~1", "@{upstream}"].into_iter().chain(names.lines()) {
+                    let mut own = self.item(1, name, Deed::new("peer_tool", &format!("to:{}", name)));
+                    own.checked = Some(name == base);
+                    items.push(own);
+                }
+            }
+            "to" => {
+                if let Some(member) = self.member(id) {
+                    member.base = String::from(rest);
+                }
+                self.reload_member(id);
+            }
+            "models" => {
+                for (name, label) in [("", "Default"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")] {
+                    items.push(self.item(1, label, Deed::new("peer_tool", &format!("model:{}", name))));
+                }
+            }
+            "model" => {
+                if let Some(member) = self.member(id) {
+                    member.model = String::from(rest);
+                }
+            }
+            _ => {}
+        }
+        self.show_menu(window, x, y, items);
+        self.stale_session(id);
+    }
+
+    // ---- Setting them up ----
+
+    fn save_workgroups(&mut self, all: &[Json]) {
+        let lines: Vec<String> = all.iter().map(|it| it.write()).collect();
+        self.save_numbered("", "workgroup", &lines);
+        self.menus_changed();
+    }
+
+    pub fn describe_workgroup(&mut self, board: &mut Board, page: &mut Page) {
+        let all: Vec<Json> = self.config.workgroups().into_iter().map(|it| it.json).collect();
+        let at = board.get("group").parse::<usize>().unwrap_or(0).min(all.len().saturating_sub(1));
+        page.column();
+        let rows: Vec<Row> = all.iter().enumerate().map(|(at, it)| Row::new(&at.to_string(), &it.text("name"))).collect();
+        page.rows("group", &at.to_string(), "Workgroups", "", &rows);
+        page.bar();
+        page.button("add", "+", "A new one");
+        page.button_if(!all.is_empty(), "remove", "−", "Remove");
+        page.end_bar();
+        page.button("preset", "Add Coding Agent + Diff", "");
+        page.button("preset_review", "Add Coding Agent + Diff + Code Review", "");
+        if let Some(group) = all.get(at) {
+            let items = group.get("items").map_or(&[][..], |it| it.items());
+            let chosen = board.get("item").parse::<usize>().unwrap_or(0).min(items.len().saturating_sub(1));
+            page.column();
+            page.text("name", &group.text("name"), "Name:", "", "");
+            let kind_of = |it: &Json| match it.text("kind").as_str() {
+                "main" => "Main session",
+                "split" => "Split pane",
+                "tab" => "Tab",
+                _ => "Peer",
+            };
+            let rows: Vec<Row> = items.iter().enumerate().map(|(at, it)| Row::new(&at.to_string(), &it.text("name")).below(kind_of(it))).collect();
+            page.rows("item", &chosen.to_string(), "Sessions", "", &rows);
+            page.bar();
+            page.button("add_item", "+", "Add a session");
+            let is_main = items.get(chosen).map_or(true, |it| it.text("kind") == "main");
+            page.button_if(!is_main, "remove_item", "−", "Remove");
+            page.button_if(!is_main && chosen > 1, "up", "↑", "");
+            page.end_bar();
+            page.column();
+            if let Some(own) = items.get(chosen) {
+                page.text("item.name", &own.text("name"), "Name:", "", "");
+                if own.text("kind") != "main" {
+                    page.choice("item.kind", &own.text("kind"), "Kind:", &pairs(&KINDS), "");
+                    if own.text("kind") == "split" {
+                        page.choice("item.side", &or(own.text("side"), "right"), "Side:", &pairs(&[("left", "Left"), ("right", "Right"), ("above", "Above"), ("below", "Below")]), "");
+                        page.add("number", "item.share", &own.number("share").unwrap_or(50.0).to_string(), true, "Size:", "5|95|%", "");
+                    }
+                    let mut profiles = vec![(String::new(), String::from("Same as the main session"))];
+                    profiles.extend(self.config.profiles.iter().map(|it| (it.name.clone(), it.name.clone())));
+                    page.choice("item.profile", &own.text("profile"), "Profile:", &profiles, "");
+                    page.choice("item.mode", &or(own.text("mode"), "run"), "Mode:", &pairs(&MODES), "");
+                    page.text("item.command", &own.text("command"), "Command:", "The shell", "It can use \\(gitBase), \\(file) and \\(codeReviewPrompt).");
+                    page.text("item.file_command", &own.text("file_command"), "File command:", "", "Runs when a changed file is chosen.");
+                }
+                page.title("Toolbar");
+                let tools: Vec<&str> = own.get("tools").map_or(&[][..], |it| it.items()).iter().filter_map(|it| it.as_text()).collect();
+                for (name, label) in TOOLS {
+                    page.switch(&format!("tool.{}", name), tools.contains(&name), label, "");
+                }
+            }
+        }
+        page.end();
+        page.bar();
+        page.fill();
+        page.button("!close", "Done", "default");
+        page.end_bar();
+    }
+
+    pub fn workgroup_set(&mut self, at: usize, name: &str, value: &str) {
+        let mut all: Vec<Json> = self.config.workgroups().into_iter().map(|it| it.json).collect();
+        let group = self.boards.all[at].get("group").parse::<usize>().unwrap_or(0).min(all.len().saturating_sub(1));
+        // Two with one name couldn't be told apart.
+        let free = |all: &[Json], name: &str| (1..).map(|it| if it == 1 { String::from(name) } else { format!("{} {}", name, it) }).find(|it| !all.iter().any(|own| own.text("name") == *it)).unwrap_or_default();
+        match name {
+            "add" | "preset" | "preset_review" => {
+                let new = match name {
+                    "add" => map([("name", free(&all, "Workgroup").into()), ("items", Json::List(vec![item(&[("kind", "main"), ("name", "Main")], &[])]))]),
+                    "preset" => preset(false, &free(&all, "Coding Agent + Diff")),
+                    _ => preset(true, &free(&all, "Coding Agent + Review")),
+                };
+                all.push(new);
+                self.boards.all[at].put("group", &(all.len() - 1).to_string());
+                self.boards.all[at].put("item", "0");
+            }
+            "remove" if group < all.len() => drop(all.remove(group)),
+            _ => {
+                let Some(own) = all.get_mut(group) else {
+                    return;
+                };
+                let mut items = own.get("items").map_or(Vec::new(), |it| it.items().to_vec());
+                let chosen = self.boards.all[at].get("item").parse::<usize>().unwrap_or(0).min(items.len().saturating_sub(1));
+                match name.trim_end_matches('!') {
+                    "name" if !value.trim().is_empty() => own.set("name", value.trim().into()),
+                    "add_item" => {
+                        items.push(item(&[("kind", "peer"), ("name", "Shell"), ("mode", "run")], &[]));
+                        self.boards.all[at].put("item", &(items.len() - 1).to_string());
+                    }
+                    "remove_item" if chosen > 0 => drop(items.remove(chosen)),
+                    "up" if chosen > 1 => {
+                        items.swap(chosen, chosen - 1);
+                        self.boards.all[at].put("item", &(chosen - 1).to_string());
+                    }
+                    other => {
+                        let Some(own) = items.get_mut(chosen) else {
+                            return;
+                        };
+                        if let Some(tool) = other.strip_prefix("tool.") {
+                            let mut tools: Vec<Json> = own.get("tools").map_or(Vec::new(), |it| it.items().to_vec());
+                            tools.retain(|it| it.as_text() != Some(tool));
+                            if value == "yes" {
+                                tools.push(tool.into());
+                            }
+                            own.set("tools", Json::List(tools));
+                        } else if let Some(field) = other.strip_prefix("item.") {
+                            own.set(field, if field == "share" { Json::Number(value.parse().unwrap_or(50.0)) } else { value.into() });
+                        } else {
+                            return;
+                        }
+                    }
+                }
+                own.set("items", Json::List(items));
+            }
+        }
+        self.save_workgroups(&all);
+    }
+}

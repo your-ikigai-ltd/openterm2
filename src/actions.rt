@@ -1,0 +1,1153 @@
+//! Everything that a menu or a shortcut can do.
+
+use std::collections::BTreeMap;
+
+use crate::keys::*;
+
+/// The names of these are also those in the settings file, as `key.new_tab`, so they stay.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    // The app
+    Tip,
+    About,
+    Suppressed,
+    InstallShell,
+    InstallClaude,
+    RemoveClaude,
+    MakeDefault,
+    Settings,
+    Quit,
+    // Shell
+    NewWindow,
+    NewTab,
+    NewWindowSame,
+    NewTabSame,
+    NewFloating,
+    DuplicateTab,
+    DuplicateWindow,
+    SplitBeside,
+    SplitBelow,
+    SplitBesideDefault,
+    SplitBelowDefault,
+    SaveContents,
+    SaveSelection,
+    ClosePane,
+    CloseWindow,
+    CloseTab,
+    UndoClose,
+    SaveArchive,
+    RestoreArchive,
+    BufferInput,
+    BroadcastOff,
+    BroadcastWindow,
+    Broadcast,
+    BroadcastSession,
+    BroadcastStripes,
+    TmuxDetach,
+    TmuxForce,
+    TmuxWindow,
+    TmuxTab,
+    TmuxDashboard,
+    TmuxCommand,
+    SshDisconnect,
+    SshDownload,
+    SshAllow,
+    ExitWorkgroup,
+    Print,
+    // Edit
+    Copy,
+    CopyStyled,
+    CopyControls,
+    CopyMode,
+    Paste,
+    AdvancedPaste,
+    PasteSelection,
+    PasteFile,
+    PasteSlowly,
+    PasteFaster,
+    PasteSlower,
+    PasteSlowlyFaster,
+    PasteSlowlySlower,
+    PasteEscaped,
+    WarnLines,
+    WarnAtPrompt,
+    WarnTabs,
+    WarnNewline,
+    RenderNatively,
+    PrettyJson,
+    Encode64,
+    Decode64,
+    AskAi,
+    ExplainAi,
+    SelectAll,
+    OpenSelection,
+    JumpToSelection,
+    SelectOutput,
+    SelectCommand,
+    Find,
+    FindNext,
+    FindBefore,
+    FindSelection,
+    FindGlobally,
+    SelectMatches,
+    FindUrls,
+    FindSmart,
+    PickResult,
+    Filter,
+    SetMark,
+    JumpToMark,
+    PromptBefore,
+    PromptAfter,
+    AnnotateCursor,
+    AnnotateSelection,
+    NextNote,
+    NoteBefore,
+    AlertNextMark,
+    SetNamedMark,
+    FoldSelection,
+    FoldAll,
+    UnfoldAll,
+    ClearBuffer,
+    ClearReplay,
+    ClearScrollback,
+    ClearSelection,
+    ClearToMark,
+    // View
+    TabsInFull,
+    FullScreen,
+    Toolbelt,
+    ToolbeltWidth,
+    ToolActions,
+    ToolCaptured,
+    ToolCodecierge,
+    ToolCommands,
+    ToolJobs,
+    ToolMarks,
+    ToolNotes,
+    ToolPastes,
+    ToolProfiles,
+    ToolFolders,
+    ToolStatus,
+    ToolSnippets,
+    Transparency,
+    ZoomSelection,
+    ZoomOut,
+    FindCursor,
+    CursorGuide,
+    Timestamps,
+    ShowNotes,
+    Clippings,
+    InlineChat,
+    SessionNote,
+    Composer,
+    AutoComposer,
+    OpenQuickly,
+    ZoomPane,
+    Bigger,
+    NormalSize,
+    Smaller,
+    SizeToProfile,
+    Replay,
+    // Session
+    EditSession,
+    RunCoprocess,
+    StopCoprocess,
+    RestartSession,
+    DuplicateSession,
+    DuplicateToWindow,
+    DuplicateBeside,
+    DuplicateBelow,
+    DuplicateFloating,
+    NewTabBeside,
+    CopyCommands,
+    CopyOutput,
+    CopyNoPrompts,
+    PrintScreen,
+    PrintSelection,
+    PrintAll,
+    OpaqueActive,
+    Wider,
+    Narrower,
+    Taller,
+    Shorter,
+    RestoreSize,
+    ClearFind,
+    SaveWindow,
+    Autocomplete,
+    CommandHistory,
+    RecentFolders,
+    PasteHistory,
+    OpenChat,
+    AddTrigger,
+    EditTriggers,
+    TriggersInApps,
+    EnableTriggers,
+    DisableTriggers,
+    Reset,
+    StateOther,
+    StateFocus,
+    StateMouse,
+    StateBrackets,
+    StateCursor,
+    StateKeypad,
+    StateLiteral,
+    StateReset,
+    MoveToWindow,
+    MoveToTab,
+    MoveToPane,
+    MoveToFloating,
+    Log,
+    ExportReplay,
+    ImportReplay,
+    Screenshot,
+    Bury,
+    SessionInfo,
+    // Scripts
+    NewScript,
+    ScriptConsole,
+    ScriptRepl,
+    ScriptFolder,
+    ImportScript,
+    // Profiles
+    OpenProfiles,
+    // Web
+    WebLocation,
+    WebBack,
+    WebForward,
+    WebReload,
+    WebHistory,
+    WebToolbar,
+    WebBookmark,
+    WebReader,
+    WebPassword,
+    // Window
+    Minimize,
+    SaveArrangement,
+    LoadArrangement,
+    SaveArrangementFile,
+    WindowTitle,
+    TabTitle,
+    NextTab,
+    TabBefore,
+    NextGroup,
+    GroupBefore,
+    MoveTabLeft,
+    MoveTabRight,
+    MoveTabToWindow,
+    PinTab,
+    GroupTab,
+    SubgroupTab,
+    UngroupTab,
+    NextPane,
+    PaneBefore,
+    PaneLeft,
+    PaneRight,
+    PaneAbove,
+    PaneBelow,
+    NextPeer,
+    PeerBefore,
+    DividerLeft,
+    DividerRight,
+    DividerUp,
+    DividerDown,
+    FloatFront,
+    FloatBack,
+    FloatNext,
+    FloatDock,
+    FloatHide,
+    FloatUp,
+    FloatDown,
+    FloatLeft,
+    FloatRight,
+    LockWidth,
+    SwapPane,
+    Passwords,
+    LockSize,
+    LockLayout,
+    NotifyStatus,
+    Cockpit,
+    MergeWindows,
+    EvenPanes,
+    PinHotkey,
+    ToggleApp,
+    LastTab,
+    LastTabBack,
+    // Help
+    Shortcuts,
+    Manual,
+    // Only for keys and other bindings
+    ScrollUp,
+    ScrollDown,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollTop,
+    ScrollEnd,
+    SelectWordAfter,
+    ShowTab(u32),
+}
+
+use Action::*;
+
+pub struct Entry {
+    pub action: Action,
+    pub label: &'static str,
+    /// On a desktop with Mac keys: what is held, and the key. ⌘ is the logo key.
+    pub mac: (u32, u32),
+    /// On the others.
+    pub other: (u32, u32),
+}
+
+/// What a menu has.
+pub enum Item {
+    Do(Entry),
+    Line,
+    Sub(&'static str, &'static [Item]),
+    /// Things that come and go, like the profiles.
+    List(&'static str),
+}
+
+use Item::{Line, List, Sub};
+
+const COMMAND: u32 = LOGO;
+const BOTH: u32 = CONTROL | SHIFT;
+const ALL: u32 = CONTROL | ALT | SHIFT;
+const NONE: (u32, u32) = (0, 0);
+
+const fn entry(action: Action, label: &'static str, mac: (u32, u32), other: (u32, u32)) -> Item {
+    Item::Do(Entry { action, label, mac, other })
+}
+
+const fn plain(action: Action, label: &'static str) -> Item {
+    entry(action, label, NONE, NONE)
+}
+
+const fn key(letter: char) -> u32 {
+    letter as u32
+}
+
+pub const F11: u32 = 0xffc8;
+
+/// The menus have the names and the order of iTerm2's.
+pub static MENUS: [(&str, &[Item]); 10] = [
+    (
+        "openTerm2",
+        &[
+            plain(About, "About openTerm2"),
+            plain(Tip, "Show Tip of the Day"),
+            Line,
+            entry(Settings, "Settings…", (COMMAND, key(',')), (CONTROL, key(','))),
+            plain(Suppressed, "Suppressed Alerts…"),
+            Line,
+            plain(MakeDefault, "Make openTerm2 Default Terminal"),
+            plain(InstallShell, "Install Shell Integration…"),
+            plain(InstallClaude, "Install Claude Code Integration…"),
+            plain(RemoveClaude, "Uninstall Claude Code Integration"),
+            Line,
+            entry(ToggleApp, "Show or Hide All Windows", NONE, NONE),
+            entry(Quit, "Quit openTerm2", (COMMAND, key('q')), NONE),
+        ],
+    ),
+    (
+        "Shell",
+        &[
+            entry(NewWindow, "New Window", (COMMAND, key('n')), (BOTH, key('n'))),
+            entry(NewTab, "New Tab", (COMMAND, key('t')), (BOTH, key('t'))),
+            entry(NewTabBeside, "New Tab Beside This One", (COMMAND | ALT, key('t')), (ALL, key('t'))),
+            Line,
+            plain(NewWindowSame, "New Window with Current Profile"),
+            plain(NewTabSame, "New Tab with Current Profile"),
+            entry(NewFloating, "New Floating Pane with Current Profile", (COMMAND | ALT, key('n')), (ALL, key('n'))),
+            Line,
+            plain(DuplicateTab, "Duplicate Tab"),
+            plain(DuplicateWindow, "Duplicate Window"),
+            Line,
+            entry(SplitBeside, "Split Vertically with Current Profile", (COMMAND, key('d')), (BOTH, key('d'))),
+            entry(SplitBelow, "Split Horizontally with Current Profile", (COMMAND | SHIFT, key('d')), (BOTH, key('e'))),
+            plain(SplitBesideDefault, "Split Vertically with Default Profile"),
+            plain(SplitBelowDefault, "Split Horizontally with Default Profile"),
+            Line,
+            entry(SaveContents, "Save Contents…", (COMMAND, key('s')), (BOTH, key('s'))),
+            entry(SaveSelection, "Save Selected Text…", (COMMAND | SHIFT, key('s')), NONE),
+            Line,
+            entry(ClosePane, "Close", (COMMAND, key('w')), (BOTH, key('w'))),
+            entry(CloseWindow, "Close Terminal Window", (COMMAND | SHIFT, key('w')), NONE),
+            entry(CloseTab, "Close All Panes in Tab", (COMMAND | ALT, key('w')), (BOTH, key('q'))),
+            entry(UndoClose, "Undo Close", (COMMAND | SHIFT, key('t')), (BOTH, key('z'))),
+            Line,
+            Sub("Archives", &[plain(SaveArchive, "Save Archive of Current Session…"), plain(RestoreArchive, "Restore Archive…"), List("archives")]),
+            plain(BufferInput, "Toggle Buffer Input"),
+            Sub(
+                "Broadcast Input",
+                &[
+                    plain(BroadcastOff, "Send Input to Current Session Only"),
+                    entry(BroadcastWindow, "Broadcast Input to All Panes in All Tabs", (COMMAND | ALT | SHIFT, key('i')), (ALL, key('i'))),
+                    entry(Broadcast, "Broadcast Input to All Panes in Current Tab", (COMMAND | ALT, key('i')), (BOTH, key('i'))),
+                    plain(BroadcastSession, "Toggle Broadcast Input to Current Session"),
+                    Line,
+                    plain(BroadcastStripes, "Show Background Pattern Indicator"),
+                ],
+            ),
+            Sub(
+                "tmux",
+                &[
+                    plain(TmuxDetach, "Detach"),
+                    plain(TmuxForce, "Force Detach"),
+                    Line,
+                    plain(TmuxWindow, "New tmux Window"),
+                    plain(TmuxTab, "New tmux Tab"),
+                    Line,
+                    plain(TmuxCommand, "Run tmux Command…"),
+                    plain(TmuxDashboard, "Dashboard"),
+                ],
+            ),
+            Sub(
+                "ssh",
+                &[plain(SshDisconnect, "Disconnect"), plain(SshDownload, "Download Files…"), plain(SshAllow, "Remote Host Can Control openTerm2")],
+            ),
+            Sub("Workgroups", &[List("workgroups"), Line, plain(ExitWorkgroup, "Exit Workgroup")]),
+            Line,
+            Sub("Print", &[plain(Print, "Print…"), Line, plain(PrintScreen, "What Is on the Screen"), plain(PrintSelection, "What Is Selected"), plain(PrintAll, "Everything")]),
+        ],
+    ),
+    (
+        "Edit",
+        &[
+            entry(Copy, "Copy", (COMMAND, key('c')), (BOTH, key('c'))),
+            entry(CopyStyled, "Copy with Styles", (COMMAND | ALT, key('c')), NONE),
+            plain(CopyControls, "Copy with Control Sequences"),
+            Sub("Copy Parts", &[plain(CopyCommands, "Only the Commands"), plain(CopyOutput, "Only Their Output"), plain(CopyNoPrompts, "Both, Without Prompts")]),
+            entry(CopyMode, "Copy Mode", (COMMAND | SHIFT, key('c')), (BOTH, key(' '))),
+            Line,
+            entry(Paste, "Paste", (COMMAND, key('v')), (BOTH, key('v'))),
+            Sub(
+                "Paste Special",
+                &[
+                    entry(AdvancedPaste, "Advanced Paste…", (COMMAND | ALT, key('v')), (ALL, key('v'))),
+                    entry(PasteSelection, "Paste Selection", (COMMAND | SHIFT, key('v')), (SHIFT, INSERT)),
+                    plain(PasteFile, "Paste File Base64-Encoded"),
+                    plain(PasteEscaped, "Paste Escaping Special Characters"),
+                    plain(PasteSlowly, "Paste Slowly"),
+                    Line,
+                    plain(PasteFaster, "Paste Faster"),
+                    plain(PasteSlower, "Paste Slower"),
+                    plain(PasteSlowlyFaster, "Paste Slowly Faster"),
+                    plain(PasteSlowlySlower, "Paste Slowly Slower"),
+                    Line,
+                    plain(WarnLines, "Warn Before Multi-Line Paste"),
+                    plain(WarnAtPrompt, "Limit Multi-Line Paste Warning to Shell Prompt"),
+                    plain(WarnTabs, "Prompt to Convert Tabs to Spaces when Pasting"),
+                    plain(WarnNewline, "Warn Before Pasting One Line Ending in a Newline at Shell Prompt"),
+                ],
+            ),
+            Line,
+            Sub(
+                "Replace Selection",
+                &[
+                    plain(RenderNatively, "Render Selection Natively"),
+                    plain(PrettyJson, "Replace with Pretty-Printed JSON"),
+                    plain(Encode64, "Replace with Base 64-Encoded Value"),
+                    plain(Decode64, "Replace with Base 64-Decoded Value"),
+                ],
+            ),
+            Sub("Snippets", &[List("snippets")]),
+            Sub("Actions", &[List("actions")]),
+            Line,
+            entry(AskAi, "Engage Artificial Intelligence", (COMMAND, key('y')), NONE),
+            plain(ExplainAi, "Explain Output with AI"),
+            Line,
+            entry(SelectAll, "Select All", (COMMAND, key('a')), (BOTH, key('a'))),
+            entry(OpenSelection, "Open Selection", (COMMAND | ALT, key('o')), NONE),
+            entry(JumpToSelection, "Jump to Selection", (COMMAND, key('j')), NONE),
+            entry(SelectOutput, "Select Output of Last Command", (COMMAND | SHIFT, key('a')), (BOTH, key('o'))),
+            plain(SelectCommand, "Select Current Command"),
+            Line,
+            Sub(
+                "Find",
+                &[
+                    entry(Find, "Find…", (COMMAND, key('f')), (BOTH, key('f'))),
+                    entry(FindNext, "Find Next", (COMMAND, key('g')), (BOTH, key('g'))),
+                    entry(FindBefore, "Find Previous", (COMMAND | SHIFT, key('g')), (BOTH, key('h'))),
+                    entry(FindSelection, "Use Selection for Find", (COMMAND, key('e')), NONE),
+                    plain(ClearFind, "End Search and Its Marks"),
+                    Line,
+                    entry(FindGlobally, "Find Globally…", (COMMAND | ALT, key('e')), (ALL, key('f'))),
+                    entry(SelectMatches, "Select Matches", NONE, NONE),
+                    entry(FindUrls, "Find URLs", (COMMAND | ALT, key('u')), (BOTH, key('u'))),
+                    plain(FindSmart, "Find All Smart Selection Matches"),
+                    plain(PickResult, "Pick Result to Open"),
+                    Line,
+                    entry(Filter, "Filter…", (COMMAND | ALT, key('f')), NONE),
+                ],
+            ),
+            Sub(
+                "Marks and Annotations",
+                &[
+                    entry(SetMark, "Set Mark", (COMMAND | SHIFT, key('m')), (BOTH, key('m'))),
+                    entry(JumpToMark, "Jump to Mark", (COMMAND | SHIFT, key('j')), (BOTH, key('j'))),
+                    entry(PromptBefore, "Previous Mark", (COMMAND | SHIFT, UP), (BOTH, UP)),
+                    entry(PromptAfter, "Next Mark", (COMMAND | SHIFT, DOWN), (BOTH, DOWN)),
+                    Line,
+                    plain(AnnotateCursor, "Add Annotation at Cursor"),
+                    plain(AnnotateSelection, "Annotate Selection"),
+                    entry(NoteBefore, "Previous Annotation", (COMMAND | ALT | SHIFT, UP), NONE),
+                    entry(NextNote, "Next Annotation", (COMMAND | ALT | SHIFT, DOWN), NONE),
+                    Line,
+                    entry(AlertNextMark, "Alert on Next Mark", (COMMAND | ALT, key('a')), (ALL, key('a'))),
+                ],
+            ),
+            Sub("Named Marks", &[plain(SetNamedMark, "Set Named Mark…"), Line, List("marks")]),
+            Sub(
+                "Fold",
+                &[plain(FoldSelection, "Fold Selected Lines"), plain(FoldAll, "Fold All"), plain(UnfoldAll, "Unfold All")],
+            ),
+            Line,
+            entry(ClearBuffer, "Clear Buffer", (COMMAND, key('k')), (BOTH, key('k'))),
+            plain(ClearReplay, "Clear Instant Replay"),
+            entry(ClearScrollback, "Clear Scrollback Buffer", (COMMAND | SHIFT, key('k')), NONE),
+            plain(ClearSelection, "Clear to Start of Selection"),
+            entry(ClearToMark, "Clear to Last Mark", (COMMAND, key('l')), NONE),
+        ],
+    ),
+    (
+        "View",
+        &[
+            plain(TabsInFull, "Show Tabs in Fullscreen"),
+            entry(FullScreen, "Toggle Full Screen", (COMMAND, RETURN), (0, F11)),
+            Sub(
+                "Toolbelt",
+                &[
+                    entry(Toolbelt, "Show Toolbelt", (COMMAND | SHIFT, key('b')), (ALL, key('b'))),
+                    plain(ToolbeltWidth, "Set Default Width"),
+                    Line,
+                    plain(ToolActions, "Actions"),
+                    plain(ToolCaptured, "Captured Output"),
+                    plain(ToolCodecierge, "Codecierge"),
+                    plain(ToolCommands, "Command History"),
+                    plain(ToolJobs, "Jobs"),
+                    plain(ToolMarks, "Named Marks"),
+                    plain(ToolNotes, "Notes"),
+                    plain(ToolPastes, "Paste History"),
+                    plain(ToolProfiles, "Profiles"),
+                    plain(ToolFolders, "Recent Directories"),
+                    plain(ToolStatus, "Session Status"),
+                    plain(ToolSnippets, "Snippets"),
+                ],
+            ),
+            Line,
+            entry(Transparency, "Use Transparency", (COMMAND, key('u')), NONE),
+            plain(OpaqueActive, "Keep the Active Window Opaque"),
+            Line,
+            plain(ZoomSelection, "Zoom In on Selection"),
+            plain(ZoomOut, "Zoom Out"),
+            entry(FindCursor, "Find Cursor", (COMMAND, key('/')), (BOTH, key('/'))),
+            entry(CursorGuide, "Show Cursor Guide", (COMMAND | ALT, key(';')), NONE),
+            entry(Timestamps, "Show Timestamps", (COMMAND | SHIFT, key('e')), (ALL, key('e'))),
+            plain(ShowNotes, "Show Annotations"),
+            entry(Clippings, "Show Clippings", (COMMAND | SHIFT, key('=')), NONE),
+            plain(InlineChat, "Show Inline Chat"),
+            entry(SessionNote, "Show Session Note", (COMMAND | ALT, key('g')), (ALL, key('g'))),
+            entry(Composer, "Show Composer", (COMMAND | SHIFT, key('.')), (BOTH, key('.'))),
+            plain(AutoComposer, "Auto Composer"),
+            entry(OpenQuickly, "Open Quickly…", (COMMAND | SHIFT, key('o')), (BOTH, key('p'))),
+            Line,
+            entry(ZoomPane, "Maximize Active Pane", (COMMAND | SHIFT, RETURN), (BOTH, RETURN)),
+            Line,
+            entry(Bigger, "Make Text Bigger", (COMMAND, key('=')), (CONTROL, key('='))),
+            entry(NormalSize, "Make Text Normal Size", (COMMAND, key('0')), (CONTROL, key('0'))),
+            entry(Smaller, "Make Text Smaller", (COMMAND, key('-')), (CONTROL, key('-'))),
+            plain(SizeToProfile, "Size Changes Update Profile"),
+            entry(RestoreSize, "Restore Sizes of Text and Window", (COMMAND | ALT, key('0')), (BOTH, key('0'))),
+            Sub("Window Size", &[plain(Wider, "Wider"), plain(Narrower, "Narrower"), plain(Taller, "Taller"), plain(Shorter, "Shorter")]),
+            Line,
+            entry(Replay, "Start Instant Replay", (COMMAND | ALT, key('b')), (BOTH, key('b'))),
+        ],
+    ),
+    (
+        "Session",
+        &[
+            entry(EditSession, "Edit Session…", (COMMAND, key('i')), NONE),
+            Line,
+            entry(RunCoprocess, "Run Coprocess…", (COMMAND | ALT | SHIFT, key('r')), NONE),
+            plain(StopCoprocess, "Stop Coprocess"),
+            Line,
+            plain(RestartSession, "Restart Session"),
+            Sub(
+                "Duplicate Session",
+                &[
+                    plain(DuplicateSession, "To a New Tab"),
+                    plain(DuplicateToWindow, "To a New Window"),
+                    plain(DuplicateBeside, "To a Pane Beside It"),
+                    plain(DuplicateBelow, "To a Pane Below It"),
+                    plain(DuplicateFloating, "To a Floating Pane"),
+                ],
+            ),
+            Line,
+            entry(Autocomplete, "Open Autocomplete…", (COMMAND, key(';')), (BOTH, key(';'))),
+            entry(CommandHistory, "Open Command History…", (COMMAND | SHIFT, key(';')), (BOTH, key('r'))),
+            entry(RecentFolders, "Open Recent Directories…", (COMMAND | ALT, key('/')), (ALL, key('d'))),
+            entry(PasteHistory, "Open Paste History…", (COMMAND | SHIFT, key('h')), (ALL, key('h'))),
+            plain(OpenChat, "Open AI Chat…"),
+            Line,
+            Sub(
+                "Triggers",
+                &[
+                    plain(AddTrigger, "Add Trigger…"),
+                    plain(EditTriggers, "Edit Triggers"),
+                    Line,
+                    plain(TriggersInApps, "Enable Triggers in Interactive Apps"),
+                    plain(EnableTriggers, "Enable All"),
+                    plain(DisableTriggers, "Disable All"),
+                    Line,
+                    List("triggers"),
+                ],
+            ),
+            entry(Reset, "Reset", (COMMAND, key('r')), NONE),
+            Sub(
+                "Terminal State",
+                &[
+                    plain(StateOther, "Alternate Screen"),
+                    plain(StateFocus, "Focus Reporting"),
+                    plain(StateMouse, "Mouse Reporting"),
+                    plain(StateBrackets, "Paste Bracketing"),
+                    plain(StateCursor, "Application Cursor"),
+                    plain(StateKeypad, "Application Keypad"),
+                    Line,
+                    List("key_modes"),
+                    Line,
+                    plain(StateLiteral, "Literal Controls"),
+                    Sub("Emulation Level", &[List("levels")]),
+                    Line,
+                    plain(StateReset, "Reset"),
+                ],
+            ),
+            Sub(
+                "Move Session",
+                &[
+                    plain(MoveToWindow, "Move Session to Window"),
+                    plain(MoveToTab, "Move Session to Tab"),
+                    plain(MoveToPane, "Move Session to Split Pane"),
+                    plain(MoveToFloating, "Move Session to Floating Pane"),
+                ],
+            ),
+            Sub("Log", &[plain(Log, "Log to File…"), plain(ImportReplay, "Import Recording…"), plain(ExportReplay, "Export Recording…")]),
+            plain(Screenshot, "Make Screenshot…"),
+            Line,
+            plain(SessionInfo, "Command Info"),
+            plain(Bury, "Bury Session"),
+            Sub("Buried Sessions", &[List("buried")]),
+        ],
+    ),
+    (
+        "Scripts",
+        &[
+            List("scripts"),
+            Line,
+            Sub(
+                "Manage",
+                &[
+                    plain(NewScript, "New Python Script…"),
+                    plain(ScriptRepl, "Open Python REPL"),
+                    plain(ScriptFolder, "Reveal Scripts in Files"),
+                    plain(ImportScript, "Import…"),
+                    plain(ScriptConsole, "Console"),
+                ],
+            ),
+        ],
+    ),
+    ("Profiles", &[entry(OpenProfiles, "Open Profiles…", (COMMAND, key('o')), NONE), Line, List("profiles")]),
+    (
+        "Web",
+        &[
+            entry(WebLocation, "Open Location…", (COMMAND, key('l')), (CONTROL, key('l'))),
+            plain(WebBack, "Back"),
+            plain(WebForward, "Forward"),
+            plain(WebReload, "Reload Page"),
+            plain(WebHistory, "History"),
+            plain(WebToolbar, "Show Toolbar"),
+            Line,
+            plain(WebBookmark, "Bookmark This Page"),
+            plain(WebReader, "Reading View"),
+            plain(WebPassword, "Fill In Password…"),
+        ],
+    ),
+    (
+        "Window",
+        &[
+            entry(Minimize, "Minimize", (COMMAND, key('m')), NONE),
+            Line,
+            Sub(
+                "Arrangements",
+                &[
+                    entry(SaveArrangement, "Save Window Arrangement…", NONE, NONE),
+                    plain(SaveWindow, "Save Only This Window…"),
+                    plain(SaveArrangementFile, "Save Arrangement with Contents…"),
+                    plain(LoadArrangement, "Load Arrangement from File…"),
+                    Sub("Restore Window Arrangement", &[List("arrangements")]),
+                    Sub("Restore Window Arrangement as Tabs", &[List("arrangements_as_tabs")]),
+                ],
+            ),
+            plain(WindowTitle, "Edit Window Title…"),
+            Sub(
+                "Tab",
+                &[
+                    entry(TabTitle, "Edit Tab Title…", NONE, NONE),
+                    Sub(
+                        "Select Tab",
+                        &[
+                            entry(NextTab, "Next Tab", (COMMAND | SHIFT, key(']')), (BOTH, RIGHT)),
+                            entry(TabBefore, "Previous Tab", (COMMAND | SHIFT, key('[')), (BOTH, LEFT)),
+                            entry(LastTab, "Go Through Recent Tabs", (CONTROL, TAB), (CONTROL, TAB)),
+                            entry(LastTabBack, "Go Through Them Backwards", (BOTH, TAB), (BOTH, TAB)),
+                            plain(NextGroup, "Select Next Tab Group"),
+                            plain(GroupBefore, "Select Previous Tab Group"),
+                            Line,
+                            entry(ShowTab(0), "Tab 1", (COMMAND, key('1')), (ALT, key('1'))),
+                            entry(ShowTab(1), "Tab 2", (COMMAND, key('2')), (ALT, key('2'))),
+                            entry(ShowTab(2), "Tab 3", (COMMAND, key('3')), (ALT, key('3'))),
+                            entry(ShowTab(3), "Tab 4", (COMMAND, key('4')), (ALT, key('4'))),
+                            entry(ShowTab(4), "Tab 5", (COMMAND, key('5')), (ALT, key('5'))),
+                            entry(ShowTab(5), "Tab 6", (COMMAND, key('6')), (ALT, key('6'))),
+                            entry(ShowTab(6), "Tab 7", (COMMAND, key('7')), (ALT, key('7'))),
+                            entry(ShowTab(7), "Tab 8", (COMMAND, key('8')), (ALT, key('8'))),
+                            entry(ShowTab(8), "Tab 9", (COMMAND, key('9')), (ALT, key('9'))),
+                        ],
+                    ),
+                    Sub(
+                        "Move Tab",
+                        &[
+                            plain(MoveTabToWindow, "Move Tab to New Window"),
+                            entry(MoveTabLeft, "Move Tab Left", (COMMAND | CONTROL, LEFT), (BOTH, PAGE_UP)),
+                            entry(MoveTabRight, "Move Tab Right", (COMMAND | CONTROL, RIGHT), (BOTH, PAGE_DOWN)),
+                        ],
+                    ),
+                    plain(PinTab, "Pin Tab"),
+                    Sub("Tab Color", &[List("tab_colors")]),
+                    plain(GroupTab, "Add Tab to New Group…"),
+                    plain(SubgroupTab, "Move Tab to New Sub-group…"),
+                    plain(UngroupTab, "Remove Tab from Group"),
+                ],
+            ),
+            Sub(
+                "Split Pane",
+                &[
+                    Sub(
+                        "Select Split Pane",
+                        &[
+                            entry(PaneAbove, "Select Pane Above", (COMMAND | ALT, UP), (ALT | SHIFT, UP)),
+                            entry(PaneBelow, "Select Pane Below", (COMMAND | ALT, DOWN), (ALT | SHIFT, DOWN)),
+                            entry(PaneLeft, "Select Pane Left", (COMMAND | ALT, LEFT), (ALT | SHIFT, LEFT)),
+                            entry(PaneRight, "Select Pane Right", (COMMAND | ALT, RIGHT), (ALT | SHIFT, RIGHT)),
+                            entry(NextPane, "Next Pane", (COMMAND, key(']')), (BOTH, key(']'))),
+                            entry(PaneBefore, "Previous Pane", (COMMAND, key('[')), (BOTH, key('['))),
+                            entry(NextPeer, "Next Peer", (COMMAND | ALT, key(']')), (ALL, key(']'))),
+                            entry(PeerBefore, "Previous Peer", (COMMAND | ALT, key('[')), (ALL, key('['))),
+                        ],
+                    ),
+                    Sub(
+                        "Resize Split Pane",
+                        &[
+                            entry(DividerUp, "Move Divider Up", (COMMAND | CONTROL, UP), (ALL, UP)),
+                            entry(DividerDown, "Move Divider Down", (COMMAND | CONTROL, DOWN), (ALL, DOWN)),
+                            entry(DividerLeft, "Move Divider Left", (COMMAND | CONTROL | SHIFT, LEFT), (ALL, LEFT)),
+                            entry(DividerRight, "Move Divider Right", (COMMAND | CONTROL | SHIFT, RIGHT), (ALL, RIGHT)),
+                        ],
+                    ),
+                    Sub(
+                        "Floating Panes",
+                        &[
+                            plain(FloatFront, "Bring to Front"),
+                            plain(FloatBack, "Send to Back"),
+                            plain(FloatNext, "Select Next Floating Pane"),
+                            plain(FloatDock, "Dock Floating Pane"),
+                            plain(FloatHide, "Hide Floating Panes"),
+                            Line,
+                            plain(FloatUp, "Move Floating Pane Up"),
+                            plain(FloatDown, "Move Floating Pane Down"),
+                            plain(FloatLeft, "Move Floating Pane Left"),
+                            plain(FloatRight, "Move Floating Pane Right"),
+                        ],
+                    ),
+                    plain(SwapPane, "Swap with Next Pane"),
+                    plain(EvenPanes, "Arrange Split Panes Evenly"),
+                    plain(LockWidth, "Lock Split Pane Width"),
+                ],
+            ),
+            Sub("Window Style", &[List("styles")]),
+            Line,
+            entry(Passwords, "Password Manager", (COMMAND | ALT, key('p')), (ALL, key('p'))),
+            plain(LockSize, "Lock Size"),
+            plain(LockLayout, "Lock Layout"),
+            plain(NotifyStatus, "Notify on Status Change"),
+            entry(Cockpit, "Cockpit", (COMMAND | ALT | SHIFT, key('c')), (ALL, key('c'))),
+            Line,
+            plain(MergeWindows, "Merge All Windows"),
+            plain(PinHotkey, "Pin Hotkey Window"),
+            Line,
+            List("windows"),
+        ],
+    ),
+    ("Help", &[plain(Shortcuts, "Keyboard Shortcuts"), plain(Manual, "openTerm2 Help")]),
+];
+
+/// These have no place in a menu, but keys can do them.
+pub static LOOSE: [Item; 7] = [
+    entry(ScrollUp, "Scroll One Line Up", (COMMAND, UP), NONE),
+    entry(ScrollDown, "Scroll One Line Down", (COMMAND, DOWN), NONE),
+    entry(ScrollPageUp, "Scroll One Page Up", (SHIFT, PAGE_UP), (SHIFT, PAGE_UP)),
+    entry(ScrollPageDown, "Scroll One Page Down", (SHIFT, PAGE_DOWN), (SHIFT, PAGE_DOWN)),
+    entry(ScrollTop, "Scroll to Top", (SHIFT, HOME), (SHIFT, HOME)),
+    entry(ScrollEnd, "Scroll to End", (SHIFT, END), (SHIFT, END)),
+    entry(SelectWordAfter, "Extend Selection by a Word", NONE, NONE),
+];
+
+/// Every entry has a number for menus, which is its place in here, from 1.
+pub fn entries() -> impl Iterator<Item = &'static Entry> {
+    all().iter().copied()
+}
+
+/// All entries in their order. They are only gathered once.
+fn all() -> &'static [&'static Entry] {
+    static ALL: std::sync::OnceLock<Vec<&'static Entry>> = std::sync::OnceLock::new();
+    fn gather(items: &'static [Item], to: &mut Vec<&'static Entry>) {
+        for item in items {
+            match item {
+                Item::Do(entry) => to.push(entry),
+                Item::Sub(_, items) => gather(items, to),
+                _ => {}
+            }
+        }
+    }
+    ALL.get_or_init(|| {
+        let mut to = Vec::new();
+        MENUS.iter().for_each(|menu| gather(menu.1, &mut to));
+        gather(&LOOSE, &mut to);
+        to
+    })
+}
+
+/// What comes and goes in menus has numbers from here.
+pub const DYNAMIC: usize = 10000;
+
+pub fn by_number(number: usize) -> Option<Action> {
+    all().get(number.checked_sub(1)?).map(|entry| entry.action)
+}
+
+pub fn number_of(action: Action) -> usize {
+    all().iter().position(|it| it.action == action).map_or(0, |it| it + 1)
+}
+
+pub fn by_id(name: &str) -> Option<Action> {
+    all().iter().map(|it| it.action).find(|it| id(*it) == name)
+}
+
+/// Something to do that isn't only an action: its kind, and what that needs, like `send_text` and the text. Keys, menus,
+/// clicks, snippets and status bars all have these.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Deed {
+    pub what: String,
+    pub with: String,
+}
+
+/// The kinds of deeds, with what they need: a label, and what to write in the settings' field.
+pub const DEEDS: [(&str, &str, &str); 33] = [
+    ("action", "Select Menu Item", "Menu item"),
+    ("send_text", "Send Text", "Text, with \\n for Return and \\e for Escape"),
+    ("send_escape", "Send Escape Sequence", "What follows Esc"),
+    ("send_hex", "Send Hex Codes", "0x1b 0x5b 0x41"),
+    ("snippet", "Send Snippet", "The snippet's title"),
+    ("run_action", "Run Custom Action", "The action's title"),
+    ("compose", "Compose…", "Text to start with"),
+    ("copy_text", "Copy Interpolated String", "\\(path)"),
+    ("new_window", "New Window with Profile", "The profile's name"),
+    ("new_tab", "New Tab with Profile", "The profile's name"),
+    ("split_beside", "Split Vertically with Profile", "The profile's name"),
+    ("split_below", "Split Horizontally with Profile", "The profile's name"),
+    ("new_floating", "New Floating Pane with Profile", "The profile's name"),
+    ("set_profile", "Change Profile", "The profile's name"),
+    ("preset", "Load Color Preset", "The preset's name"),
+    ("set", "Change a Setting of the Session", "name = value"),
+    ("toggle", "Toggle a Setting of the Session", "The setting's name"),
+    ("restore", "Restore Window Arrangement", "The arrangement's name"),
+    ("run_command", "Run Command", "A command for the shell, in the background"),
+    ("run_window", "Run Command in New Window", "A command for the shell"),
+    ("run_tab", "Run Command in New Tab", "A command for the shell"),
+    ("coprocess", "Run Coprocess", "A command for the shell"),
+    ("silent_coprocess", "Run Silent Coprocess", "A command for the shell"),
+    ("function", "Invoke Script Function", "function(argument: \"value\")"),
+    ("open_url", "Open URL", "https://example.com"),
+    ("move_start", "Move Start of Selection", "-1 letter, word, line or mark"),
+    ("move_end", "Move End of Selection", "1 letter, word, line or mark"),
+    ("scroll", "Scroll", "-1 line, page or end"),
+    ("find_text", "Find Regular Expression", "The expression"),
+    ("swap", "Swap with Split Pane", "left, right, above or below"),
+    ("sequence", "Sequence of Actions", "Actions as in the settings file, with ;; between them"),
+    ("workgroup", "Enter Workgroup", "The workgroup's name"),
+    ("ignore", "Ignore", ""),
+];
+
+impl Deed {
+    pub fn new(what: &str, with: &str) -> Deed {
+        Deed { what: String::from(what), with: String::from(with) }
+    }
+
+    /// `send_text: ls\n`. A word alone is the name of an action.
+    pub fn read(text: &str) -> Deed {
+        match text.split_once(':') {
+            Some((what, with)) if DEEDS.iter().any(|it| it.0 == what.trim()) || INNER.contains(&what.trim()) => Deed::new(what.trim(), with.strip_prefix(' ').unwrap_or(with)),
+            _ => Deed::new("action", text.trim()),
+        }
+    }
+
+    pub fn write(&self) -> String {
+        if self.what == "action" { self.with.clone() } else { format!("{}: {}", self.what, self.with) }
+    }
+
+    /// As menus and tables have it.
+    pub fn label(&self) -> String {
+        if self.what == "action" {
+            return entries().find(|it| id(it.action) == self.with).map_or(self.with.clone(), |it| String::from(it.label));
+        }
+        let label = DEEDS.iter().find(|it| it.0 == self.what).map_or(self.what.as_str(), |it| it.1);
+        if self.with.is_empty() { String::from(label) } else { format!("{}: {}", label, self.with) }
+    }
+}
+
+/// Deeds that only menus have.
+const INNER: [&str; 13] = ["show_session", "unbury", "show_mark", "archive", "trigger", "script", "tab_color", "style", "restore_tabs", "key_mode", "level", "choose", "copy"];
+
+/// The key without Shift, on the keyboards where these keys are beside each other.
+fn base(sym: u32) -> u32 {
+    match char::from_u32(sym) {
+        Some('{') => key('['),
+        Some('}') => key(']'),
+        Some('+') => key('='),
+        Some('_') => key('-'),
+        Some('<') => key(','),
+        Some('>') => key('.'),
+        Some('?') => key('/'),
+        Some(':') => key(';'),
+        Some('"') => key('\''),
+        Some('|') => key('\\'),
+        Some(')') => key('0'),
+        Some(letter) if letter.is_ascii_uppercase() => key(letter.to_ascii_lowercase()),
+        _ => match sym {
+            PAD_RETURN => RETURN,
+            // Tab with Shift is another key for many keyboards.
+            BACK_TAB => TAB,
+            // The number pad's plus and minus.
+            0xffab => key('='),
+            0xffad => key('-'),
+            _ => sym,
+        },
+    }
+}
+
+/// The shortcuts that the settings change. A line `key.new_tab = Ctrl+Shift+Y` is for desktops like GNOME, and
+/// `mac.new_tab = Super+Y` for Cascabel, where the logo key is ⌘. `none` takes a shortcut away.
+#[derive(Clone, Default, PartialEq)]
+pub struct Keys {
+    own: Vec<(String, (u32, u32))>,
+    pub binds: Vec<((u32, u32), Deed)>,
+    /// What is held with a number to show a tab. Nothing is no such shortcut.
+    tab: u32,
+}
+
+/// What the settings call an action: "new_tab".
+pub fn id(action: Action) -> String {
+    let mut id = String::new();
+    for letter in format!("{:?}", action).chars() {
+        if letter.is_ascii_uppercase() && !id.is_empty() {
+            id.push('_');
+        }
+        id.push(letter.to_ascii_lowercase());
+    }
+    id
+}
+
+impl Keys {
+    pub fn read(values: &BTreeMap<String, String>) -> Keys {
+        let is_ours = |name: &str| name.starts_with("key.") || name.starts_with("mac.");
+        let own = values.iter().filter(|it| is_ours(it.0)).map(|(name, value)| (name.clone(), parse(value).unwrap_or((0, 0)))).collect();
+        let tab = match values.get("tab_select_key").map(|it| it.as_str()) {
+            Some("ctrl") => CONTROL,
+            Some("none") => 0,
+            _ => ALT,
+        };
+        Keys { own, tab, binds: binds(values) }
+    }
+
+    pub fn of(&self, entry: &Entry, is_mac: bool) -> (u32, u32) {
+        if let ShowTab(_) = entry.action {
+            let other = if self.tab == 0 { (0, 0) } else { (self.tab, entry.other.1) };
+            return if is_mac { entry.mac } else { other };
+        }
+        let name = format!("{}.{}", if is_mac { "mac" } else { "key" }, id(entry.action));
+        let own = self.own.iter().find(|it| it.0 == name).map(|it| it.1);
+        own.unwrap_or(if is_mac { entry.mac } else { entry.other })
+    }
+}
+
+/// More keys for the same, on Cascabel and elsewhere. They count until the user chooses another shortcut for it.
+const ALSO: [(Action, (u32, u32), (u32, u32)); 2] = [(NextTab, (COMMAND, RIGHT), (CONTROL, PAGE_DOWN)), (TabBefore, (COMMAND, LEFT), (CONTROL, PAGE_UP))];
+
+pub fn for_key(sym: u32, held: u32, has_mac_keys: bool, own: &Keys) -> Option<Action> {
+    let held = held & (SHIFT | CONTROL | ALT | LOGO);
+    // Typing is never a shortcut, and that is most of what comes here.
+    if held & (CONTROL | ALT | LOGO) == 0 && !is_function(sym) && !(held & SHIFT != 0 && sym > 0xff00) {
+        return None;
+    }
+    let is_it = |keys: (u32, u32)| is_same(keys, sym, held);
+    let first = entries().find(|entry| has_mac_keys && is_it(own.of(entry, true)) || is_it(own.of(entry, false))).map(|entry| entry.action);
+    let is_usual = |kind: &str, action: Action| !own.own.iter().any(|it| it.0 == format!("{}.{}", kind, id(action)));
+    first.or_else(|| ALSO.iter().find(|it| has_mac_keys && is_it(it.1) && is_usual("mac", it.0) || is_it(it.2) && is_usual("key", it.0)).map(|it| it.0))
+}
+
+/// Whether a key that was pressed is a shortcut's.
+fn is_same(keys: (u32, u32), sym: u32, held: u32) -> bool {
+    // "+" may need Shift, and that is part of the letter then.
+    let own = if keys.1 == '=' as u32 && keys.0 & SHIFT == 0 && sym == '+' as u32 { held & !SHIFT } else { held };
+    keys.1 != 0 && base(keys.1) == base(sym) && keys.0 == own
+}
+
+/// The deeds that are bound to keys in some settings, by lines like `bind.Ctrl+Shift+Y = send_text: hello`.
+pub fn binds(values: &BTreeMap<String, String>) -> Vec<((u32, u32), Deed)> {
+    let read = |(name, value): (&String, &String)| Some((parse(name.strip_prefix("bind.")?).filter(|it| it.1 != 0)?, Deed::read(value)));
+    values.iter().filter_map(read).collect()
+}
+
+/// What a key is bound to, first in the profile and then for all.
+pub fn bound(sym: u32, held: u32, all: [&[((u32, u32), Deed)]; 2]) -> Option<Deed> {
+    let held = held & (SHIFT | CONTROL | ALT | LOGO);
+    all.iter().flat_map(|it| it.iter()).find(|it| is_same(it.0, sym, held)).map(|it| it.1.clone())
+}
+
+/// What a key does that was pressed after the leader: `bind.Leader+X = deed`.
+pub fn bound_after_leader(sym: u32, held: u32, values: &BTreeMap<String, String>) -> Option<Deed> {
+    let held = held & (SHIFT | CONTROL | ALT | LOGO);
+    let read = |(name, value): (&String, &String)| Some((parse(name.strip_prefix("bind.Leader+")?)?, Deed::read(value)));
+    values.iter().filter_map(read).find(|it| is_same(it.0, sym, held)).map(|it| it.1)
+}
+
+fn is_function(sym: u32) -> bool {
+    (0xffbe..=0xffc9).contains(&sym)
+}
+
+/// A key that was pressed, as a shortcut, if it can be one.
+pub fn shortcut(sym: u32, held: u32) -> Option<(u32, u32)> {
+    let held = held & (SHIFT | CONTROL | ALT | LOGO);
+    let sym = base(sym);
+    let is_known = !key_name(sym).is_empty() && (sym > 0x20 || sym == ' ' as u32);
+    if is_known && (held & (CONTROL | ALT | LOGO) != 0 || is_function(sym)) { Some((held, sym)) } else { None }
+}
+
+pub const INSERT: u32 = 0xff63;
+
+const NAMES: [(&str, u32); 15] = [
+    ("Up", UP),
+    ("Down", DOWN),
+    ("Left", LEFT),
+    ("Right", RIGHT),
+    ("Return", RETURN),
+    ("PgUp", PAGE_UP),
+    ("PgDown", PAGE_DOWN),
+    ("Home", HOME),
+    ("End", END),
+    ("Tab", TAB),
+    ("Space", ' ' as u32),
+    ("Backspace", BACKSPACE),
+    ("Insert", INSERT),
+    ("Delete", 0xffff),
+    ("Escape", ESCAPE),
+];
+
+/// "Ctrl+Shift+T" the other way around. `none` is a shortcut without a key.
+pub fn parse(text: &str) -> Option<(u32, u32)> {
+    if text.eq_ignore_ascii_case("none") {
+        return Some((0, 0));
+    }
+    // The key itself may be a plus.
+    let (held, name) = match text.strip_suffix("++") {
+        Some(held) => (held, "+"),
+        None => text.rsplit_once('+').unwrap_or(("", text)),
+    };
+    let mut bits = 0;
+    for part in held.split('+').filter(|it| !it.is_empty()) {
+        bits |= match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => CONTROL,
+            "shift" => SHIFT,
+            "alt" => ALT,
+            "super" | "cmd" => LOGO,
+            _ => return None,
+        };
+    }
+    let name = name.trim();
+    let mut letters = name.chars();
+    let sym = match (letters.next(), letters.next()) {
+        (Some(letter), None) => base(letter as u32),
+        _ => match name.strip_prefix('F').and_then(|it| it.parse::<u32>().ok()) {
+            Some(number @ 1..=12) => 0xffbd + number,
+            _ => NAMES.iter().find(|it| it.0.eq_ignore_ascii_case(name))?.1,
+        },
+    };
+    Some((bits, sym))
+}
+
+fn key_name(sym: u32) -> String {
+    if let Some(name) = NAMES.iter().find(|it| it.1 == sym) {
+        return String::from(name.0);
+    }
+    if is_function(sym) {
+        return format!("F{}", sym - 0xffbd);
+    }
+    char::from_u32(sym).filter(|it| !it.is_control() && sym < 0xe000).map_or(String::new(), |letter| letter.to_uppercase().collect())
+}
+
+/// "Ctrl+Shift+T", as GTK's and Qt's menus have it.
+pub fn spell(keys: (u32, u32)) -> String {
+    if keys.1 == 0 {
+        return String::new();
+    }
+    let mut text = String::new();
+    for (bit, name) in [(CONTROL, "Ctrl+"), (ALT, "Alt+"), (SHIFT, "Shift+"), (LOGO, "Super+")] {
+        if keys.0 & bit != 0 {
+            text.push_str(name);
+        }
+    }
+    text.push_str(&key_name(keys.1));
+    text
+}
+
+/// "⇧⌘T", as a Mac has it.
+pub fn spell_mac(keys: (u32, u32)) -> String {
+    let signs = [("Up", "↑"), ("Down", "↓"), ("Left", "←"), ("Right", "→"), ("Return", "↩"), ("Backspace", "⌫"), ("Tab", "⇥")];
+    let mut text = String::new();
+    for (bit, name) in [(CONTROL, "⌃"), (ALT, "⌥"), (SHIFT, "⇧"), (LOGO, "⌘")] {
+        if keys.1 != 0 && keys.0 & bit != 0 {
+            text.push_str(name);
+        }
+    }
+    let name = if keys.1 == 0 { String::new() } else { key_name(keys.1) };
+    text.push_str(signs.iter().find(|it| it.0 == name).map_or(name.as_str(), |it| it.1));
+    text
+}
+
+/// The parts of a shortcut for a dbusmenu, where "Control" means ⌘ to Cascabel. It looks for the letter that is typed,
+/// so with Shift that is "}" and not "]".
+pub fn dbus_keys(keys: (u32, u32)) -> Vec<String> {
+    if keys.1 == 0 || keys.0 & LOGO == 0 {
+        return Vec::new();
+    }
+    let mut parts = vec![String::from("Control")];
+    if keys.0 & SHIFT != 0 {
+        parts.push(String::from("Shift"));
+    }
+    if keys.0 & ALT != 0 {
+        parts.push(String::from("Alt"));
+    }
+    parts.push(match (char::from_u32(keys.1), keys.0 & SHIFT != 0) {
+        (Some('['), true) => String::from("{"),
+        (Some(']'), true) => String::from("}"),
+        _ => key_name(keys.1),
+    });
+    parts
+}

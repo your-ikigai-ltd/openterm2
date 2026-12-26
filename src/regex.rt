@@ -1,0 +1,929 @@
+//! Regular expressions, for triggers, smart selection and searching. The syntax is the usual one of Perl and ICU: classes,
+//! groups with and without names, lazy and possessive repeats, looking ahead and behind, and references to groups.
+//!
+//! A pattern becomes a list of steps, and matching goes back to its last choice when it is stuck. That can take very long
+//! for a few bad patterns, so there is a limit after which nothing was found.
+
+use std::collections::BTreeMap;
+
+/// How many steps one search may take.
+const PATIENCE: usize = 2_000_000;
+/// How many steps a pattern may have. `(a{1000}){1000}` would have a million.
+const LONGEST: usize = 40_000;
+
+#[derive(Clone, Debug)]
+enum Item {
+    One(char),
+    Range(char, char),
+    /// `\w`, `\d`, `\s`, `\h` and Unicode's kinds of letters, and whether it is their opposite.
+    Kind(Kind, bool),
+    Set(Set),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Word,
+    Digit,
+    Space,
+    Blank,
+    Letter,
+    Upper,
+    Lower,
+    Number,
+    Punctuation,
+    Symbol,
+    Control,
+    Hex,
+    Print,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Set {
+    items: Vec<Item>,
+    is_not: bool,
+    folds: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Step {
+    One(char),
+    Folded(char),
+    /// Any letter, also the end of a line if that is true.
+    Any(bool),
+    Set(Set),
+    /// Goes on at the first, and at the second if that fails.
+    Either(usize, usize),
+    Go(usize),
+    Save(usize),
+    Start(bool),
+    End(bool),
+    VeryEnd,
+    Edge(bool),
+    Back(usize, bool),
+    /// Looks for what is up to that step, without going there. The flags are: ahead, and wanted.
+    Look(usize, bool, bool),
+    /// The same, but goes on after what was found, and never comes back into it.
+    Atom(usize),
+    /// A repeat that took nothing the last time stops.
+    Note(usize),
+    Progress(usize),
+    Done,
+}
+
+#[derive(Clone, Debug)]
+pub struct Regex {
+    steps: Vec<Step>,
+    groups: usize,
+    notes: usize,
+    pub names: BTreeMap<String, usize>,
+    /// The letter that every match starts with, if there is one.
+    first: Option<char>,
+}
+
+/// Where each group is, and the whole match first.
+pub type Found = Vec<Option<(usize, usize)>>;
+
+#[derive(Clone, Copy)]
+struct Flags {
+    folds: bool,
+    lines: bool,
+    all: bool,
+    free: bool,
+}
+
+struct Reader<'a> {
+    text: Vec<char>,
+    at: usize,
+    steps: Vec<Step>,
+    groups: usize,
+    notes: usize,
+    names: &'a mut BTreeMap<String, usize>,
+    flags: Flags,
+    /// Where the steps of the last letter start, since a repeat after `\Qab\E` is only about that one.
+    last: Option<usize>,
+}
+
+fn is_word(letter: char) -> bool {
+    letter.is_alphanumeric() || letter == '_'
+}
+
+fn fold(letter: char) -> char {
+    letter.to_lowercase().next().unwrap_or(letter)
+}
+
+impl Kind {
+    fn has(self, it: char) -> bool {
+        match self {
+            Kind::Word => is_word(it),
+            Kind::Digit => it.is_ascii_digit(),
+            Kind::Space => it.is_whitespace(),
+            Kind::Blank => it == ' ' || it == '\t' || it == '\u{a0}',
+            Kind::Letter => it.is_alphabetic(),
+            Kind::Upper => it.is_uppercase(),
+            Kind::Lower => it.is_lowercase(),
+            Kind::Number => it.is_numeric(),
+            Kind::Punctuation => it.is_ascii_punctuation() && !"$+<=>^`|~".contains(it) || (0x2010..0x2060).contains(&(it as u32)) || (0x3001..0x3003).contains(&(it as u32)),
+            Kind::Symbol => "$+<=>^`|~".contains(it) || (0x20a0..0x20d0).contains(&(it as u32)) || (0x2100..0x2c00).contains(&(it as u32)),
+            Kind::Control => it.is_control(),
+            Kind::Hex => it.is_ascii_hexdigit(),
+            Kind::Print => !it.is_control(),
+        }
+    }
+}
+
+impl Set {
+    fn has(&self, letter: char) -> bool {
+        let within = |it: char| {
+            self.items.iter().any(|item| match item {
+                Item::One(one) => *one == it,
+                Item::Range(from, to) => it >= *from && it <= *to,
+                Item::Kind(kind, is_not) => kind.has(it) != *is_not,
+                Item::Set(set) => set.has(it),
+            })
+        };
+        let found = within(letter) || self.folds && (within(fold(letter)) || within(letter.to_uppercase().next().unwrap_or(letter)));
+        found != self.is_not
+    }
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<char> {
+        self.text.get(self.at).copied()
+    }
+
+    fn eat(&mut self, letter: char) -> bool {
+        let is_it = self.peek() == Some(letter);
+        self.at += is_it as usize;
+        is_it
+    }
+
+    fn eat_all(&mut self, word: &str) -> bool {
+        let count = word.chars().count();
+        let is_it = self.text[self.at..].iter().take(count).copied().eq(word.chars());
+        self.at += if is_it { count } else { 0 };
+        is_it
+    }
+
+    fn next(&mut self) -> Result<char, String> {
+        let letter = self.peek().ok_or("It ends too early")?;
+        self.at += 1;
+        Ok(letter)
+    }
+
+    fn push(&mut self, step: Step) -> Result<usize, String> {
+        if self.steps.len() >= LONGEST {
+            return Err(String::from("It is too long"));
+        }
+        self.steps.push(step);
+        Ok(self.steps.len() - 1)
+    }
+
+    /// Parts with `|` between them, up to a `)` or the end.
+    fn either(&mut self) -> Result<(), String> {
+        let start = self.steps.len();
+        let flags = self.flags;
+        let mut ends = Vec::new();
+        let mut from = start;
+        loop {
+            self.sequence()?;
+            if !self.eat('|') {
+                break;
+            }
+            let end = self.push(Step::Go(0))?;
+            self.insert(from, Step::Either(from + 1, end + 2))?;
+            ends.push(end + 1);
+            // Steps after an insertion have moved, but only those that come later than all the older ends.
+            from = self.steps.len();
+        }
+        let after = self.steps.len();
+        for end in ends {
+            self.steps[end] = Step::Go(after);
+        }
+        self.flags = flags;
+        Ok(())
+    }
+
+    /// Puts a step before others, which go one further then.
+    fn insert(&mut self, at: usize, step: Step) -> Result<(), String> {
+        if self.steps.len() >= LONGEST {
+            return Err(String::from("It is too long"));
+        }
+        let moved = |to: &mut usize| if *to >= at { *to += 1 };
+        for it in self.steps[at..].iter_mut() {
+            match it {
+                Step::Either(one, two) => {
+                    moved(one);
+                    moved(two);
+                }
+                Step::Go(to) | Step::Look(to, _, _) | Step::Atom(to) => moved(to),
+                _ => {}
+            }
+        }
+        self.steps.insert(at, step);
+        Ok(())
+    }
+
+    fn sequence(&mut self) -> Result<(), String> {
+        while let Some(letter) = self.peek() {
+            if letter == '|' || letter == ')' {
+                break;
+            }
+            if self.flags.free && (letter.is_whitespace() || letter == '#') {
+                self.at += 1;
+                while letter == '#' && self.peek().map_or(false, |it| it != '\n') {
+                    self.at += 1;
+                }
+                continue;
+            }
+            let start = self.steps.len();
+            self.atom()?;
+            let last = self.last.take();
+            self.repeats(last.unwrap_or(start))?;
+        }
+        Ok(())
+    }
+
+    /// `*`, `+`, `?` and `{2,5}` after something that has the steps from `start` on.
+    fn repeats(&mut self, start: usize) -> Result<(), String> {
+        loop {
+            let (least, most) = match self.peek() {
+                Some('*') => (0, None),
+                Some('+') => (1, None),
+                Some('?') => (0, Some(1)),
+                Some('{') => match self.count()? {
+                    Some(found) => found,
+                    None => return Ok(()),
+                },
+                _ => return Ok(()),
+            };
+            if self.text[self.at] != '{' {
+                self.at += 1;
+            } else {
+                while !self.eat('}') {
+                    self.at += 1;
+                }
+            }
+            let is_lazy = self.eat('?');
+            let is_possessive = !is_lazy && self.eat('+');
+            let body: Vec<Step> = self.steps.drain(start..).collect();
+            if is_possessive {
+                self.push(Step::Atom(0))?;
+            }
+            for _ in 0..least {
+                self.copy(&body, start)?;
+            }
+            let choice = |go: usize, stop: usize| if is_lazy { Step::Either(stop, go) } else { Step::Either(go, stop) };
+            match most {
+                None => {
+                    // A repeat of something empty would never end.
+                    let note = self.notes;
+                    self.notes += 1;
+                    let head = self.push(Step::Go(0))?;
+                    self.push(Step::Note(note))?;
+                    self.copy(&body, start)?;
+                    self.push(Step::Progress(note))?;
+                    self.push(Step::Go(head))?;
+                    let end = self.steps.len();
+                    self.steps[head] = choice(head + 1, end);
+                }
+                Some(most) => {
+                    let mut heads = Vec::new();
+                    for _ in least..most.max(least) {
+                        heads.push(self.push(Step::Go(0))?);
+                        self.copy(&body, start)?;
+                    }
+                    let end = self.steps.len();
+                    for head in heads {
+                        self.steps[head] = choice(head + 1, end);
+                    }
+                }
+            }
+            if is_possessive {
+                self.push(Step::Done)?;
+                let end = self.steps.len();
+                self.steps[start] = Step::Atom(end);
+            }
+        }
+    }
+
+    /// The same steps once more, somewhere else.
+    fn copy(&mut self, body: &[Step], from: usize) -> Result<(), String> {
+        let to = self.steps.len();
+        if to + body.len() > LONGEST {
+            return Err(String::from("It is too long"));
+        }
+        let moved = |it: usize| it - from + to;
+        self.steps.extend(body.iter().map(|step| match step {
+            Step::Either(one, two) => Step::Either(moved(*one), moved(*two)),
+            Step::Go(it) => Step::Go(moved(*it)),
+            Step::Look(it, ahead, wanted) => Step::Look(moved(*it), *ahead, *wanted),
+            Step::Atom(it) => Step::Atom(moved(*it)),
+            other => other.clone(),
+        }));
+        Ok(())
+    }
+
+    /// `{2}`, `{2,}` and `{2,5}`. A brace with anything else in it is only a brace.
+    fn count(&self) -> Result<Option<(usize, Option<usize>)>, String> {
+        let end = self.text[self.at..].iter().position(|it| *it == '}').map(|it| self.at + it);
+        let Some(inside) = end.map(|end| self.text[self.at + 1..end].iter().collect::<String>()) else {
+            return Ok(None);
+        };
+        let (least, most) = inside.split_once(',').unwrap_or((&inside, &inside));
+        let Ok(least) = least.trim().parse::<usize>() else {
+            return Ok(None);
+        };
+        let most = if most.trim().is_empty() { None } else { Some(most.trim().parse::<usize>().map_err(|_| "A count isn't a number")?) };
+        if least > 1000 || most.map_or(false, |it| it > 1000 || it < least) {
+            return Err(String::from("A count is too large"));
+        }
+        Ok(Some((least, most)))
+    }
+
+    fn letter(&mut self, letter: char) -> Result<(), String> {
+        let lower = fold(letter);
+        let has_cases = lower != letter || letter.to_uppercase().next() != Some(letter);
+        self.push(if self.flags.folds && has_cases { Step::Folded(lower) } else { Step::One(letter) })?;
+        Ok(())
+    }
+
+    fn atom(&mut self) -> Result<(), String> {
+        let flags = self.flags;
+        match self.next()? {
+            '(' => return self.group(),
+            '[' => {
+                let set = self.set()?;
+                self.push(Step::Set(set))?;
+            }
+            '.' => drop(self.push(Step::Any(flags.all))?),
+            '^' => drop(self.push(Step::Start(flags.lines))?),
+            '$' => drop(self.push(Step::End(flags.lines))?),
+            '\\' => return self.escape(),
+            '*' | '+' | '?' => return Err(String::from("There is nothing to repeat")),
+            letter => return self.letter(letter),
+        }
+        Ok(())
+    }
+
+    fn group(&mut self) -> Result<(), String> {
+        let flags = self.flags;
+        let mut look = None;
+        let mut index = None;
+        if self.eat_all("?:") {
+        } else if self.eat_all("?=") {
+            look = Some((true, true));
+        } else if self.eat_all("?!") {
+            look = Some((true, false));
+        } else if self.eat_all("?<=") {
+            look = Some((false, true));
+        } else if self.eat_all("?<!") {
+            look = Some((false, false));
+        } else if self.eat_all("?>") {
+            let head = self.push(Step::Atom(0))?;
+            self.either()?;
+            self.push(Step::Done)?;
+            let end = self.steps.len();
+            self.steps[head] = Step::Atom(end);
+            return self.close();
+        } else if self.eat_all("?#") {
+            while self.next()? != ')' {}
+            return Ok(());
+        } else if self.eat_all("?<") || self.eat_all("?P<") {
+            let mut name = String::new();
+            loop {
+                match self.next()? {
+                    '>' => break,
+                    letter => name.push(letter),
+                }
+            }
+            self.groups += 1;
+            self.names.insert(name, self.groups);
+            index = Some(self.groups);
+        } else if self.eat('?') {
+            let mut on = true;
+            loop {
+                match self.next()? {
+                    '-' => on = false,
+                    'i' => self.flags.folds = on,
+                    'm' => self.flags.lines = on,
+                    's' => self.flags.all = on,
+                    'x' => self.flags.free = on,
+                    // Without a part of its own, they are for what follows.
+                    ')' => return Ok(()),
+                    ':' => break,
+                    letter => return Err(format!("“(?{}” isn't known", letter)),
+                }
+            }
+        } else {
+            self.groups += 1;
+            index = Some(self.groups);
+        }
+        if let Some((ahead, wanted)) = look {
+            let head = self.push(Step::Go(0))?;
+            self.either()?;
+            self.push(Step::Done)?;
+            let end = self.steps.len();
+            self.steps[head] = Step::Look(end, ahead, wanted);
+        } else {
+            if let Some(index) = index {
+                self.push(Step::Save(index * 2))?;
+            }
+            self.either()?;
+            if let Some(index) = index {
+                self.push(Step::Save(index * 2 + 1))?;
+            }
+        }
+        self.flags = flags;
+        self.close()
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        if self.eat(')') { Ok(()) } else { Err(String::from("A “)” is missing")) }
+    }
+
+    /// The kinds that `\d` and its like are, and whether it is the opposite.
+    fn kind(letter: char) -> Option<(Kind, bool)> {
+        Some(match letter {
+            'w' | 'W' => (Kind::Word, letter == 'W'),
+            'd' | 'D' => (Kind::Digit, letter == 'D'),
+            's' | 'S' => (Kind::Space, letter == 'S'),
+            'h' | 'H' => (Kind::Blank, letter == 'H'),
+            _ => return None,
+        })
+    }
+
+    /// `\p{L}`, after its first two letters.
+    fn property(&mut self) -> Result<Kind, String> {
+        let mut name = String::from(self.next()?);
+        if name == "{" {
+            name.clear();
+            loop {
+                match self.next()? {
+                    '}' => break,
+                    letter => name.push(letter.to_ascii_lowercase()),
+                }
+            }
+        }
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "l" | "letter" | "alpha" | "alphabetic" => Kind::Letter,
+            "lu" | "upper" | "uppercase" => Kind::Upper,
+            "ll" | "lower" | "lowercase" => Kind::Lower,
+            "n" | "nd" | "number" => Kind::Number,
+            "p" | "punct" | "punctuation" => Kind::Punctuation,
+            "s" | "symbol" => Kind::Symbol,
+            "z" | "zs" | "space" | "white_space" => Kind::Space,
+            "c" | "cc" | "cntrl" => Kind::Control,
+            other => return Err(format!("The kind of letters “{}” isn't known", other)),
+        })
+    }
+
+    /// The letter that an escape stands for, like `\n`, `\x41` and `\.`.
+    fn escaped(&mut self, letter: char) -> Result<char, String> {
+        let hex = |reader: &mut Reader, count: usize| -> Result<char, String> {
+            let mut digits = String::new();
+            if reader.eat('{') {
+                while !reader.eat('}') {
+                    digits.push(reader.next()?);
+                }
+            } else {
+                for _ in 0..count {
+                    digits.push(reader.next()?);
+                }
+            }
+            u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32).ok_or(String::from("A number of a letter is wrong"))
+        };
+        Ok(match letter {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'a' => '\x07',
+            'e' => '\x1b',
+            'f' => '\x0c',
+            'v' => '\x0b',
+            '0' => '\0',
+            'x' => hex(self, 2)?,
+            'u' => hex(self, 4)?,
+            letter if letter.is_ascii_alphanumeric() => return Err(format!("“\\{}” isn't known", letter)),
+            letter => letter,
+        })
+    }
+
+    fn escape(&mut self) -> Result<(), String> {
+        let letter = self.next()?;
+        if let Some((kind, is_not)) = Self::kind(letter) {
+            self.push(Step::Set(Set { items: vec![Item::Kind(kind, is_not)], ..Set::default() }))?;
+            return Ok(());
+        }
+        match letter {
+            'b' | 'B' => drop(self.push(Step::Edge(letter == 'b'))?),
+            'A' => drop(self.push(Step::Start(false))?),
+            'Z' => drop(self.push(Step::End(false))?),
+            'z' => drop(self.push(Step::VeryEnd)?),
+            'R' => {
+                let items = vec![Item::One('\n'), Item::One('\r')];
+                self.push(Step::Set(Set { items, ..Set::default() }))?;
+            }
+            'p' | 'P' => {
+                let kind = self.property()?;
+                self.push(Step::Set(Set { items: vec![Item::Kind(kind, letter == 'P')], ..Set::default() }))?;
+            }
+            'Q' => {
+                while !self.eat_all("\\E") {
+                    let Some(letter) = self.peek() else {
+                        break;
+                    };
+                    self.at += 1;
+                    self.last = Some(self.steps.len());
+                    self.letter(letter)?;
+                }
+            }
+            'E' => {}
+            'k' => {
+                let end = if self.eat('<') { '>' } else if self.eat('{') { '}' } else { return Err(String::from("“\\k” has no name")) };
+                let mut name = String::new();
+                loop {
+                    match self.next()? {
+                        letter if letter == end => break,
+                        letter => name.push(letter),
+                    }
+                }
+                let index = *self.names.get(&name).ok_or(format!("There is no group “{}”", name))?;
+                let folds = self.flags.folds;
+                self.push(Step::Back(index, folds))?;
+            }
+            '1'..='9' => {
+                let mut index = letter as usize - '0' as usize;
+                while let Some(digit) = self.peek().and_then(|it| it.to_digit(10)).filter(|it| index * 10 + *it as usize <= self.groups) {
+                    index = index * 10 + digit as usize;
+                    self.at += 1;
+                }
+                let folds = self.flags.folds;
+                self.push(Step::Back(index, folds))?;
+            }
+            letter => {
+                let letter = self.escaped(letter)?;
+                self.letter(letter)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `[a-z&&[^x]]`, after its first bracket. Of `&&`, only the usual form with a set after it is known.
+    fn set(&mut self) -> Result<Set, String> {
+        let mut set = Set { folds: self.flags.folds, is_not: self.eat('^'), items: Vec::new() };
+        let mut is_first = true;
+        loop {
+            let letter = self.next()?;
+            let mut from = letter;
+            match letter {
+                ']' if !is_first => return Ok(set),
+                '[' if self.eat(':') => {
+                    let is_not = self.eat('^');
+                    let mut name = String::new();
+                    while !self.eat_all(":]") {
+                        name.push(self.next()?);
+                    }
+                    let kinds: &[Kind] = match name.as_str() {
+                        "alpha" => &[Kind::Letter],
+                        "digit" => &[Kind::Digit],
+                        "alnum" => &[Kind::Letter, Kind::Digit],
+                        "upper" => &[Kind::Upper],
+                        "lower" => &[Kind::Lower],
+                        "space" => &[Kind::Space],
+                        "blank" => &[Kind::Blank],
+                        "punct" => &[Kind::Punctuation, Kind::Symbol],
+                        "xdigit" => &[Kind::Hex],
+                        "word" => &[Kind::Word],
+                        "cntrl" => &[Kind::Control],
+                        "print" | "graph" => &[Kind::Print],
+                        _ => return Err(format!("The class “{}” isn't known", name)),
+                    };
+                    set.items.extend(kinds.iter().map(|kind| Item::Kind(*kind, is_not)));
+                    is_first = false;
+                    continue;
+                }
+                '[' if !is_first || self.text[self.at..].contains(&']') && self.peek() == Some('^') => {
+                    set.items.push(Item::Set(self.set()?));
+                    is_first = false;
+                    continue;
+                }
+                '&' if self.peek() == Some('&') => {
+                    self.at += 1;
+                    if !self.eat('[') {
+                        return Err(String::from("After “&&” comes a set"));
+                    }
+                    let mut other = self.set()?;
+                    // Within both is the same as not outside of either.
+                    let mut one = Set { items: std::mem::take(&mut set.items), is_not: true, folds: set.folds };
+                    other.is_not = !other.is_not;
+                    one.items.shrink_to_fit();
+                    set.items = vec![Item::Set(one), Item::Set(other)];
+                    set.is_not = !set.is_not;
+                    continue;
+                }
+                '\\' => {
+                    let escaped = self.next()?;
+                    if let Some((kind, is_not)) = Self::kind(escaped) {
+                        set.items.push(Item::Kind(kind, is_not));
+                        is_first = false;
+                        continue;
+                    }
+                    if escaped == 'p' || escaped == 'P' {
+                        let kind = self.property()?;
+                        set.items.push(Item::Kind(kind, escaped == 'P'));
+                        is_first = false;
+                        continue;
+                    }
+                    from = if escaped == 'b' { '\x08' } else { self.escaped(escaped)? };
+                }
+                _ => {}
+            }
+            is_first = false;
+            let is_range = self.peek() == Some('-') && self.text.get(self.at + 1).map_or(false, |it| *it != ']');
+            if !is_range {
+                set.items.push(Item::One(from));
+                continue;
+            }
+            self.at += 1;
+            let mut to = self.next()?;
+            if to == '\\' {
+                let escaped = self.next()?;
+                to = self.escaped(escaped)?;
+            }
+            if to < from {
+                return Err(String::from("A range is the wrong way around"));
+            }
+            set.items.push(Item::Range(from, to));
+        }
+    }
+}
+
+enum Choice {
+    /// Another way to go on.
+    Way(usize, usize),
+    /// What a group or a note was before.
+    Slot(usize, usize),
+    Note(usize, usize),
+}
+
+const NOWHERE: usize = usize::MAX;
+
+struct Run<'a> {
+    regex: &'a Regex,
+    text: &'a [char],
+    slots: Vec<usize>,
+    notes: Vec<usize>,
+    patience: usize,
+}
+
+impl<'a> Run<'a> {
+    /// Goes on from a step and a place, up to `Done`. Returns where that was.
+    fn go(&mut self, mut step: usize, mut at: usize, end: Option<usize>) -> Option<usize> {
+        let mut choices: Vec<Choice> = Vec::new();
+        loop {
+            if self.patience == 0 {
+                return None;
+            }
+            self.patience -= 1;
+            let next = self.text.get(at).copied();
+            let goes_on: bool;
+            match &self.regex.steps[step] {
+                Step::One(letter) => goes_on = next == Some(*letter),
+                Step::Folded(letter) => goes_on = next.map_or(false, |it| it == *letter || fold(it) == *letter),
+                Step::Any(all) => goes_on = next.map_or(false, |it| *all || it != '\n'),
+                Step::Set(set) => goes_on = next.map_or(false, |it| set.has(it)),
+                Step::Either(one, two) => {
+                    choices.push(Choice::Way(*two, at));
+                    step = *one;
+                    continue;
+                }
+                Step::Go(to) => {
+                    step = *to;
+                    continue;
+                }
+                Step::Save(slot) => {
+                    choices.push(Choice::Slot(*slot, self.slots[*slot]));
+                    self.slots[*slot] = at;
+                    step += 1;
+                    continue;
+                }
+                Step::Note(note) => {
+                    choices.push(Choice::Note(*note, self.notes[*note]));
+                    self.notes[*note] = at;
+                    step += 1;
+                    continue;
+                }
+                other => {
+                    let mut to = step + 1;
+                    let is_ok = match other {
+                        Step::Start(lines) => at == 0 || *lines && self.text[at - 1] == '\n',
+                        Step::End(lines) => at == self.text.len() || at + 1 == self.text.len() && next == Some('\n') || *lines && next == Some('\n'),
+                        Step::VeryEnd => at == self.text.len(),
+                        Step::Edge(wanted) => {
+                            let before = at > 0 && is_word(self.text[at - 1]);
+                            (before != next.map_or(false, is_word)) == *wanted
+                        }
+                        Step::Progress(note) => self.notes[*note] != at,
+                        Step::Back(group, folds) => {
+                            let (from, until) = (self.slots.get(group * 2).copied(), self.slots.get(group * 2 + 1).copied());
+                            match (from, until) {
+                                (Some(from), Some(until)) if from != NOWHERE && until != NOWHERE && until >= from => {
+                                    let count = until - from;
+                                    let is_same = at + count <= self.text.len()
+                                        && (0..count).all(|it| {
+                                            let (a, b) = (self.text[from + it], self.text[at + it]);
+                                            a == b || *folds && fold(a) == fold(b)
+                                        });
+                                    if is_same {
+                                        at += count;
+                                    }
+                                    is_same
+                                }
+                                _ => false,
+                            }
+                        }
+                        Step::Look(after, ahead, wanted) => {
+                            let slots = self.slots.clone();
+                            let found = if *ahead {
+                                self.go(step + 1, at, None).is_some()
+                            } else {
+                                // Behind, it starts anywhere before, and has to end here.
+                                (0..=at).rev().take(300).any(|from| self.go(step + 1, from, Some(at)).is_some())
+                            };
+                            if !found || !*wanted {
+                                self.slots = slots;
+                            }
+                            to = *after;
+                            found == *wanted
+                        }
+                        Step::Atom(after) => {
+                            let after = *after;
+                            match self.go(step + 1, at, None) {
+                                Some(place) => {
+                                    at = place;
+                                    to = after;
+                                    true
+                                }
+                                None => false,
+                            }
+                        }
+                        Step::Done => {
+                            if end.map_or(true, |end| end == at) {
+                                return Some(at);
+                            }
+                            false
+                        }
+                        _ => false,
+                    };
+                    if is_ok {
+                        step = to;
+                        continue;
+                    }
+                    goes_on = false;
+                }
+            }
+            if goes_on {
+                step += 1;
+                at += 1;
+                continue;
+            }
+            // Back to the last choice.
+            loop {
+                match choices.pop()? {
+                    Choice::Way(to, place) => {
+                        (step, at) = (to, place);
+                        break;
+                    }
+                    Choice::Slot(slot, old) => self.slots[slot] = old,
+                    Choice::Note(note, old) => self.notes[note] = old,
+                }
+            }
+        }
+    }
+}
+
+impl Regex {
+    pub fn new(pattern: &str, folds: bool) -> Result<Regex, String> {
+        let mut names = BTreeMap::new();
+        let mut reader = Reader {
+            text: pattern.chars().collect(),
+            at: 0,
+            steps: Vec::new(),
+            groups: 0,
+            notes: 0,
+            names: &mut names,
+            flags: Flags { folds, lines: false, all: false, free: false },
+            last: None,
+        };
+        reader.either()?;
+        if reader.at < reader.text.len() {
+            return Err(String::from("There is a “)” too many"));
+        }
+        reader.push(Step::Done)?;
+        let (steps, groups, notes) = (reader.steps, reader.groups, reader.notes);
+        let first = steps.iter().find(|it| !matches!(it, Step::Save(_))).and_then(|it| if let Step::One(letter) = it { Some(*letter) } else { None });
+        Ok(Regex { steps, groups, notes, names, first })
+    }
+
+    /// The first match from a place on.
+    pub fn find(&self, text: &[char], from: usize) -> Option<Found> {
+        let mut run = Run { regex: self, text, slots: Vec::new(), notes: vec![NOWHERE; self.notes], patience: PATIENCE };
+        for start in from..=text.len() {
+            if self.first.is_some() && text.get(start).copied() != self.first {
+                continue;
+            }
+            run.slots.clear();
+            run.slots.resize(self.groups * 2 + 2, NOWHERE);
+            if let Some(end) = run.go(0, start, None) {
+                let mut found: Found = vec![Some((start, end))];
+                for group in 1..=self.groups {
+                    let (one, two) = (run.slots[group * 2], run.slots[group * 2 + 1]);
+                    found.push(if one == NOWHERE || two == NOWHERE || two < one { None } else { Some((one, two)) });
+                }
+                return Some(found);
+            }
+            if run.patience == 0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn find_all(&self, text: &[char], most: usize) -> Vec<Found> {
+        let mut all = Vec::new();
+        let mut from = 0;
+        while from <= text.len() && all.len() < most {
+            let Some(found) = self.find(text, from) else {
+                break;
+            };
+            let (start, end) = found[0].unwrap_or((from, from));
+            from = if end > start { end } else { end + 1 };
+            all.push(found);
+        }
+        all
+    }
+
+    pub fn is_in(&self, text: &str) -> bool {
+        self.find(&text.chars().collect::<Vec<char>>(), 0).is_some()
+    }
+
+    /// Replaces every match. `$1` and `\1` in the new text are groups.
+    pub fn replace(&self, text: &str, with: &str) -> String {
+        let letters: Vec<char> = text.chars().collect();
+        let mut out = String::new();
+        let mut at = 0;
+        for found in self.find_all(&letters, usize::MAX) {
+            let (start, end) = found[0].unwrap_or((at, at));
+            out.extend(letters[at.min(start)..start].iter());
+            let mut new = with.chars().peekable();
+            while let Some(letter) = new.next() {
+                match (letter, new.peek().and_then(|it| it.to_digit(10))) {
+                    ('$' | '\\', Some(group)) => {
+                        new.next();
+                        if let Some((from, to)) = found.get(group as usize).copied().flatten() {
+                            out.extend(letters[from..to].iter());
+                        }
+                    }
+                    ('\\', None) => match new.next() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    },
+                    _ => out.push(letter),
+                }
+            }
+            at = end;
+        }
+        out.extend(letters[at..].iter());
+        out
+    }
+}
+
+/// The text of a match's groups.
+pub fn groups(text: &[char], found: &Found) -> Vec<String> {
+    found.iter().map(|it| it.map_or(String::new(), |(from, to)| text[from..to].iter().collect())).collect()
+}
+
+/// `*` and `?` as in file names, for a whole word.
+pub fn is_like(word: &str, pattern: &str) -> bool {
+    let (word, pattern): (Vec<char>, Vec<char>) = (word.chars().collect(), pattern.chars().collect());
+    let (mut at, mut to) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while at < word.len() {
+        if to < pattern.len() && pattern[to] == '*' {
+            star = Some((to, at));
+            to += 1;
+        } else if to < pattern.len() && (pattern[to] == '?' || fold(pattern[to]) == fold(word[at])) {
+            at += 1;
+            to += 1;
+        } else if let Some((place, from)) = star {
+            star = Some((place, from + 1));
+            at = from + 1;
+            to = place + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[to..].iter().all(|it| *it == '*')
+}

@@ -1,0 +1,1978 @@
+//! What a terminal shows: its lines, its scrollback, its cursor and its modes.
+//!
+//! Lines are shared and copied when written to. So a snapshot of the screen costs a few pointers, which is what instant
+//! replay is made of, and a line that is still the same pointer needn't be drawn again.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+
+use crate::json::Json;
+
+use crate::shape;
+
+pub const BOLD: u16 = 1;
+pub const FAINT: u16 = 2;
+pub const ITALIC: u16 = 4;
+pub const UNDERLINE: u16 = 8;
+pub const DOUBLE: u16 = 16;
+pub const CURLY: u16 = 32;
+pub const BLINK: u16 = 64;
+pub const INVERSE: u16 = 128;
+pub const HIDDEN: u16 = 256;
+pub const STRIKE: u16 = 512;
+/// The first cell of a character that takes two, and the second one.
+pub const WIDE: u16 = 1024;
+pub const TAIL: u16 = 2048;
+/// A piece of an image. `fg` is the image's number, and `bg` which piece it is: its row, then its column.
+pub const IMAGE: u16 = 4096;
+pub const DOTTED: u16 = 8192;
+pub const LINES: u16 = UNDERLINE | DOUBLE | CURLY | DOTTED;
+
+/// Colours are 0 for the default one, or `INDEXED` and a number, or `RGB` and 0xRRGGBB.
+pub const INDEXED: u32 = 1 << 24;
+pub const RGB: u32 = 2 << 24;
+/// A pair of colours, for a light and a dark look. The rest is the pair's number in `Colors::pairs`.
+pub const DUAL: u32 = 4 << 24;
+
+/// Bits of `Row::mark`: a prompt starts here, and a command's output starts here.
+pub const PROMPT: u8 = 1;
+pub const OUTPUT: u8 = 2;
+/// The status of a command that hasn't ended.
+pub const UNKNOWN: i32 = -1;
+
+/// `Row::size`: letters twice as wide, and then the upper and the lower half of letters that are twice as high too.
+pub const WIDER: u8 = 1;
+pub const UPPER: u8 = 2;
+pub const LOWER: u8 = 3;
+
+/// Cells that a program may not erase with the sequences that respect that.
+pub const GUARDED: u16 = 16384;
+/// A line above the letters.
+pub const OVERLINE: u16 = 32768;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Cell {
+    pub letter: char,
+    /// An accent on the letter, or zero. One for private use stands for several letters, which `shape::push_accents` has.
+    pub accent: char,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: u16,
+    /// The number of a link or of an underline's colour in `Screen::extras`, or zero.
+    pub link: u16,
+}
+
+/// What few cells have, and so isn't in the cells.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Extra {
+    pub address: String,
+    /// Two links with one address and other names light up by themselves.
+    pub id: String,
+    /// The colour of lines under the text, or 0 if it is the text's.
+    pub line: u32,
+}
+
+/// Something about a place in a line: its number in `Screen::notes`, and from where to where it goes. It moves with the
+/// text when lines wrap at another width.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tag {
+    pub id: u32,
+    pub column: usize,
+    /// How many cells it has, which may go on in the next lines. Zero is a mark for the line.
+    pub length: usize,
+}
+
+/// A command that was typed at a prompt.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Command {
+    pub text: String,
+    pub status: Option<i32>,
+    /// In seconds since 1970.
+    pub started: f64,
+    pub ended: f64,
+    pub folder: String,
+    pub host: String,
+    pub user: String,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Note {
+    Command(Command),
+    /// A mark of the user, which may have a name.
+    Mark(String),
+    Annotation { text: String, is_open: bool },
+    /// Where a block of code starts or ends.
+    Block { name: String, is_start: bool },
+    /// A button in the text: what it copies or sends, and its icon.
+    Button { block: String, code: u32, icon: String, is_off: bool },
+    /// Lines that this one stands for.
+    Fold(Vec<Rc<Row>>),
+    /// A line that a trigger has kept.
+    Captured { trigger: u32, groups: Vec<String>, is_done: bool },
+    /// Text that a trigger or a program has coloured: letters and ground, or 0.
+    Paint(u32, u32),
+}
+
+pub const EMPTY: Cell = Cell { letter: ' ', accent: '\0', fg: 0, bg: 0, flags: 0, link: 0 };
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Row {
+    pub cells: Vec<Cell>,
+    /// The line goes on in the next row.
+    pub wraps: bool,
+    pub mark: u8,
+    pub status: i32,
+    /// When it was last written to, in seconds since 1970.
+    pub time: u32,
+    pub size: u8,
+    pub tags: Vec<Tag>,
+}
+
+impl Row {
+    pub fn new(columns: usize, fill: Cell) -> Row {
+        Row { cells: vec![fill; columns], wraps: false, mark: 0, status: UNKNOWN, time: 0, size: 0, tags: Vec::new() }
+    }
+
+    /// How many cells there are before the empty ones at the end.
+    pub fn used(&self) -> usize {
+        self.cells.iter().rposition(|cell| *cell != EMPTY).map_or(0, |last| last + 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Cursor {
+    pub x: usize,
+    pub y: usize,
+    /// The last column was written, and the next letter goes on a new line.
+    pub is_past_end: bool,
+    /// What the next letter looks like.
+    pub pen: Cell,
+    /// Whether G0 and G1 are the line drawing set, and which of them is in use.
+    pub drawing: [bool; 2],
+    pub set: usize,
+    pub is_origin: bool,
+}
+
+const START: Cursor =
+    Cursor { x: 0, y: 0, is_past_end: false, pen: EMPTY, drawing: [false, false], set: 0, is_origin: false };
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mouse {
+    Off,
+    Clicks,
+    Drags,
+    Everything,
+}
+
+#[derive(Clone, Copy)]
+pub struct Modes {
+    pub app_cursor: bool,
+    pub app_keypad: bool,
+    pub wraps: bool,
+    pub inserts: bool,
+    pub newline: bool,
+    pub shows_cursor: bool,
+    pub mouse: Mouse,
+    pub sgr_mouse: bool,
+    pub focus: bool,
+    pub bracketed: bool,
+    /// The program is in the middle of a picture, and asks us not to draw yet.
+    pub is_held: bool,
+    pub wheel_is_keys: bool,
+    /// The program counts cells by whole signs, whatever number of letters those have.
+    pub has_signs: bool,
+    /// 0 and 1 are a block, 3 an underline and 5 a bar. Even ones don't blink.
+    pub cursor_shape: u16,
+    /// Mouse reports in the way of urxvt, in pixels, or with letters of UTF-8.
+    pub urxvt_mouse: bool,
+    pub pixel_mouse: bool,
+    pub utf8_mouse: bool,
+    /// The left and right margins count.
+    pub has_margins: bool,
+    /// xterm's modifyOtherKeys: 0, 1 or 2.
+    pub other_keys: u32,
+    /// Control letters are shown and not obeyed.
+    pub is_literal: bool,
+    /// Tells the program when the desktop turns light or dark.
+    pub tells_look: bool,
+    /// Tells it about its size without a signal.
+    pub tells_size: bool,
+    /// The whole screen has swapped colours.
+    pub is_reversed: bool,
+    pub reverse_wraps: bool,
+    /// The backspace key sends ^H.
+    pub backspace_is_h: bool,
+    pub cursor_blinks: Option<bool>,
+}
+
+pub const MODES: Modes = Modes {
+    app_cursor: false,
+    app_keypad: false,
+    wraps: true,
+    inserts: false,
+    newline: false,
+    shows_cursor: true,
+    mouse: Mouse::Off,
+    sgr_mouse: false,
+    focus: false,
+    bracketed: false,
+    is_held: false,
+    wheel_is_keys: true,
+    has_signs: false,
+    cursor_shape: 0,
+    urxvt_mouse: false,
+    pixel_mouse: false,
+    utf8_mouse: false,
+    has_margins: false,
+    other_keys: 0,
+    is_literal: false,
+    tells_look: false,
+    tells_size: false,
+    is_reversed: false,
+    reverse_wraps: false,
+    backspace_is_h: false,
+    cursor_blinks: None,
+};
+
+/// Something for the rest of the app to do.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Title(String),
+    Bell,
+    Copy(String),
+    Notify(String, String),
+    Folder(String),
+    /// A command ended with this status.
+    Done(i32),
+    Started,
+    /// The name of the window or, if that is true, of the tab's icon.
+    Name(bool, String),
+    /// The titles go on a stack, or come back from it.
+    PushTitle(bool),
+    Prompt,
+    /// The user and the host that the shell is on. Either may be empty, if it stays.
+    Host(String, String),
+    Shell(u32, String),
+    /// Of a progress bar: 0 is none, 1 usual, 2 failed, 3 unknown and 4 waiting, and how much of 100 is done.
+    Progress(u32, Option<u32>),
+    /// A session status: the fields that OSC 21337 has.
+    Status(Vec<(String, String)>),
+    /// A report of the Program Status Protocol.
+    Report(Vec<(String, String)>),
+    Profile(String),
+    Property(Vec<(String, Json)>),
+    /// A colour by its name in OSC 1337 SetColors.
+    Color(String, String),
+    TabColor(Option<(usize, u32)>),
+    /// "yes", "once", "no", "fireworks" or "flash".
+    Attention(String),
+    Variable(String, String),
+    AskVariable(String),
+    Url(String),
+    Download(String, Vec<u8>),
+    Upload,
+    Disinter,
+    /// A custom sequence of a script: its secret, and the rest.
+    Custom(String, String),
+    /// The shape of the pointer.
+    Pointer(String),
+    KeyLabel(String, String),
+    PushLabels(String),
+    PopLabels(String),
+    Background(String),
+    /// A window's frame that a program wants, or that it wants to know.
+    SetFrame([f64; 4]),
+    AskFrame,
+    AskScreens,
+    Raise,
+    /// Rows and columns that a program wants.
+    Size(usize, usize),
+    Badge(String),
+    Guide(bool),
+    Rpc(String),
+    ClearCaptured,
+    /// A line of tmux's control mode, or its start or end.
+    Tmux(Tmux),
+    /// A line was finished, by its number.
+    Line(u64),
+    AskColor(u32),
+    /// The program asks for what was copied.
+    AskCopied,
+    Reset,
+    Drop(String),
+    Print(String),
+    Unicode(String),
+    /// A file that isn't a picture, to show with colours or as a document: its kind, whether it may be wide, and the text.
+    Document(String, bool, String),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Tmux {
+    Start,
+    Line(Vec<u8>),
+    End,
+}
+
+#[derive(Clone, Default)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    /// Premultiplied ARGB.
+    pub pixels: Rc<Vec<u32>>,
+    pub columns: usize,
+    pub rows: usize,
+    /// Where the pixels start in the first cell.
+    pub x: usize,
+    pub y: usize,
+    /// The pictures of one that moves, with how many milliseconds each shows, and how often they go around (0 is forever).
+    pub frames: Vec<(u32, Rc<Vec<u32>>)>,
+    pub loops: u32,
+    pub frame: usize,
+    /// When the next picture is due, in milliseconds since 1970, and how often it went around.
+    pub next: u64,
+    pub played: u32,
+    /// The number that kitty's protocol knows it by, or 0.
+    pub key: u64,
+    pub z: i32,
+    /// For the letters that stand for a piece of an image: its numbers there.
+    pub names: (u32, u32),
+    pub is_virtual: bool,
+}
+
+/// The time in milliseconds since 1970.
+pub fn milliseconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |it| it.as_millis() as u64)
+}
+
+pub type Lines = VecDeque<Rc<Row>>;
+
+pub struct Screen {
+    pub columns: usize,
+    pub rows: usize,
+    /// The scrollback, and then the rows of the screen itself.
+    main: Lines,
+    /// The screen of full screen programs. It has no scrollback.
+    other: Lines,
+    pub is_other: bool,
+    /// How many lines have left the top of the scrollback. A line's index and this make a number that stays its own.
+    pub dropped: u64,
+    pub limit: usize,
+    pub cursor: Cursor,
+    saved: [Cursor; 2],
+    top: usize,
+    bottom: usize,
+    stops: Vec<bool>,
+    pub modes: Modes,
+    /// Kitty's keyboard flags, for the main screen and the other one.
+    pub keyboard: [Vec<u32>; 2],
+    pub extras: Vec<Extra>,
+    /// What tags are about.
+    pub notes: BTreeMap<u32, Note>,
+    last_note: u32,
+    /// The command whose prompt came last.
+    pub command: Option<u32>,
+    /// The margins at the sides, if `Modes::has_margins`.
+    left: usize,
+    right: usize,
+    /// The time now, in seconds since 1970, for lines that are written.
+    pub clock: u32,
+    /// Lines that were finished are told, for triggers.
+    pub tells_lines: bool,
+    /// Whether the main screen keeps lines that full screen programs scroll away.
+    pub keeps_other: bool,
+    /// Whether the screen of full screen programs may be used.
+    pub has_other: bool,
+    /// How many pixels a point has.
+    pub scale: f64,
+    /// The title and the terminal's name, for programs that ask.
+    pub title: String,
+    pub tells_title: bool,
+    pub term: String,
+    pub answerback: String,
+    /// From VT100 to VT500.
+    pub level: u32,
+    /// DECCARA and DECRARA work on a rectangle, and not on whole lines.
+    pub is_rectangular: bool,
+    pub may_widen: bool,
+    pub has_extended_keys: bool,
+    pub saved_modes: BTreeMap<u32, bool>,
+    /// Right-to-left text: the program has put the letters in order by itself, and how lines run (0 is by their text).
+    pub is_explicit: bool,
+    pub direction: u8,
+    /// Where the user's part of the prompt's line starts.
+    pub typed_from: Option<(u64, usize)>,
+    pub is_right_prompt: bool,
+    pub images: Vec<Rc<Image>>,
+    /// The images of kitty's protocol.
+    pub store: crate::kitty::Store,
+    /// When the next picture of a moving image is due, in milliseconds since 1970.
+    pub image_due: Option<u64>,
+    /// The size of a cell in pixels, for images.
+    pub cell: (usize, usize),
+    pub events: Vec<Event>,
+    pub replies: Vec<u8>,
+    last: char,
+}
+
+impl Screen {
+    pub fn new(columns: usize, rows: usize, limit: usize) -> Screen {
+        let (columns, rows) = (columns.max(2), rows.max(1));
+        let blank = Rc::new(Row::new(columns, EMPTY));
+        Screen {
+            columns,
+            rows,
+            main: (0..rows).map(|_| blank.clone()).collect(),
+            other: (0..rows).map(|_| blank.clone()).collect(),
+            is_other: false,
+            dropped: 0,
+            limit,
+            cursor: START,
+            saved: [START, START],
+            top: 0,
+            bottom: rows - 1,
+            stops: (0..columns).map(|column| column % 8 == 0).collect(),
+            modes: MODES,
+            keyboard: [Vec::new(), Vec::new()],
+            extras: Vec::new(),
+            notes: BTreeMap::new(),
+            last_note: 0,
+            command: None,
+            left: 0,
+            right: columns - 1,
+            clock: 0,
+            tells_lines: false,
+            keeps_other: false,
+            has_other: true,
+            scale: 1.0,
+            title: String::new(),
+            tells_title: false,
+            term: String::from("xterm-256color"),
+            answerback: String::new(),
+            level: 400,
+            is_rectangular: false,
+            may_widen: false,
+            has_extended_keys: false,
+            saved_modes: BTreeMap::new(),
+            is_explicit: false,
+            direction: 0,
+            typed_from: None,
+            is_right_prompt: false,
+            images: Vec::new(),
+            store: crate::kitty::Store::new(),
+            image_due: None,
+            cell: (8, 16),
+            events: Vec::new(),
+            replies: Vec::new(),
+            last: ' ',
+        }
+    }
+
+    pub fn lines(&self) -> &Lines {
+        if self.is_other { &self.other } else { &self.main }
+    }
+
+    fn lines_mut(&mut self) -> &mut Lines {
+        if self.is_other { &mut self.other } else { &mut self.main }
+    }
+
+    /// The index of the screen's first row.
+    pub fn first(&self) -> usize {
+        self.lines().len() - self.rows
+    }
+
+    pub fn row(&self, y: usize) -> &Rc<Row> {
+        &self.lines()[self.first() + y]
+    }
+
+    fn row_mut(&mut self, y: usize) -> &mut Row {
+        let (at, clock) = (self.first() + y, self.clock);
+        let row = Rc::make_mut(&mut self.lines_mut()[at]);
+        row.time = clock;
+        row
+    }
+
+    /// A line by the number that stays its own.
+    pub fn line(&self, number: u64) -> Option<&Rc<Row>> {
+        self.lines().get(number.checked_sub(self.dropped)? as usize)
+    }
+
+    /// The numbers of the oldest line, and of the one after the last.
+    pub fn span(&self) -> (u64, u64) {
+        (self.dropped, self.dropped + self.lines().len() as u64)
+    }
+
+    pub fn cursor_line(&self) -> u64 {
+        self.dropped + (self.first() + self.cursor.y) as u64
+    }
+
+    /// An erased cell keeps the pen's background.
+    fn blank(&self) -> Cell {
+        Cell { bg: self.cursor.pen.bg, ..EMPTY }
+    }
+
+    // ---- Writing ----
+
+    pub fn put(&mut self, letter: char) {
+        let letter = if self.cursor.drawing[self.cursor.set] { line_drawing(letter) } else { letter };
+        let width = width_of(letter);
+        if width == 0 || shape::may_join(letter, self.modes.has_signs) && self.joins(letter) {
+            self.add_accent(letter, width);
+            return;
+        }
+        let end = self.end();
+        if self.cursor.is_past_end || self.cursor.x + width > end {
+            if self.modes.wraps {
+                self.wrap();
+            } else {
+                self.cursor.is_past_end = false;
+                self.cursor.x = end.saturating_sub(width);
+            }
+        }
+        if self.modes.inserts {
+            self.insert_cells(width);
+        }
+        let (x, y) = (self.cursor.x, self.cursor.y);
+        let mut cell = self.cursor.pen;
+        cell.letter = letter;
+        let row = self.row_mut(y);
+        break_pairs(row, x, x + width);
+        if width == 2 {
+            cell.flags |= WIDE;
+            row.cells[x] = cell;
+            cell.flags = cell.flags & !WIDE | TAIL;
+            cell.letter = ' ';
+            row.cells[x + 1] = cell;
+        } else {
+            row.cells[x] = cell;
+        }
+        self.last = letter;
+        self.advance(width);
+    }
+
+    /// The same for many plain letters at once, since that is what most output is.
+    pub fn put_ascii(&mut self, text: &[u8]) {
+        if self.modes.inserts || self.cursor.drawing[self.cursor.set] || !self.modes.wraps || self.end() < self.columns {
+            for byte in text.iter() {
+                self.put(*byte as char);
+            }
+            return;
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            if self.cursor.is_past_end {
+                self.wrap();
+            }
+            let (x, y) = (self.cursor.x, self.cursor.y);
+            let count = rest.len().min(self.end().max(x + 1) - x);
+            let mut cell = self.cursor.pen;
+            let row = self.row_mut(y);
+            break_pairs(row, x, x + count);
+            for (to, byte) in row.cells[x..x + count].iter_mut().zip(rest.iter()) {
+                cell.letter = *byte as char;
+                *to = cell;
+            }
+            self.last = cell.letter;
+            self.advance(count);
+            rest = &rest[count..];
+        }
+    }
+
+    pub fn repeat(&mut self, count: usize) {
+        let last = self.last;
+        for _ in 0..count.min(self.columns * self.rows) {
+            self.put(last);
+        }
+    }
+
+    fn advance(&mut self, width: usize) {
+        let end = if self.cursor.x < self.end() { self.end() } else { self.columns };
+        self.cursor.x += width;
+        if self.cursor.x >= end {
+            self.cursor.x = end - 1;
+            self.cursor.is_past_end = true;
+        }
+    }
+
+    /// The column after the last one that text goes to: the right margin's, or that of a line with wide letters.
+    fn end(&self) -> usize {
+        if self.modes.has_margins && self.cursor.x <= self.right {
+            return self.right + 1;
+        }
+        let is_wide = self.lines()[self.first() + self.cursor.y].size != 0;
+        if is_wide { (self.columns / 2).max(1) } else { self.columns }
+    }
+
+    /// The column where lines start.
+    fn start(&self) -> usize {
+        if self.modes.has_margins && self.cursor.x >= self.left { self.left } else { 0 }
+    }
+
+    fn wrap(&mut self) {
+        let y = self.cursor.y;
+        // Between margins, the parts of a line don't belong together with the whole lines around them.
+        self.row_mut(y).wraps = !self.modes.has_margins || self.right + 1 == self.columns && self.left == 0;
+        self.cursor.x = self.start();
+        self.cursor.is_past_end = false;
+        self.line_feed();
+    }
+
+    /// The column of the letter before the cursor.
+    fn before(&self) -> Option<usize> {
+        let x = if self.cursor.is_past_end { self.cursor.x } else { self.cursor.x.checked_sub(1)? };
+        let cell = &self.row(self.cursor.y).cells[x];
+        if cell.flags & IMAGE != 0 { None } else if cell.flags & TAIL != 0 { x.checked_sub(1) } else { Some(x) }
+    }
+
+    /// Whether a letter that has a width belongs to the sign before the cursor.
+    fn joins(&self, letter: char) -> bool {
+        self.before().map_or(false, |x| {
+            let cell = &self.row(self.cursor.y).cells[x];
+            shape::joins(cell.letter, cell.accent, letter, self.modes.has_signs)
+        })
+    }
+
+    /// Adds a letter to the one before the cursor. Some signs become wide by that.
+    fn add_accent(&mut self, accent: char, width: usize) {
+        let Some(x) = self.before().filter(|_| accent != '\u{200b}') else {
+            return;
+        };
+        let (y, columns, has_signs) = (self.cursor.y, self.columns, self.modes.has_signs);
+        let mut cell = self.row(y).cells[x];
+        let grows = cell.flags & WIDE == 0 && shape::widens(cell.letter, accent, width, has_signs);
+        cell.accent = shape::add(cell.accent, accent);
+        if !grows || x + 1 >= columns && !(self.modes.wraps && x > 0) {
+            self.row_mut(y).cells[x] = cell;
+            return;
+        }
+        let mut to = x;
+        if x + 1 >= columns {
+            // There is no room for the second half, so all of it goes to the next line.
+            self.row_mut(y).cells[x] = Cell { bg: cell.bg, ..EMPTY };
+            self.wrap();
+            to = 0;
+        } else if self.modes.inserts {
+            self.insert_cells(1);
+        }
+        let y = self.cursor.y;
+        let row = self.row_mut(y);
+        break_pairs(row, to, to + 2);
+        cell.flags |= WIDE;
+        row.cells[to] = cell;
+        row.cells[to + 1] = Cell { letter: ' ', accent: '\0', flags: cell.flags & !WIDE | TAIL, ..cell };
+        self.cursor.x = to;
+        self.cursor.is_past_end = false;
+        self.advance(2);
+    }
+
+    // ---- Moving ----
+
+    /// Goes to a row and column, counted from the top of the region if the program asked for that.
+    pub fn go(&mut self, x: usize, y: usize) {
+        let (first, last) = if self.cursor.is_origin { (self.top, self.bottom) } else { (0, self.rows - 1) };
+        let (left, right) = if self.cursor.is_origin && self.modes.has_margins { (self.left, self.right) } else { (0, self.columns - 1) };
+        self.cursor.x = left.saturating_add(x).min(right);
+        self.cursor.y = first.saturating_add(y).min(last);
+        self.cursor.is_past_end = false;
+    }
+
+    pub fn go_column(&mut self, x: usize) {
+        self.cursor.x = x.min(self.columns - 1);
+        self.cursor.is_past_end = false;
+    }
+
+    /// The column that a program names, which counts from the margin in origin mode.
+    pub fn go_to_column(&mut self, x: usize) {
+        self.go_column(if self.cursor.is_origin && self.modes.has_margins { self.left + x } else { x });
+    }
+
+    pub fn go_row(&mut self, y: usize) {
+        let x = self.cursor.x;
+        self.go(0, y);
+        self.go_column(x);
+    }
+
+    pub fn step(&mut self, dx: i64, dy: i64) {
+        let (left, right) = if self.modes.has_margins && self.is_between() { (self.left, self.right) } else { (0, self.columns - 1) };
+        let x = (self.cursor.x as i64 + dx).max(left as i64).min(right as i64) as usize;
+        self.go_column(x);
+        // The region's edges stop the cursor only if it is inside.
+        let y = self.cursor.y;
+        let first = if y >= self.top { self.top } else { 0 };
+        let last = if y <= self.bottom { self.bottom } else { self.rows - 1 };
+        self.cursor.y = (y as i64 + dy).max(first as i64).min(last as i64) as usize;
+    }
+
+    pub fn carriage_return(&mut self) {
+        self.go_column(self.start());
+    }
+
+    /// Goes back, and to the line before from its start, if the program wants that.
+    pub fn back(&mut self) {
+        if self.cursor.x == self.start() && self.modes.reverse_wraps && self.cursor.y > self.top && !self.cursor.is_past_end {
+            self.cursor.y -= 1;
+            self.cursor.x = self.end() - 1;
+        } else {
+            self.step(-1, 0);
+        }
+    }
+
+    fn is_between(&self) -> bool {
+        !self.modes.has_margins || self.cursor.x >= self.left && self.cursor.x <= self.right
+    }
+
+    pub fn line_feed(&mut self) {
+        self.cursor.is_past_end = false;
+        if self.tells_lines && !self.is_other {
+            let line = self.cursor_line();
+            self.events.push(Event::Line(line));
+        }
+        if self.cursor.y == self.bottom {
+            if !self.is_between() {
+                return;
+            }
+            self.scroll_up(self.top, self.bottom, 1);
+        } else if self.cursor.y + 1 < self.rows {
+            self.cursor.y += 1;
+        }
+    }
+
+    pub fn reverse_line_feed(&mut self) {
+        self.cursor.is_past_end = false;
+        if self.cursor.y == self.top {
+            self.scroll_down(self.top, self.bottom, 1);
+        } else if self.cursor.y > 0 {
+            self.cursor.y -= 1;
+        }
+    }
+
+    pub fn tab(&mut self, count: usize) {
+        for _ in 0..count.min(self.columns) {
+            let next = (self.cursor.x + 1..self.columns).find(|x| self.stops[*x]);
+            self.go_column(next.unwrap_or(self.columns - 1));
+        }
+    }
+
+    pub fn back_tab(&mut self, count: usize) {
+        for _ in 0..count.min(self.columns) {
+            let before = (0..self.cursor.x).rev().find(|x| self.stops[*x]);
+            self.go_column(before.unwrap_or(0));
+        }
+    }
+
+    pub fn set_stop(&mut self) {
+        let x = self.cursor.x;
+        self.stops[x] = true;
+    }
+
+    pub fn clear_stops(&mut self, all: bool) {
+        let x = self.cursor.x;
+        if all {
+            self.stops.iter_mut().for_each(|stop| *stop = false);
+        } else {
+            self.stops[x] = false;
+        }
+    }
+
+    pub fn save(&mut self) {
+        self.saved[self.is_other as usize] = self.cursor;
+    }
+
+    pub fn restore(&mut self) {
+        self.cursor = self.saved[self.is_other as usize];
+        self.cursor.x = self.cursor.x.min(self.columns - 1);
+        self.cursor.y = self.cursor.y.min(self.rows - 1);
+    }
+
+    pub fn set_region(&mut self, top: usize, bottom: usize) {
+        let bottom = bottom.min(self.rows - 1);
+        if top < bottom {
+            self.top = top;
+            self.bottom = bottom;
+            self.go(0, 0);
+        }
+    }
+
+    /// Where text starts and ends in each line. The cursor goes home.
+    pub fn set_margins(&mut self, left: usize, right: usize) {
+        let right = right.min(self.columns - 1);
+        if left < right {
+            (self.left, self.right) = (left, right);
+            self.go(0, 0);
+        }
+    }
+
+    pub fn use_margins(&mut self, on: bool) {
+        self.modes.has_margins = on;
+        (self.left, self.right) = (0, self.columns - 1);
+    }
+
+    /// The rows from the first to the last, and the margins, as numbers from 1.
+    pub fn region(&self) -> [usize; 4] {
+        [self.top + 1, self.bottom + 1, self.left + 1, self.right + 1]
+    }
+
+    // ---- Scrolling and erasing ----
+
+    /// Moves what is between the margins up, or down if `count` is negative.
+    fn shift_part(&mut self, top: usize, bottom: usize, count: i64) {
+        let (left, right, blank) = (self.left, self.right, self.blank());
+        let size = bottom - top + 1;
+        let count = count.max(-(size as i64)).min(size as i64);
+        let order: Vec<usize> = if count > 0 { (top..=bottom).collect() } else { (top..=bottom).rev().collect() };
+        for y in order {
+            let from = y as i64 + count;
+            let cells: Vec<Cell> = if from >= top as i64 && from <= bottom as i64 {
+                self.row(from as usize).cells[left..=right].to_vec()
+            } else {
+                vec![blank; right - left + 1]
+            };
+            let row = self.row_mut(y);
+            break_pairs(row, left, right + 1);
+            row.cells[left..=right].copy_from_slice(&cells);
+            row.wraps = false;
+        }
+    }
+
+    fn has_part(&self) -> bool {
+        self.modes.has_margins && (self.left > 0 || self.right + 1 < self.columns)
+    }
+
+    fn scroll_up(&mut self, top: usize, bottom: usize, count: usize) {
+        if self.has_part() {
+            return self.shift_part(top, bottom, count.min(self.rows) as i64);
+        }
+        let blank = Rc::new(Row::new(self.columns, self.blank()));
+        let keeps = top == 0 && !self.is_other;
+        if self.is_other && self.keeps_other && top == 0 {
+            // They go to the main screen's history, above what shows there.
+            let (first, place) = (self.first(), self.main.len() - self.rows);
+            for at in 0..count.min(bottom + 1) {
+                let row = self.other[first + at].clone();
+                self.main.insert(place + at, row);
+            }
+        }
+        let whole = bottom + 1 == self.rows;
+        for _ in 0..count.min(bottom - top + 1) {
+            let first = self.first();
+            let lines = self.lines_mut();
+            if !keeps {
+                lines.remove(first + top);
+                lines.insert(first + bottom, blank.clone());
+            } else if whole {
+                lines.push_back(blank.clone());
+            } else {
+                lines.insert(first + bottom + 1, blank.clone());
+            }
+        }
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.main.len() > self.limit + self.rows {
+            self.main.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    fn scroll_down(&mut self, top: usize, bottom: usize, count: usize) {
+        if self.has_part() {
+            return self.shift_part(top, bottom, -(count.min(self.rows) as i64));
+        }
+        let blank = Rc::new(Row::new(self.columns, self.blank()));
+        for _ in 0..count.min(bottom - top + 1) {
+            let first = self.first();
+            let lines = self.lines_mut();
+            lines.remove(first + bottom);
+            lines.insert(first + top, blank.clone());
+        }
+    }
+
+    pub fn scroll(&mut self, count: usize, up: bool) {
+        if up { self.scroll_up(self.top, self.bottom, count) } else { self.scroll_down(self.top, self.bottom, count) }
+    }
+
+    pub fn insert_lines(&mut self, count: usize) {
+        let y = self.cursor.y;
+        if y >= self.top && y <= self.bottom && self.is_between() {
+            self.scroll_down(y, self.bottom, count);
+            self.go_column(self.start());
+        }
+    }
+
+    pub fn delete_lines(&mut self, count: usize) {
+        let y = self.cursor.y;
+        if y < self.top || y > self.bottom || !self.is_between() {
+            return;
+        }
+        if self.has_part() {
+            self.shift_part(y, self.bottom, count.min(self.rows) as i64);
+            return self.go_column(self.start());
+        }
+        let blank = Rc::new(Row::new(self.columns, self.blank()));
+        let bottom = self.bottom;
+        for _ in 0..count.min(bottom - y + 1) {
+            let first = self.first();
+            let lines = self.lines_mut();
+            lines.remove(first + y);
+            lines.insert(first + bottom, blank.clone());
+        }
+        self.go_column(0);
+    }
+
+    pub fn insert_cells(&mut self, count: usize) {
+        if !self.is_between() {
+            return;
+        }
+        let (x, y, blank) = (self.cursor.x, self.cursor.y, self.blank());
+        let end = if self.modes.has_margins { self.right + 1 } else { self.columns };
+        let count = count.min(end - x);
+        let row = self.row_mut(y);
+        break_pairs(row, x, x);
+        break_pairs(row, end, end);
+        row.cells[x..end].rotate_right(count);
+        row.cells[x..x + count].fill(blank);
+        // A pair may have been cut at the end.
+        if row.cells[end - 1].flags & WIDE != 0 {
+            row.cells[end - 1] = blank;
+        }
+        self.cursor.is_past_end = false;
+    }
+
+    pub fn delete_cells(&mut self, count: usize) {
+        if !self.is_between() {
+            return;
+        }
+        let (x, y, blank) = (self.cursor.x, self.cursor.y, self.blank());
+        let end = if self.modes.has_margins { self.right + 1 } else { self.columns };
+        let count = count.min(end - x);
+        let row = self.row_mut(y);
+        break_pairs(row, x, x + count);
+        break_pairs(row, end, end);
+        row.cells[x..end].rotate_left(count);
+        row.cells[end - count..end].fill(blank);
+        row.wraps = false;
+        self.cursor.is_past_end = false;
+    }
+
+    /// Erases part of one row, up to but without `to`.
+    pub fn erase(&mut self, y: usize, from: usize, to: usize) {
+        let blank = self.blank();
+        let to = to.min(self.columns);
+        if from >= to {
+            return;
+        }
+        let is_end = to == self.columns;
+        let row = self.row_mut(y);
+        break_pairs(row, from, to);
+        row.cells[from..to].fill(blank);
+        if is_end {
+            row.wraps = false;
+        }
+        self.cursor.is_past_end = false;
+    }
+
+    pub fn erase_cells(&mut self, count: usize) {
+        self.erase(self.cursor.y, self.cursor.x, self.cursor.x.saturating_add(count));
+    }
+
+    pub fn erase_line(&mut self, how: u32) {
+        let (x, y) = (self.cursor.x, self.cursor.y);
+        match how {
+            0 => self.erase(y, x, self.columns),
+            1 => self.erase(y, 0, x + 1),
+            2 => self.erase(y, 0, self.columns),
+            _ => {}
+        }
+    }
+
+    pub fn erase_screen(&mut self, how: u32) {
+        let y = self.cursor.y;
+        match how {
+            0 => {
+                self.erase_line(0);
+                self.clear_rows(y + 1, self.rows);
+            }
+            1 => {
+                self.clear_rows(0, y);
+                self.erase_line(1);
+            }
+            2 => self.clear_rows(0, self.rows),
+            3 => self.clear_scrollback(),
+            _ => {}
+        }
+        self.cursor.is_past_end = false;
+    }
+
+    fn clear_rows(&mut self, from: usize, to: usize) {
+        let blank = Rc::new(Row::new(self.columns, self.blank()));
+        let first = self.first();
+        for y in from..to {
+            self.lines_mut()[first + y] = blank.clone();
+        }
+    }
+
+    /// Sequences that work on a rectangle, whose edges are numbers from 1, or 0 for the screen's: top, left, bottom, right.
+    pub fn rectangle(&self, edges: [usize; 4]) -> Option<(usize, usize, usize, usize)> {
+        let (top, left) = if self.cursor.is_origin { (self.top, if self.modes.has_margins { self.left } else { 0 }) } else { (0, 0) };
+        let or = |value: usize, usual: usize| if value == 0 { usual } else { value };
+        let (y, x) = (or(edges[0], 1) - 1 + top, or(edges[1], 1) - 1 + left);
+        let to_y = (or(edges[2], self.rows).saturating_add(top)).min(self.rows);
+        let to_x = (or(edges[3], self.columns).saturating_add(left)).min(self.columns);
+        if y < to_y && x < to_x { Some((x, y, to_x, to_y)) } else { None }
+    }
+
+    /// Changes each cell of a rectangle.
+    pub fn change(&mut self, edges: [usize; 4], mut change: impl FnMut(&mut Cell)) {
+        if let Some((x, y, to_x, to_y)) = self.rectangle(edges) {
+            for y in y..to_y {
+                let row = self.row_mut(y);
+                break_pairs(row, x, to_x);
+                row.cells[x..to_x].iter_mut().for_each(&mut change);
+            }
+        }
+    }
+
+    /// Changes the cells from one place to another, line by line.
+    pub fn change_stream(&mut self, edges: [usize; 4], mut change: impl FnMut(&mut Cell)) {
+        if let Some((x, y, to_x, to_y)) = self.rectangle(edges) {
+            for at in y..to_y {
+                let columns = self.columns;
+                let (from, to) = (if at == y { x } else { 0 }, if at + 1 == to_y { to_x } else { columns });
+                self.row_mut(at).cells[from..to].iter_mut().for_each(&mut change);
+            }
+        }
+    }
+
+    pub fn copy_rectangle(&mut self, edges: [usize; 4], to_top: usize, to_left: usize) {
+        let Some((x, y, to_x, to_y)) = self.rectangle(edges) else {
+            return;
+        };
+        let parts: Vec<Vec<Cell>> = (y..to_y).map(|y| self.row(y).cells[x..to_x].to_vec()).collect();
+        let (left, top) = (to_left.max(1) - 1, to_top.max(1) - 1);
+        for (at, part) in parts.iter().enumerate() {
+            let count = part.len().min(self.columns.saturating_sub(left));
+            if top + at < self.rows && count > 0 {
+                let row = self.row_mut(top + at);
+                break_pairs(row, left, left + count);
+                row.cells[left..left + count].copy_from_slice(&part[..count]);
+            }
+        }
+    }
+
+    /// The sum of a rectangle's letters, as a VT420 has it.
+    pub fn checksum(&self, edges: [usize; 4]) -> u16 {
+        let mut sum = 0u32;
+        if let Some((x, y, to_x, to_y)) = self.rectangle(edges) {
+            for y in y..to_y {
+                for cell in self.row(y).cells[x..to_x].iter() {
+                    sum = sum.wrapping_add(cell.letter as u32);
+                }
+            }
+        }
+        (sum as u16).wrapping_neg()
+    }
+
+    /// Erases cells of a line that aren't guarded.
+    pub fn erase_open(&mut self, y: usize, from: usize, to: usize) {
+        let blank = self.blank();
+        let to = to.min(self.columns);
+        if from < to {
+            let row = self.row_mut(y);
+            row.cells[from..to].iter_mut().filter(|it| it.flags & GUARDED == 0).for_each(|it| *it = blank);
+        }
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        while self.main.len() > self.rows {
+            self.main.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    /// Keeps only the line that is being typed, as ⌘K does.
+    pub fn clear_buffer(&mut self) {
+        if self.is_other {
+            return;
+        }
+        // A prompt may have more than one line.
+        let y = self.cursor.y;
+        let from = (0..=y).rev().find(|it| self.row(*it).mark & PROMPT != 0).unwrap_or(y);
+        self.clear_scrollback();
+        for _ in 0..from {
+            self.main.pop_front();
+            self.main.push_back(Rc::new(Row::new(self.columns, EMPTY)));
+            self.dropped += 1;
+        }
+        self.cursor.y -= from;
+    }
+
+    /// DECALN: a screen full of E, for testing.
+    pub fn fill(&mut self) {
+        let row = Rc::new(Row::new(self.columns, Cell { letter: 'E', ..EMPTY }));
+        let first = self.first();
+        for y in 0..self.rows {
+            self.lines_mut()[first + y] = row.clone();
+        }
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.go(0, 0);
+    }
+
+    pub fn reset(&mut self) {
+        self.show_other(false);
+        self.clear_rows(0, self.rows);
+        self.cursor = START;
+        self.saved = [START, START];
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        (self.left, self.right) = (0, self.columns - 1);
+        self.stops = (0..self.columns).map(|column| column % 8 == 0).collect();
+        self.modes = MODES;
+        self.keyboard = [Vec::new(), Vec::new()];
+        self.store.clear();
+        self.events.push(Event::Reset);
+    }
+
+    pub fn soft_reset(&mut self) {
+        let modes = self.modes;
+        self.modes = MODES;
+        self.modes.mouse = modes.mouse;
+        self.modes.sgr_mouse = modes.sgr_mouse;
+        self.modes.bracketed = modes.bracketed;
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.cursor.pen = EMPTY;
+        self.cursor.is_origin = false;
+        self.cursor.drawing = [false, false];
+        self.cursor.set = 0;
+    }
+
+    pub fn show_other(&mut self, on: bool) {
+        if on == self.is_other || on && !self.has_other {
+            return;
+        }
+        self.is_other = on;
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        if on {
+            self.clear_rows(0, self.rows);
+        }
+    }
+
+    // ---- Size ----
+
+    /// Lines that wrapped are joined and wrapped again at the new width, and the cursor stays on its letter.
+    pub fn resize(&mut self, columns: usize, rows: usize) {
+        let (columns, rows) = (columns.max(2), rows.max(1));
+        if (columns, rows) == (self.columns, self.rows) {
+            return;
+        }
+        let at_main = if self.is_other { self.saved[0] } else { self.cursor };
+        let mut at = self.main.len() - self.rows + at_main.y;
+        let mut x = at_main.x + at_main.is_past_end as usize;
+        // Empty rows under the cursor aren't text.
+        while self.main.len() > at + 1 && self.main.back().map_or(false, |row| row.used() == 0 && row.mark == 0) {
+            self.main.pop_back();
+        }
+        if columns != self.columns {
+            (at, x) = self.wrap_again(columns, at, x);
+        }
+        while self.main.len() < rows {
+            self.main.push_back(Rc::new(Row::new(columns, EMPTY)));
+        }
+
+        for row in self.other.iter_mut() {
+            Rc::make_mut(row).cells.resize(columns, EMPTY);
+        }
+        while self.other.len() > rows {
+            // Full screen programs draw again, so it matters little which rows go.
+            self.other.pop_back();
+        }
+        while self.other.len() < rows {
+            self.other.push_back(Rc::new(Row::new(columns, EMPTY)));
+        }
+
+        let old = self.columns;
+        self.stops.resize(columns, false);
+        for column in old..columns {
+            self.stops[column] = column % 8 == 0;
+        }
+        self.columns = columns;
+        self.rows = rows;
+        self.top = 0;
+        self.bottom = rows - 1;
+        (self.left, self.right) = (0, columns - 1);
+        let first = self.main.len() - rows;
+        let place = |cursor: &mut Cursor| {
+            cursor.is_past_end = x >= columns;
+            cursor.x = x.min(columns - 1);
+            cursor.y = at.saturating_sub(first).min(rows - 1);
+        };
+        if self.is_other {
+            place(&mut self.saved[0]);
+            self.cursor.x = self.cursor.x.min(columns - 1);
+            self.cursor.y = self.cursor.y.min(rows - 1);
+        } else {
+            place(&mut self.cursor);
+        }
+        self.trim();
+    }
+
+    /// `at` and `x` are the cursor's line and column. Returns where they are now.
+    fn wrap_again(&mut self, columns: usize, at: usize, x: usize) -> (usize, usize) {
+        let old: Vec<Rc<Row>> = self.main.drain(..).collect();
+        let mut place = (0, 0);
+        let mut start = 0;
+        while start < old.len() {
+            let mut end = start;
+            while old[end].wraps && end + 1 < old.len() {
+                end += 1;
+            }
+            let mut cells: Vec<Cell> = Vec::new();
+            let mut tags: Vec<Tag> = Vec::new();
+            let mut cursor = None;
+            for index in start..=end {
+                if index == at {
+                    cursor = Some(cells.len() + x);
+                }
+                let row = &old[index];
+                tags.extend(row.tags.iter().map(|it| Tag { column: cells.len() + it.column, ..*it }));
+                let mut used = if index == end { row.used() } else { row.cells.len() };
+                // The cell that was left empty, since a wide letter didn't fit there, isn't part of the text.
+                if index < end && row.cells[used - 1] == EMPTY && old[index + 1].cells[0].flags & WIDE != 0 {
+                    used -= 1;
+                }
+                cells.extend_from_slice(&row.cells[..used]);
+            }
+            let mut from = 0;
+            let mut is_first = true;
+            loop {
+                let mut to = (from + columns).min(cells.len());
+                if to < cells.len() && cells[to].flags & TAIL != 0 && to > from + 1 {
+                    to -= 1;
+                }
+                let mut row = Row::new(columns, EMPTY);
+                row.cells[..to - from].copy_from_slice(&cells[from..to]);
+                (row.time, row.size) = (old[start].time, old[start].size);
+                if is_first {
+                    row.mark = old[start].mark;
+                    row.status = old[start].status;
+                    is_first = false;
+                }
+                let is_last = to >= cells.len();
+                let is_here = |it: &&Tag| it.column >= from && (it.column < to || is_last);
+                row.tags = tags.iter().filter(is_here).map(|it| Tag { column: (it.column - from).min(columns), ..*it }).collect();
+                row.wraps = !is_last;
+                if let Some(it) = cursor {
+                    if it >= from && (it < to || is_last) {
+                        place = (self.main.len(), (it - from).min(columns));
+                    }
+                }
+                self.main.push_back(Rc::new(row));
+                if is_last {
+                    break;
+                }
+                from = to;
+            }
+            start = end + 1;
+        }
+        place
+    }
+
+    // ---- What the shell tells us ----
+
+    pub fn mark(&mut self, bit: u8) {
+        let y = self.cursor.y;
+        let row = self.row_mut(y);
+        row.mark |= bit;
+        if bit == PROMPT {
+            row.status = UNKNOWN;
+        }
+    }
+
+    /// Remembers something, and returns its number.
+    pub fn note(&mut self, note: Note) -> u32 {
+        self.last_note += 1;
+        self.notes.insert(self.last_note, note);
+        if self.last_note % 256 == 0 {
+            self.forget_notes();
+        }
+        self.last_note
+    }
+
+    /// What was about lines that are gone.
+    fn forget_notes(&mut self) {
+        let used: std::collections::BTreeSet<u32> = self.main.iter().chain(self.other.iter()).flat_map(|row| row.tags.iter().map(|it| it.id)).collect();
+        let (last, command) = (self.last_note, self.command);
+        self.notes.retain(|id, _| used.contains(id) || *id == last || Some(*id) == command);
+    }
+
+    /// Notes something at a place. Lines of full screen programs don't stay, so nothing is kept about them.
+    pub fn tag(&mut self, line: u64, column: usize, length: usize, note: Note) -> u32 {
+        let id = self.note(note);
+        if let Some(row) = line.checked_sub(self.dropped).and_then(|at| self.lines_mut().get_mut(at as usize)) {
+            Rc::make_mut(row).tags.push(Tag { id, column, length });
+        }
+        id
+    }
+
+    /// Where the thing with a number is: its line, and its tag.
+    pub fn find_tag(&self, id: u32) -> Option<(u64, Tag)> {
+        let found = |(at, row): (usize, &Rc<Row>)| row.tags.iter().find(|it| it.id == id).map(|it| (self.dropped + at as u64, *it));
+        self.lines().iter().enumerate().rev().find_map(found)
+    }
+
+    pub fn untag(&mut self, id: u32) {
+        self.notes.remove(&id);
+        if let Some((line, _)) = self.find_tag(id) {
+            let at = (line - self.dropped) as usize;
+            Rc::make_mut(&mut self.lines_mut()[at]).tags.retain(|it| it.id != id);
+        }
+    }
+
+    /// Lets a line be drawn again, since something about it changed.
+    pub fn touch(&mut self, line: u64) {
+        if let Some(row) = line.checked_sub(self.dropped).and_then(|at| self.lines_mut().get_mut(at as usize)) {
+            *row = Rc::new((**row).clone());
+        }
+    }
+
+    /// A prompt starts. It gets a command, whose text comes later.
+    pub fn prompt(&mut self) {
+        let y = self.cursor.y;
+        // Some shells draw their prompt again and again at one place.
+        let old = self.row(y).tags.iter().find(|it| matches!(self.notes.get(&it.id), Some(Note::Command(it)) if it.ended == 0.0)).map(|it| it.id);
+        self.mark(PROMPT);
+        if self.is_other {
+            return;
+        }
+        let id = match old {
+            Some(id) => id,
+            None => {
+                let line = self.cursor_line();
+                self.tag(line, 0, 0, Note::Command(Command::default()))
+            }
+        };
+        self.command = Some(id);
+        self.events.push(Event::Prompt);
+    }
+
+    pub fn command_mut(&mut self, id: u32) -> Option<&mut Command> {
+        match self.notes.get_mut(&id) {
+            Some(Note::Command(command)) => Some(command),
+            _ => None,
+        }
+    }
+
+    /// The text from where the user started to type up to the cursor.
+    pub fn typed(&self) -> String {
+        let Some((line, column)) = self.typed_from else {
+            return String::new();
+        };
+        let (last, x) = (self.cursor_line(), self.cursor.x);
+        let mut text = String::new();
+        for at in line..=last {
+            let Some(row) = self.line(at) else {
+                continue;
+            };
+            let from = if at == line { column } else { 0 };
+            let to = if at == last { x } else { row.used() };
+            for cell in row.cells[from.min(to)..to.min(row.cells.len())].iter().filter(|it| it.flags & (TAIL | IMAGE) == 0) {
+                text.push(cell.letter);
+            }
+            if at < last && !row.wraps {
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    /// The typed command runs from now on. Its text is what the shell said, or else what stands on the screen.
+    pub fn start_command(&mut self) {
+        let (text, clock) = (self.typed(), self.clock as f64);
+        self.typed_from = None;
+        if let Some(command) = self.command.and_then(|id| self.command_mut(id)) {
+            if command.text.is_empty() {
+                command.text = String::from(text.trim());
+            }
+            command.started = clock;
+        }
+    }
+
+    /// The lines of a block that a program has marked: its first, and the one after its last.
+    pub fn block(&self, name: &str) -> Option<(u64, u64)> {
+        let find = |wanted: bool| {
+            let is_it = |it: &Tag| matches!(self.notes.get(&it.id), Some(Note::Block { name: own, is_start }) if own == name && *is_start == wanted);
+            self.lines().iter().enumerate().rev().find(|(_, row)| row.tags.iter().any(|it| is_it(it))).map(|(at, _)| self.dropped + at as u64)
+        };
+        let (from, to) = (find(true)?, find(false).unwrap_or(self.cursor_line()));
+        Some((from, to.max(from + 1)))
+    }
+
+    pub fn fold_block(&mut self, name: &str, folds: bool) {
+        if folds {
+            if let Some((from, to)) = self.block(name) {
+                self.fold(from, to);
+            }
+            return;
+        }
+        // The line that stands for it has the block's marks too.
+        let is_it = |it: &Tag| matches!(self.notes.get(&it.id), Some(Note::Block { name: own, .. }) if own == name);
+        let line = self.lines().iter().position(|row| row.tags.iter().any(is_it)).map(|at| self.dropped + at as u64);
+        if let Some(id) = line.and_then(|line| self.fold_at(line)) {
+            self.unfold(id);
+        }
+    }
+
+    pub fn turn_buttons_off(&mut self) {
+        for note in self.notes.values_mut() {
+            if let Note::Button { code, is_off, .. } = note {
+                *is_off = *is_off || *code > 0;
+            }
+        }
+        let lines: Vec<u64> = (0..self.lines().len()).filter(|at| !self.lines()[*at].tags.is_empty()).map(|at| self.dropped + at as u64).collect();
+        lines.into_iter().for_each(|it| self.touch(it));
+    }
+
+    /// ESC # 3 to 6. Lines with wide letters have half as many.
+    pub fn set_line_size(&mut self, size: u8) {
+        let (y, columns) = (self.cursor.y, self.columns);
+        self.row_mut(y).size = size;
+        if size != 0 {
+            self.cursor.x = self.cursor.x.min((columns / 2).max(1) - 1);
+        }
+    }
+
+    pub fn tell_size(&mut self) {
+        let (wide, tall) = self.cell;
+        let answer = format!("\x1b[48;{};{};{};{}t", self.rows, self.columns, self.rows * tall, self.columns * wide);
+        self.replies.extend_from_slice(answer.as_bytes());
+    }
+
+    pub fn main_lines(&self) -> &Lines {
+        &self.main
+    }
+
+    /// Puts older lines above the screen, with what was noted about them. The cursor's line stays below them.
+    /// What a program has turned on, as the codes that do so, for a session that goes on in another app.
+    pub fn modes_text(&self) -> String {
+        let it = &self.modes;
+        let mouse = match it.mouse {
+            Mouse::Off => "",
+            Mouse::Clicks => "1000",
+            Mouse::Drags => "1002",
+            Mouse::Everything => "1003",
+        };
+        let all = [
+            (self.is_other, "1049"), (it.app_cursor, "1"), (it.focus, "1004"), (it.sgr_mouse, "1006"), (it.urxvt_mouse, "1015"),
+            (it.pixel_mouse, "1016"), (it.utf8_mouse, "1005"), (it.wheel_is_keys, "1007"), (it.bracketed, "2004"), (it.has_signs, "2027"),
+            (it.tells_look, "2031"), (it.tells_size, "2048"), (!mouse.is_empty(), mouse),
+        ];
+        let mut text: String = all.iter().filter(|it| it.0).map(|it| format!("\x1b[?{}h", it.1)).collect();
+        if it.app_keypad {
+            text.push_str("\x1b=");
+        }
+        if !it.shows_cursor {
+            text.push_str("\x1b[?25l");
+        }
+        text + &format!("\x1b[{} q", it.cursor_shape)
+    }
+
+    pub fn put_before(&mut self, rows: Vec<Rc<Row>>, notes: Vec<(u32, Note)>) {
+        // Their numbers may be in use here.
+        let shift = self.last_note;
+        let highest = notes.iter().map(|it| it.0).max().unwrap_or(0);
+        for (id, note) in notes {
+            self.notes.insert(id + shift, note);
+        }
+        self.last_note += highest;
+        let used = self.cursor.y + 1;
+        let mut all: Vec<Rc<Row>> = rows;
+        if shift > 0 {
+            for row in all.iter_mut().filter(|it| !it.tags.is_empty()) {
+                Rc::make_mut(row).tags.iter_mut().for_each(|it| it.id += shift);
+            }
+        }
+        // Empty rows below the cursor make room first.
+        let mut empty = self.rows - used.min(self.rows);
+        while empty > 0 && !all.is_empty() && self.main.back().map_or(false, |it| it.used() == 0) {
+            self.main.pop_back();
+            empty -= 1;
+        }
+        let place = self.main.len().saturating_sub(used);
+        let count = all.len();
+        for (at, row) in all.into_iter().enumerate() {
+            self.main.insert(place + at, row);
+        }
+        while self.main.len() < self.rows {
+            self.main.push_back(Rc::new(Row::new(self.columns, EMPTY)));
+        }
+        self.cursor.y = (place + count + used - 1).saturating_sub(self.main.len() - self.rows).min(self.rows - 1);
+        self.trim();
+    }
+
+    /// Notes the status at the prompt that the command was typed at.
+    pub fn finish(&mut self, status: i32) {
+        if self.is_other {
+            return;
+        }
+        let from = self.first() + self.cursor.y;
+        // A command that has started has its output marked. Without that, this is only an empty line.
+        let mut has_run = false;
+        for at in (0..=from).rev() {
+            let mark = self.main[at].mark;
+            has_run = has_run || mark & OUTPUT != 0;
+            if mark & PROMPT != 0 {
+                if has_run {
+                    Rc::make_mut(&mut self.main[at]).status = status;
+                    let clock = self.clock as f64;
+                    let ids: Vec<u32> = self.main[at].tags.iter().map(|it| it.id).collect();
+                    for id in ids {
+                        if let Some(command) = self.command_mut(id) {
+                            command.status = Some(status);
+                            command.ended = clock;
+                        }
+                    }
+                    self.events.push(Event::Done(status));
+                }
+                return;
+            }
+        }
+    }
+
+    /// The number for cells with a link or with an underline of another colour.
+    pub fn extra(&mut self, extra: Extra) -> u16 {
+        if extra == Extra::default() || extra.address.len() > 8192 {
+            return 0;
+        }
+        if let Some(index) = self.extras.iter().rposition(|it| *it == extra) {
+            return index as u16 + 1;
+        }
+        if self.extras.len() >= 65535 {
+            return 0;
+        }
+        self.extras.push(extra);
+        self.extras.len() as u16
+    }
+
+    pub fn extra_of(&self, cell: &Cell) -> Option<&Extra> {
+        self.extras.get((cell.link as usize).checked_sub(1)?)
+    }
+
+    // ---- Lines that change afterwards ----
+
+    /// Changes the cells between two places, line by line.
+    pub fn change_text(&mut self, from: (u64, usize), to: (u64, usize), mut change: impl FnMut(&mut Cell)) {
+        for line in from.0..=to.0 {
+            let Some(row) = line.checked_sub(self.dropped).and_then(|at| self.lines_mut().get_mut(at as usize)) else {
+                continue;
+            };
+            let row = Rc::make_mut(row);
+            let end = if line == to.0 { to.1.min(row.cells.len()) } else { row.cells.len() };
+            let start = if line == from.0 { from.1.min(end) } else { 0 };
+            row.cells[start..end].iter_mut().for_each(&mut change);
+        }
+    }
+
+    /// A trigger has found a prompt: its line, and where the user's part starts.
+    pub fn prompt_at(&mut self, line: u64, end: (u64, usize)) {
+        let Some(row) = line.checked_sub(self.dropped).and_then(|at| self.lines_mut().get_mut(at as usize)).filter(|it| it.mark & PROMPT == 0) else {
+            return;
+        };
+        Rc::make_mut(row).mark |= PROMPT;
+        self.command = Some(self.tag(line, 0, 0, Note::Command(Command::default())));
+        self.typed_from = Some(end);
+    }
+
+    /// Writes a whole line at the cursor, and goes to the next one.
+    pub fn put_row(&mut self, row: Rc<Row>) {
+        let at = self.first() + self.cursor.y;
+        self.lines_mut()[at] = row;
+        self.line_feed();
+        self.cursor.x = 0;
+    }
+
+    /// Puts other lines in the place of some. The cursor stays on its line.
+    pub fn splice(&mut self, from: u64, to: u64, new: Vec<Rc<Row>>) {
+        if self.is_other || from < self.dropped || to <= from || to > self.span().1 {
+            return;
+        }
+        let (from, to) = ((from - self.dropped) as usize, (to - self.dropped) as usize);
+        let cursor = self.first() + self.cursor.y;
+        let count = new.len();
+        let cursor = if cursor >= to { cursor - (to - from) + count } else { cursor.min(from + count.saturating_sub(1)) };
+        self.main.drain(from..to);
+        for (at, row) in new.into_iter().enumerate() {
+            self.main.insert(from + at, row);
+        }
+        while self.main.len() < self.rows {
+            self.main.push_back(Rc::new(Row::new(self.columns, EMPTY)));
+        }
+        self.cursor.y = cursor.saturating_sub(self.first()).min(self.rows - 1);
+        self.trim();
+    }
+
+    /// Text as rows in this terminal's width.
+    pub fn rows_of(&self, text: &str, pen: Cell) -> Vec<Rc<Row>> {
+        let mut rows = Vec::new();
+        for line in text.split('\n') {
+            let mut row = Row::new(self.columns, EMPTY);
+            row.time = self.clock;
+            let mut x = 0;
+            for letter in line.chars().flat_map(|it| std::iter::repeat_n(if it == '\t' { ' ' } else { it }, if it == '\t' { 4 } else { 1 })) {
+                let width = width_of(letter);
+                if width == 0 {
+                    continue;
+                }
+                if x + width > self.columns {
+                    row.wraps = true;
+                    rows.push(Rc::new(std::mem::replace(&mut row, Row::new(self.columns, EMPTY))));
+                    row.time = self.clock;
+                    x = 0;
+                }
+                row.cells[x] = Cell { letter, flags: pen.flags | if width == 2 { WIDE } else { 0 }, ..pen };
+                if width == 2 {
+                    row.cells[x + 1] = Cell { flags: pen.flags | TAIL, ..pen };
+                }
+                x += width;
+            }
+            rows.push(Rc::new(row));
+        }
+        rows
+    }
+
+    /// Lets one line stand for some. Returns its number, or nothing if they can't be folded.
+    pub fn fold(&mut self, from: u64, to: u64) -> Option<u32> {
+        let (oldest, end) = self.span();
+        let to = to.min(end).min(self.cursor_line());
+        if self.is_other || from < oldest || to <= from + 1 {
+            return None;
+        }
+        let rows: Vec<Rc<Row>> = (from..to).filter_map(|it| self.line(it).cloned()).collect();
+        let mut row = (*rows[0]).clone();
+        row.wraps = false;
+        let label: Vec<char> = format!(" … {} lines", rows.len()).chars().collect();
+        let place = row.used().min(self.columns.saturating_sub(label.len()));
+        for (cell, letter) in row.cells[place..].iter_mut().zip(label.iter().copied().chain(std::iter::repeat(' '))) {
+            *cell = Cell { letter, flags: FAINT, ..EMPTY };
+        }
+        // Marks inside must still be found.
+        let tags: Vec<Tag> = rows.iter().skip(1).flat_map(|it| it.tags.iter()).map(|it| Tag { column: 0, length: 0, ..*it }).collect();
+        row.tags.extend(tags);
+        let id = self.note(Note::Fold(rows));
+        row.tags.push(Tag { id, column: 0, length: 0 });
+        self.splice(from, to, vec![Rc::new(row)]);
+        Some(id)
+    }
+
+    /// Brings folded lines back.
+    pub fn unfold(&mut self, id: u32) -> bool {
+        let Some((line, _)) = self.find_tag(id) else {
+            return false;
+        };
+        let Some(Note::Fold(rows)) = self.notes.remove(&id) else {
+            return false;
+        };
+        let columns = self.columns;
+        let rows = if rows.iter().all(|it| it.cells.len() == columns) { rows } else { wrap_rows(&rows, columns) };
+        self.splice(line, line + 1, rows);
+        true
+    }
+
+    pub fn fold_at(&self, line: u64) -> Option<u32> {
+        self.line(line)?.tags.iter().map(|it| it.id).find(|id| matches!(self.notes.get(id), Some(Note::Fold(_))))
+    }
+
+    /// Puts an image at the cursor, and leaves the cursor after its last row's end, as iTerm2 does.
+    pub fn put_image(&mut self, mut image: Image) {
+        let (wide, tall) = (image.columns.min(self.columns - self.cursor.x), image.rows);
+        let number = self.images.len() as u32;
+        if image.frames.len() > 1 {
+            image.next = milliseconds() + image.frames[0].0 as u64;
+            self.image_due = Some(self.image_due.map_or(image.next, |it| it.min(image.next)));
+        }
+        self.images.push(Rc::new(image));
+        let start = self.cursor.x;
+        for part in 0..tall {
+            let y = self.cursor.y;
+            let row = self.row_mut(y);
+            break_pairs(row, start, start + wide);
+            for column in 0..wide {
+                row.cells[start + column] = Cell { fg: number, bg: (part as u32) << 16 | column as u32, flags: IMAGE, ..EMPTY };
+            }
+            if part + 1 < tall {
+                self.line_feed();
+                self.cursor.x = start;
+            }
+        }
+        self.advance(wide);
+        self.forget_images();
+    }
+
+    /// Keeps the pixels of the newest images, up to 256 MB.
+    fn forget_images(&mut self) {
+        let mut room: usize = 64 << 20;
+        for image in self.images.iter_mut().rev() {
+            let size = image.pixels.len().max(image.frames.iter().map(|it| it.1.len()).sum());
+            if size > room {
+                room = 0;
+                *image = Rc::new(Image { columns: 1, rows: 1, ..Image::default() });
+            } else {
+                room -= size;
+            }
+        }
+    }
+
+    /// Moves on the images that move. Returns whether something looks different now.
+    pub fn move_images(&mut self) -> bool {
+        let now = milliseconds();
+        if self.image_due.map_or(true, |it| it > now) {
+            return false;
+        }
+        let mut due: Option<u64> = None;
+        let mut changed: Vec<u32> = Vec::new();
+        for (index, image) in self.images.iter_mut().enumerate().filter(|it| it.1.frames.len() > 1) {
+            if image.next == 0 {
+                continue;
+            }
+            if image.next <= now {
+                let own = Rc::make_mut(image);
+                own.frame += 1;
+                if own.frame >= own.frames.len() {
+                    own.played += 1;
+                    if own.loops > 0 && own.played >= own.loops {
+                        own.next = 0;
+                        own.frame = own.frames.len() - 1;
+                        continue;
+                    }
+                    own.frame = 0;
+                }
+                own.pixels = own.frames[own.frame].1.clone();
+                own.next = now + own.frames[own.frame].0.max(10) as u64;
+                changed.push(index as u32);
+            }
+            due = Some(due.map_or(image.next, |it| it.min(image.next)));
+        }
+        let (actions, next) = self.store.tick(now);
+        for action in actions {
+            changed.extend(self.graphics_action(action));
+        }
+        self.image_due = [due, next].into_iter().flatten().min();
+        self.touch_images(&changed)
+    }
+
+    /// Lets the rows that show these images be drawn again.
+    fn touch_images(&mut self, changed: &[u32]) -> bool {
+        let mut has_any = false;
+        if changed.is_empty() {
+            return false;
+        }
+        for row in self.lines_mut().iter_mut().rev().take(2000) {
+            if row.cells.iter().any(|it| it.flags & IMAGE != 0 && changed.contains(&it.fg) || it.letter == crate::kitty::PLACEHOLDER) {
+                *row = Rc::new((**row).clone());
+                has_any = true;
+            }
+        }
+        has_any
+    }
+
+    /// A command of kitty's protocol for pictures.
+    pub fn graphics(&mut self, body: &[u8]) {
+        for action in self.store.command(body, self.cell) {
+            self.graphics_action(action);
+        }
+        let (actions, next) = self.store.tick(milliseconds());
+        for action in actions {
+            self.graphics_action(action);
+        }
+        self.image_due = [self.image_due, next].into_iter().flatten().min();
+    }
+
+    /// Returns the image that looks different now.
+    fn graphics_action(&mut self, action: crate::kitty::Action) -> Option<u32> {
+        use crate::kitty::{Action, Area};
+        match action {
+            Action::Reply(text) => {
+                self.replies.extend_from_slice(text.as_bytes());
+                None
+            }
+            Action::Show(key, pixels) => {
+                let index = self.images.iter().rposition(|it| it.key == key)?;
+                Rc::make_mut(&mut self.images[index]).pixels = pixels;
+                Some(index as u32)
+            }
+            Action::Place(it) => {
+                self.take_images_away(&[it.key]);
+                let image = Image {
+                    width: it.width,
+                    height: it.height,
+                    pixels: it.pixels,
+                    columns: it.columns.max(1),
+                    rows: it.rows.max(1),
+                    x: it.x,
+                    y: it.y,
+                    key: it.key,
+                    z: it.z,
+                    names: (it.image, it.placement),
+                    is_virtual: it.is_virtual,
+                    ..Image::default()
+                };
+                if it.is_virtual {
+                    self.images.push(Rc::new(image));
+                    return Some(self.images.len() as u32 - 1);
+                }
+                let (cursor, line) = (self.cursor, self.cursor_line());
+                if let Some((column, row)) = it.parent.and_then(|(key, right, down)| self.place_of_image(key).map(|(line, column)| (column as i64 + right as i64, line as i64 + down as i64))) {
+                    // Beside another one, if that is on the screen.
+                    let y = row - (self.dropped + self.first() as u64) as i64;
+                    if column < 0 || y < 0 || column >= self.columns as i64 || y >= self.rows as i64 {
+                        return None;
+                    }
+                    (self.cursor.x, self.cursor.y, self.cursor.is_past_end) = (column as usize, y as usize, false);
+                }
+                self.put_image(image);
+                if !it.moves_cursor || it.parent.is_some() {
+                    // The screen may have scrolled for the image, and the cursor stays on its line.
+                    self.cursor = cursor;
+                    self.cursor.y = (line.saturating_sub(self.dropped + self.first() as u64) as usize).min(self.rows - 1);
+                }
+                None
+            }
+            Action::Delete(area, frees) => {
+                let keys = match area {
+                    Area::Keys(keys) => keys,
+                    area => {
+                        let (cursor_x, cursor_y) = (self.cursor.x, self.cursor.y);
+                        let mut found = Vec::new();
+                        for y in 0..self.rows {
+                            for (x, cell) in self.row(y).cells.iter().enumerate().filter(|it| it.1.flags & IMAGE != 0) {
+                                let Some(image) = self.images.get(cell.fg as usize).filter(|it| it.key != 0) else {
+                                    continue;
+                                };
+                                let is_it = match &area {
+                                    Area::Visible => true,
+                                    Area::Cursor => (x, y) == (cursor_x, cursor_y),
+                                    Area::Cell(column, row, z) => (x, y) == (*column, *row) && z.map_or(true, |it| it == image.z),
+                                    Area::Column(column) => x == *column,
+                                    Area::Row(row) => y == *row,
+                                    Area::Keys(_) => false,
+                                };
+                                if is_it && !found.contains(&image.key) {
+                                    found.push(image.key);
+                                }
+                            }
+                        }
+                        let more = self.store.gone(&found, frees);
+                        found.into_iter().chain(more).collect()
+                    }
+                };
+                self.take_images_away(&keys);
+                None
+            }
+        }
+    }
+
+    fn place_of_image(&self, key: u64) -> Option<(u64, usize)> {
+        let index = self.images.iter().rposition(|it| it.key == key)? as u32;
+        let first = |row: &Rc<Row>| row.cells.iter().position(|it| it.flags & IMAGE != 0 && it.fg == index);
+        self.lines().iter().enumerate().find_map(|(at, row)| Some((self.dropped + at as u64, first(row)?)))
+    }
+
+    /// Erases images from all lines.
+    fn take_images_away(&mut self, keys: &[u64]) {
+        let gone: Vec<u32> = self.images.iter().enumerate().filter(|it| it.1.key != 0 && keys.contains(&it.1.key)).map(|it| it.0 as u32).collect();
+        if gone.is_empty() {
+            return;
+        }
+        for row in self.lines_mut().iter_mut() {
+            if row.cells.iter().any(|it| it.flags & IMAGE != 0 && gone.contains(&it.fg)) {
+                Rc::make_mut(row).cells.iter_mut().filter(|it| it.flags & IMAGE != 0 && gone.contains(&it.fg)).for_each(|it| *it = EMPTY);
+            }
+        }
+        for index in gone {
+            self.images[index as usize] = Rc::new(Image { columns: 1, rows: 1, ..Image::default() });
+        }
+    }
+
+    pub fn sixel(&mut self, numbers: &[u32], data: &[u8], back: u32) {
+        let Some((width, height, pixels)) = crate::sixel::decode(numbers, data, back) else {
+            return;
+        };
+        let (wide, tall) = (self.cell.0.max(1), self.cell.1.max(1));
+        let start = self.cursor.x;
+        self.put_image(Image { width, height, pixels: Rc::new(pixels), columns: width.div_ceil(wide).max(1), rows: height.div_ceil(tall).max(1).min(2000), ..Image::default() });
+        // Text goes on below, in the column where the picture started.
+        self.line_feed();
+        self.cursor.x = start;
+    }
+}
+
+/// Lines at another width.
+pub fn wrap_rows(rows: &[Rc<Row>], columns: usize) -> Vec<Rc<Row>> {
+    let mut screen = Screen::new(columns, 1, usize::MAX / 2);
+    screen.main = rows.iter().cloned().collect();
+    screen.columns = rows.first().map_or(columns, |it| it.cells.len());
+    screen.wrap_again(columns, 0, 0);
+    screen.main.into_iter().collect()
+}
+
+/// Half of a wide letter can't stay when the other half is written over. This looks at both ends of a range.
+fn break_pairs(row: &mut Row, from: usize, to: usize) {
+    if from < row.cells.len() && from > 0 && row.cells[from].flags & TAIL != 0 {
+        let bg = row.cells[from - 1].bg;
+        row.cells[from - 1] = Cell { bg, ..EMPTY };
+        row.cells[from] = Cell { bg, ..EMPTY };
+    }
+    if to < row.cells.len() && to > 0 && row.cells[to].flags & TAIL != 0 {
+        let bg = row.cells[to].bg;
+        row.cells[to] = Cell { bg, ..EMPTY };
+    }
+}
+
+fn line_drawing(letter: char) -> char {
+    const SET: [char; 31] = [
+        '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─', '⎼', '⎽', '├', '┤',
+        '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+    ];
+    match letter {
+        '`'..='~' => SET[letter as usize - '`' as usize],
+        _ => letter,
+    }
+}
+
+/// How many cells a letter takes: none for accents, and two for East Asian letters and emoji.
+pub fn width_of(letter: char) -> usize {
+    let code = letter as u32;
+    if code < 0x300 {
+        return if code == 0xad { 0 } else { 1 };
+    }
+    if within(&NARROWEST, code) {
+        return 0;
+    }
+    if code >= 0x1100 && within(&WIDEST, code) { 2 } else { 1 }
+}
+
+/// Emoji that have colour without being asked for it.
+pub fn is_emoji(letter: char) -> bool {
+    let code = letter as u32;
+    (0x231a..0x3000).contains(&code) && within(&WIDEST, code) && !(0x2e80..0x3000).contains(&code)
+        || (0x1f000..0x20000).contains(&code) && within(&WIDEST, code)
+}
+
+fn within(ranges: &[(u32, u32)], code: u32) -> bool {
+    let (mut low, mut high) = (0, ranges.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        if code < ranges[middle].0 {
+            high = middle;
+        } else if code > ranges[middle].1 {
+            low = middle + 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+// The next two tables are written by tools/widths.py from Unicode's data.
+include!("widths.rt");

@@ -1,0 +1,184 @@
+//! Commands that run beside the app, and what to do with what they print.
+
+use crate::app::{App, Request};
+use crate::json::Json;
+use crate::pty::{Pipe, Read, status_of};
+
+/// What an errand is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Task {
+    /// The state of the folder's repository.
+    Git(String),
+    /// Its output goes to the console, below this line.
+    Log(String),
+    /// A text for a panel: the panel's number, and the field.
+    Board(u64, String),
+    Passwords(u64, String),
+    /// A file that goes to or comes from another computer: the session, and what to say.
+    Copy(u64, String, String),
+    /// A script of the user.
+    Script(String),
+    /// An answer of a language model, piece by piece: the chat's number.
+    Chat(u64),
+    /// Runs a helper that must stay until we are gone.
+    Keep,
+}
+
+pub struct Errand {
+    pub task: Task,
+    pub pipe: Pipe,
+    pub output: Vec<u8>,
+}
+
+impl App {
+    pub fn run_errand(&mut self, line: &str, folder: &str, task: Task) -> bool {
+        self.run_errand_with(&[String::from("/bin/sh"), String::from("-c"), String::from(line)], folder, task, None, &[])
+    }
+
+    /// Starts a command. `input` is all that it reads, or nothing if it may read more later.
+    pub fn run_errand_with(&mut self, command: &[String], folder: &str, task: Task, input: Option<&[u8]>, more: &[(String, Option<String>)]) -> bool {
+        let has_errors = !matches!(task, Task::Git(_) | Task::Chat(_));
+        let mut environment = vec![(String::from("OPENTERM2_SOCKET"), Some(self.server.path.clone()))];
+        environment.extend(more.iter().cloned());
+        let Some(mut pipe) = Pipe::start(command, &environment, folder, has_errors) else {
+            return false;
+        };
+        if let Some(input) = input {
+            pipe.write(input);
+        }
+        if !pipe.is_waiting() && !matches!(task, Task::Script(_) | Task::Keep) {
+            pipe.end_input();
+        }
+        self.requests.push(Request::Watch(pipe.output, true));
+        self.errands.push(Errand { task, pipe, output: Vec::new() });
+        true
+    }
+
+    /// Reads from an errand or a coprocess, if the descriptor is one's. Returns whether it was.
+    pub fn errand_ready(&mut self, fd: i32) -> bool {
+        let coprocess = self.sessions.iter().find(|it| it.1.coprocess.as_ref().map(|it| it.output) == Some(fd)).map(|it| *it.0);
+        let mut room = [0u8; 65536];
+        if let Some(id) = coprocess {
+            let Some(session) = self.sessions.get_mut(&id) else {
+                return true;
+            };
+            let read = session.coprocess.as_ref().map_or(Read::End, |it| it.read(&mut room));
+            match read {
+                // What it prints is as if it was typed.
+                Read::Some(count) => session.send(&room[..count]),
+                Read::Later => {}
+                Read::End => self.stop_coprocess(id),
+            }
+            return true;
+        }
+        let Some(at) = self.errands.iter().position(|it| it.pipe.output == fd) else {
+            return false;
+        };
+        let mut is_done = false;
+        for _ in 0..32 {
+            match self.errands[at].pipe.read(&mut room) {
+                Read::Some(count) => {
+                    if self.errands[at].output.len() < 64 << 20 {
+                        self.errands[at].output.extend_from_slice(&room[..count]);
+                    }
+                }
+                Read::Later => break,
+                Read::End => {
+                    is_done = true;
+                    break;
+                }
+            }
+        }
+        match self.errands[at].task.clone() {
+            // These are used while they come.
+            Task::Chat(chat) => {
+                let text = String::from_utf8_lossy(&std::mem::take(&mut self.errands[at].output)).into_owned();
+                self.chat_output(chat, &text, is_done);
+            }
+            Task::Script(name) => {
+                let text = String::from_utf8_lossy(&std::mem::take(&mut self.errands[at].output)).into_owned();
+                for line in text.lines().filter(|it| !it.is_empty()) {
+                    self.scripts.say(&format!("{}: {}", name, line));
+                }
+                self.is_fresh = false;
+            }
+            _ => {}
+        }
+        if is_done {
+            let mut errand = self.errands.remove(at);
+            self.requests.push(Request::Watch(fd, false));
+            let status = status_of(errand.pipe.process);
+            errand.pipe.close();
+            if status.is_none() {
+                self.leaving.push(errand.pipe.process);
+            }
+            let text = String::from_utf8_lossy(&errand.output).into_owned();
+            self.errand_done(errand.task, &text, status);
+        }
+        true
+    }
+
+    fn errand_done(&mut self, task: Task, text: &str, status: Option<i32>) {
+        match task {
+            Task::Git(folder) => {
+                let now = self.now();
+                let mut git = crate::monitor::read_git(text);
+                git.looked = now;
+                if self.monitor.git.get(&folder).map_or(true, |it| crate::monitor::Git { looked: now, is_asked: false, ..it.clone() } != git) {
+                    self.windows.iter_mut().for_each(|it| it.is_bar_stale = true);
+                    (0..self.windows.len()).for_each(|it| self.redraw(it));
+                    self.git_changed(&folder, &git);
+                }
+                self.monitor.git.insert(folder, git);
+            }
+            Task::Log(line) => {
+                let end = status.map_or(String::new(), |it| if it == 0 { String::new() } else { format!(" (status {})", it) });
+                self.log_problem(&format!("$ {}{}", line, end));
+                text.lines().for_each(|it| self.scripts.say(&format!("  {}", it)));
+            }
+            Task::Board(id, field) => self.board_answer(id, &field, text, status.unwrap_or(0)),
+            Task::Passwords(id, step) => self.password_answer(id, &step, text, status.unwrap_or(1)),
+            Task::Copy(id, name, then) => {
+                let is_ok = status.unwrap_or(0) == 0;
+                if is_ok && !then.is_empty() {
+                    self.send_to(id, then.as_bytes());
+                }
+                let title = if is_ok { "Copied" } else { "Not copied" };
+                self.tell_anyway(id, title, &if is_ok { name } else { format!("{}: {}", name, text.lines().last().unwrap_or("")) });
+            }
+            Task::Script(name) => {
+                self.scripts.ended(&name);
+                self.is_fresh = false;
+            }
+            Task::Chat(_) | Task::Keep => {}
+        }
+    }
+
+    /// Asks git about a folder, unless that was just done.
+    pub fn look_at_git(&mut self, folder: &str, every: f64) {
+        let now = self.now();
+        let git = self.monitor.git.entry(String::from(folder)).or_default();
+        if git.is_asked || now - git.looked < every && git.looked > 0.0 {
+            return;
+        }
+        git.is_asked = true;
+        if !self.run_errand(crate::monitor::ASK_GIT, folder, Task::Git(String::from(folder))) {
+            self.monitor.git.insert(String::from(folder), crate::monitor::Git { looked: now, ..Default::default() });
+        }
+    }
+
+    /// The variables that programs beside a session get.
+    pub fn session_environment(&self, id: u64) -> Vec<(String, Option<String>)> {
+        let name = self.sessions.get(&id).map(|it| format!("{}:{}", it.term_id, it.uuid));
+        vec![
+            (String::from("ITERM_SESSION_ID"), name.clone()),
+            (String::from("TERM_SESSION_ID"), name),
+            (String::from("OPENTERM2_SOCKET"), Some(self.server.path.clone())),
+        ]
+    }
+
+    /// The answer of an errand as JSON, or nothing.
+    pub fn json_of(text: &str) -> Json {
+        Json::read(text.trim()).unwrap_or_default()
+    }
+}

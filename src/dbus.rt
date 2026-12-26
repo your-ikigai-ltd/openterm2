@@ -1,0 +1,565 @@
+//! A small D-Bus client: enough to call methods on other apps and read their answers and signals.
+//!
+//! It never waits for an answer. A call returns its serial number, and the answer comes later from `receive`.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Bool(bool),
+    /// Every whole number type, with its signature's letter.
+    Number(char, i64),
+    Real(f64),
+    /// A string, an object path or a signature, with its letter.
+    Text(char, String),
+    /// The signature is that of one element.
+    Array(String, Vec<Value>),
+    Struct(Vec<Value>),
+    /// One entry of a dictionary.
+    Entry(Box<Value>, Box<Value>),
+    Variant(Box<Value>),
+}
+
+impl Value {
+    pub fn text(text: &str) -> Value {
+        Value::Text('s', String::from(text))
+    }
+
+    /// What a variant holds, or the value itself.
+    pub fn inner(&self) -> &Value {
+        match self {
+            Value::Variant(inner) => inner.inner(),
+            _ => self,
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self.inner() {
+            Value::Text(_, text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_number(&self) -> Option<i64> {
+        match self.inner() {
+            Value::Number(_, number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.inner() {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The elements of an array or the fields of a struct.
+    pub fn items(&self) -> &[Value] {
+        match self.inner() {
+            Value::Array(_, items) => items,
+            Value::Struct(items) => items,
+            _ => &[],
+        }
+    }
+
+    /// Looks up a key in a dictionary whose keys are strings.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        for item in self.items().iter() {
+            if let Value::Entry(name, value) = item {
+                if name.as_text() == Some(key) {
+                    return Some(value.inner());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn signature(&self) -> String {
+        let mut to = String::new();
+        self.write_signature(&mut to);
+        to
+    }
+
+    fn write_signature(&self, to: &mut String) {
+        match self {
+            Value::Bool(_) => to.push('b'),
+            Value::Number(letter, _) => to.push(*letter),
+            Value::Real(_) => to.push('d'),
+            Value::Text(letter, _) => to.push(*letter),
+            Value::Array(element, _) => {
+                to.push('a');
+                to.push_str(element);
+            }
+            Value::Struct(fields) => {
+                to.push('(');
+                for field in fields.iter() {
+                    field.write_signature(to);
+                }
+                to.push(')');
+            }
+            Value::Entry(key, value) => {
+                to.push('{');
+                key.write_signature(to);
+                value.write_signature(to);
+                to.push('}');
+            }
+            Value::Variant(_) => to.push('v'),
+        }
+    }
+}
+
+fn align(to: &mut Vec<u8>, size: usize) {
+    while to.len() % size != 0 {
+        to.push(0);
+    }
+}
+
+fn alignment(letter: u8) -> usize {
+    match letter {
+        b'y' | b'g' | b'v' => 1,
+        b'n' | b'q' => 2,
+        b'x' | b't' | b'd' | b'(' | b'{' => 8,
+        _ => 4,
+    }
+}
+
+fn put_u32(to: &mut Vec<u8>, value: u32) {
+    align(to, 4);
+    to.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_value(to: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Bool(value) => put_u32(to, *value as u32),
+        Value::Number(letter, number) => {
+            let size = match letter {
+                'y' => 1,
+                'n' | 'q' => 2,
+                'x' | 't' => 8,
+                _ => 4,
+            };
+            align(to, size);
+            let bytes = number.to_le_bytes();
+            for index in 0..size {
+                to.push(bytes[index]);
+            }
+        }
+        Value::Real(number) => {
+            align(to, 8);
+            to.extend_from_slice(&number.to_le_bytes());
+        }
+        Value::Text(letter, text) => {
+            if *letter == 'g' {
+                to.push(text.len() as u8);
+            } else {
+                put_u32(to, text.len() as u32);
+            }
+            to.extend_from_slice(text.as_bytes());
+            to.push(0);
+        }
+        Value::Array(element, items) => {
+            put_u32(to, 0);
+            let length_at = to.len() - 4;
+            // The padding before the first element isn't part of the length, but is there even if there are none.
+            align(to, alignment(element.as_bytes().first().copied().unwrap_or(b'y')));
+            let start = to.len();
+            for item in items.iter() {
+                write_value(to, item);
+            }
+            let length = ((to.len() - start) as u32).to_le_bytes();
+            for index in 0..4 {
+                to[length_at + index] = length[index];
+            }
+        }
+        Value::Struct(fields) => {
+            align(to, 8);
+            for field in fields.iter() {
+                write_value(to, field);
+            }
+        }
+        Value::Entry(key, value) => {
+            align(to, 8);
+            write_value(to, key);
+            write_value(to, value);
+        }
+        Value::Variant(inner) => {
+            write_value(to, &Value::Text('g', inner.signature()));
+            write_value(to, inner);
+        }
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+    big: bool,
+    depth: u32,
+}
+
+impl<'a> Reader<'a> {
+    fn align(&mut self, size: usize) {
+        self.at = (self.at + size - 1) / size * size;
+    }
+
+    fn unsigned(&mut self, size: usize) -> Option<u64> {
+        self.align(size);
+        let bytes = self.data.get(self.at..self.at + size)?;
+        let mut value = 0u64;
+        for index in 0..size {
+            let byte = bytes[if self.big { index } else { size - 1 - index }];
+            value = value << 8 | byte as u64;
+        }
+        self.at += size;
+        Some(value)
+    }
+
+    fn text(&mut self, length: usize) -> Option<String> {
+        let end = self.at.checked_add(length)?;
+        let bytes = self.data.get(self.at..end)?;
+        self.at = end + 1;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Reads one value of the type at the start of `signature`, and returns how long that type is.
+    fn value(&mut self, signature: &[u8]) -> Option<(Value, usize)> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return None;
+        }
+        let read = self.one(signature);
+        self.depth -= 1;
+        read
+    }
+
+    fn one(&mut self, signature: &[u8]) -> Option<(Value, usize)> {
+        let letter = *signature.first()?;
+        let value = match letter {
+            b'y' => Value::Number('y', self.unsigned(1)? as i64),
+            b'b' => Value::Bool(self.unsigned(4)? != 0),
+            b'n' => Value::Number('n', self.unsigned(2)? as u16 as i16 as i64),
+            b'q' => Value::Number('q', self.unsigned(2)? as i64),
+            b'i' => Value::Number('i', self.unsigned(4)? as u32 as i32 as i64),
+            b'u' => Value::Number('u', self.unsigned(4)? as i64),
+            b'h' => Value::Number('h', self.unsigned(4)? as i64),
+            b'x' => Value::Number('x', self.unsigned(8)? as i64),
+            b't' => Value::Number('t', self.unsigned(8)? as i64),
+            b'd' => Value::Real(f64::from_bits(self.unsigned(8)?)),
+            b's' | b'o' => {
+                let length = self.unsigned(4)? as usize;
+                Value::Text(letter as char, self.text(length)?)
+            }
+            b'g' => {
+                let length = self.unsigned(1)? as usize;
+                Value::Text('g', self.text(length)?)
+            }
+            b'v' => {
+                let length = self.unsigned(1)? as usize;
+                let inner = self.text(length)?;
+                Value::Variant(Box::new(self.value(inner.as_bytes())?.0))
+            }
+            b'a' => {
+                let element = &signature[1..];
+                let length = self.unsigned(4)? as usize;
+                self.align(alignment(*element.first()?));
+                let end = self.at.checked_add(length)?;
+                if end > self.data.len() {
+                    return None;
+                }
+                let size = type_length(element)?;
+                let mut items = Vec::new();
+                while self.at < end {
+                    items.push(self.value(element)?.0);
+                }
+                let element = String::from_utf8_lossy(&element[..size]).into_owned();
+                return Some((Value::Array(element, items), size + 1));
+            }
+            b'(' | b'{' => {
+                self.align(8);
+                let mut fields = Vec::new();
+                let mut at = 1;
+                while *signature.get(at)? != b')' && signature[at] != b'}' {
+                    let (field, size) = self.value(&signature[at..])?;
+                    fields.push(field);
+                    at += size;
+                }
+                if letter == b'(' {
+                    return Some((Value::Struct(fields), at + 1));
+                }
+                let value = fields.pop()?;
+                let key = fields.pop()?;
+                return Some((Value::Entry(Box::new(key), Box::new(value)), at + 1));
+            }
+            _ => return None,
+        };
+        Some((value, 1))
+    }
+}
+
+/// The length of the first complete type in a signature.
+fn type_length(signature: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while *signature.get(at)? == b'a' {
+        at += 1;
+    }
+    let mut depth = 0;
+    loop {
+        match *signature.get(at)? {
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+        if depth == 0 {
+            return Some(at);
+        }
+    }
+}
+
+pub struct Message {
+    /// 1 is a call, 2 an answer, 3 an error and 4 a signal.
+    pub kind: u8,
+    pub serial: u32,
+    pub wants_answer: bool,
+    /// The call that this answers.
+    pub answers: u32,
+    pub path: String,
+    pub interface: String,
+    pub member: String,
+    pub sender: String,
+    pub body: Vec<Value>,
+}
+
+pub struct Bus {
+    stream: UnixStream,
+    incoming: Vec<u8>,
+    serial: u32,
+}
+
+/// The largest message that D-Bus allows.
+const LARGEST: usize = 128 << 20;
+
+impl Bus {
+    /// Connects to the session bus. This is the one step that waits, and the bus is local.
+    pub fn connect(address: &str, user: u32) -> Option<Bus> {
+        let mut stream = None;
+        for each in address.split(';') {
+            let Some(options) = each.strip_prefix("unix:") else {
+                continue;
+            };
+            for option in options.split(',') {
+                if let Some(path) = option.strip_prefix("path=") {
+                    stream = UnixStream::connect(path).ok();
+                }
+            }
+            if stream.is_some() {
+                break;
+            }
+        }
+        let mut stream = stream?;
+
+        // The user's number, as the hexadecimal codes of its decimal digits.
+        let mut hello = String::from("\0AUTH EXTERNAL ");
+        for digit in format!("{}", user).bytes() {
+            hello.push_str(&format!("{:02x}", digit));
+        }
+        hello.push_str("\r\n");
+        stream.write_all(hello.as_bytes()).ok()?;
+        let mut answer = Vec::new();
+        let mut byte = [0u8; 1];
+        while !answer.ends_with(b"\r\n") {
+            if stream.read(&mut byte).ok()? == 0 || answer.len() > 512 {
+                return None;
+            }
+            answer.push(byte[0]);
+        }
+        if !answer.starts_with(b"OK ") {
+            return None;
+        }
+        stream.write_all(b"BEGIN\r\n").ok()?;
+
+        let mut bus = Bus { stream, incoming: Vec::new(), serial: 0 };
+        bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", &[]);
+        bus.stream.set_nonblocking(true).ok()?;
+        Some(bus)
+    }
+
+    pub fn stream(&self) -> &UnixStream {
+        &self.stream
+    }
+
+    /// Sends a call, and returns the serial number that its answer will carry.
+    pub fn call(&mut self, to: &str, path: &str, interface: &str, member: &str, arguments: &[Value]) -> u32 {
+        let fields = vec![
+            field(1, Value::Text('o', String::from(path))),
+            field(2, Value::text(interface)),
+            field(3, Value::text(member)),
+            field(6, Value::text(to)),
+        ];
+        self.send_message(1, fields, arguments)
+    }
+
+    /// Answers a call that an app made to us, with nothing in it, or with an error if we don't know the method.
+    pub fn answer(&mut self, call: &Message, is_known: bool) {
+        if !call.wants_answer {
+            return;
+        }
+        let mut fields = vec![field(5, Value::Number('u', call.serial as i64)), field(6, Value::text(&call.sender))];
+        if !is_known {
+            fields.push(field(4, Value::text("org.freedesktop.DBus.Error.UnknownMethod")));
+        }
+        self.send_message(if is_known { 2 } else { 3 }, fields, &[]);
+    }
+
+    /// Answers a call with values.
+    pub fn reply(&mut self, call: &Message, arguments: &[Value]) {
+        if call.wants_answer {
+            let fields = vec![field(5, Value::Number('u', call.serial as i64)), field(6, Value::text(&call.sender))];
+            self.send_message(2, fields, arguments);
+        }
+    }
+
+    pub fn signal(&mut self, path: &str, interface: &str, member: &str, arguments: &[Value]) {
+        let fields = vec![
+            field(1, Value::Text('o', String::from(path))),
+            field(2, Value::text(interface)),
+            field(3, Value::text(member)),
+        ];
+        self.send_message(4, fields, arguments);
+    }
+
+    /// Asks to be found by a name, instead of whoever has it now.
+    pub fn own(&mut self, name: &str) {
+        let to = "org.freedesktop.DBus";
+        // Others may take it over in turn, and we never wait in a queue for it.
+        self.call(to, "/org/freedesktop/DBus", to, "RequestName", &[Value::text(name), Value::Number('u', 7)]);
+    }
+
+    fn send_message(&mut self, kind: u8, mut fields: Vec<Value>, arguments: &[Value]) -> u32 {
+        self.serial += 1;
+        let mut body = Vec::new();
+        let mut signature = String::new();
+        for argument in arguments.iter() {
+            write_value(&mut body, argument);
+            argument.write_signature(&mut signature);
+        }
+        if !signature.is_empty() {
+            fields.push(field(8, Value::Text('g', signature)));
+        }
+        // An answer doesn't get an answer.
+        let mut message = vec![b'l', kind, (kind != 1) as u8, 1];
+        put_u32(&mut message, body.len() as u32);
+        put_u32(&mut message, self.serial);
+        write_value(&mut message, &Value::Array(String::from("(yv)"), fields));
+        align(&mut message, 8);
+        message.extend_from_slice(&body);
+        self.send(&message);
+        self.serial
+    }
+
+    fn send(&mut self, message: &[u8]) {
+        let mut sent = 0;
+        let mut tries = 0;
+        while sent < message.len() && tries < 1000 {
+            match self.stream.write(&message[sent..]) {
+                Ok(count) => sent += count,
+                // Our messages are tiny, so a full socket means that the bus is stuck.
+                Err(_) => tries += 1,
+            }
+        }
+    }
+
+    pub fn subscribe(&mut self, rule: &str) {
+        let to = "org.freedesktop.DBus";
+        self.call(to, "/org/freedesktop/DBus", to, "AddMatch", &[Value::text(rule)]);
+    }
+
+    /// Reads whatever has come, and returns the whole messages in it.
+    pub fn receive(&mut self) -> Vec<Message> {
+        let mut room = vec![0u8; 65536];
+        loop {
+            match self.stream.read(&mut room) {
+                Ok(0) => break,
+                Ok(count) => self.incoming.extend_from_slice(&room[..count]),
+                Err(_) => break,
+            }
+        }
+        let mut messages = Vec::new();
+        let mut done = 0;
+        while let Some(length) = message_length(&self.incoming[done..]) {
+            if length > LARGEST {
+                self.incoming.clear();
+                return messages;
+            }
+            if self.incoming.len() - done < length {
+                break;
+            }
+            if let Some(message) = parse(&self.incoming[done..done + length]) {
+                messages.push(message);
+            }
+            done += length;
+        }
+        self.incoming.drain(..done);
+        messages
+    }
+}
+
+/// One of the fields in a message's header.
+fn field(code: i64, value: Value) -> Value {
+    Value::Struct(vec![Value::Number('y', code), Value::Variant(Box::new(value))])
+}
+
+fn message_length(data: &[u8]) -> Option<usize> {
+    if data.len() < 16 {
+        return None;
+    }
+    let mut reader = Reader { data, at: 4, big: data[0] == b'B', depth: 0 };
+    let body = reader.unsigned(4)? as usize;
+    reader.at = 12;
+    let fields = reader.unsigned(4)? as usize;
+    Some((16 + fields + 7) / 8 * 8 + body)
+}
+
+fn parse(data: &[u8]) -> Option<Message> {
+    let mut reader = Reader { data, at: 4, big: data[0] == b'B', depth: 0 };
+    let length = reader.unsigned(4)? as usize;
+    let serial = reader.unsigned(4)? as u32;
+    let mut message = Message {
+        kind: data[1],
+        serial,
+        wants_answer: data[2] & 1 == 0,
+        answers: 0,
+        path: String::new(),
+        interface: String::new(),
+        member: String::new(),
+        sender: String::new(),
+        body: Vec::new(),
+    };
+    let mut signature = String::new();
+    let (fields, _) = reader.value(b"a(yv)")?;
+    for field in fields.items().iter() {
+        let parts = field.items();
+        let (code, value) = (parts.first()?.as_number()?, parts.get(1)?);
+        let text = String::from(value.as_text().unwrap_or(""));
+        match code {
+            1 => message.path = text,
+            2 => message.interface = text,
+            3 => message.member = text,
+            5 => message.answers = value.as_number()? as u32,
+            7 => message.sender = text,
+            8 => signature = text,
+            _ => {}
+        }
+    }
+    let start = data.len().checked_sub(length)?;
+    let mut reader = Reader { data: &data[start..], at: 0, big: data[0] == b'B', depth: 0 };
+    let letters = signature.as_bytes();
+    let mut at = 0;
+    while at < letters.len() {
+        let (value, size) = reader.value(&letters[at..])?;
+        message.body.push(value);
+        at += size;
+    }
+    Some(message)
+}

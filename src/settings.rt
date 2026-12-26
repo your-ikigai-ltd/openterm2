@@ -1,0 +1,873 @@
+//! The settings window, without its looks: what is on its pages, and what happens when something there changes. The pages
+//! are those of iTerm2, with what openTerm2 has of them. The programs in ui/ show them with their desktop's own controls.
+//!
+//! The description is a line for each thing, with tabs between its kind, name, value, whether it can be used, label, what
+//! else its kind needs, and an explanation. shim/openterm2.h has the kinds.
+
+use std::collections::BTreeMap;
+use std::process::Command;
+
+use crate::actions::{self, DEEDS, Deed};
+use crate::config::{self, Config, GLOBAL, PROFILE, Profile, Values};
+use crate::draw;
+use crate::json::{Json, map};
+use crate::ui::{Page, clean, unlines};
+
+/// What the window has to know about the program and its desktop.
+#[derive(Clone)]
+pub struct About {
+    /// The desktop lets apps have keys that work everywhere.
+    pub has_hotkeys: bool,
+    pub has_mac_keys: bool,
+    /// The desktop's own tabs, which have a look of their own.
+    pub has_own_tabs: bool,
+    /// The tabs can be in the title bar.
+    pub has_frames: bool,
+    pub is_dark: bool,
+    /// The desktop's font for terminals, and its size.
+    pub font: (String, f32),
+}
+
+/// What the program has to do after a change.
+#[derive(Debug, PartialEq)]
+pub enum Effect {
+    /// Write the settings, and use them.
+    Save(String),
+    Open(String),
+    SaveWindows(String),
+    RestoreWindows(String),
+    /// Open a panel of its own: "triggers", "rules", "status_bar" or "workgroups".
+    Show(&'static str),
+}
+
+/// What the window shows at the moment.
+#[derive(Default)]
+pub struct Editor {
+    profile: String,
+    arrangement: String,
+    /// Which colours are shown, if there are some for light and some for dark.
+    is_light: Option<bool>,
+    fonts: Vec<String>,
+    /// The page that the window should turn to, once.
+    page: String,
+    /// Which binding, action and snippet is chosen.
+    chosen: BTreeMap<String, String>,
+    /// The desktop can blur what is behind a window.
+    pub can_blur: bool,
+}
+
+/// What to answer when a program wants something.
+const ASK: &str = "ask=After asking|yes=Always|no=Never";
+
+/// The kind of a deed, and what it needs.
+fn describe_deed(page: &mut Page, prefix: &str, deed: &Deed) {
+    let kinds = DEEDS.iter().map(|it| format!("{}={}", it.0, it.1)).collect::<Vec<String>>().join("|");
+    page.add("choice", &format!("{}kind", prefix), &deed.what, true, "Does:", &kinds, "");
+    let name = format!("{}with", prefix);
+    if deed.what == "action" {
+        let all = actions::entries().map(|it| format!("{}={}", actions::id(it.action), it.label.replace(['|', '='], " "))).collect::<Vec<String>>().join("|");
+        page.add("choice", &name, &deed.with, true, "", &all, "");
+    } else if let Some(own) = DEEDS.iter().find(|it| it.0 == deed.what).filter(|it| !it.2.is_empty()) {
+        page.add("text", &name, &deed.with, true, "", own.2, "");
+    }
+}
+
+/// Numbers without zeros at their end.
+fn spell(number: f64) -> String {
+    let text = format!("{:.1}", number);
+    String::from(text.strip_suffix(".0").unwrap_or(&text))
+}
+
+fn spell_color(color: u32) -> String {
+    format!("#{:06x}", color & 0xffffff)
+}
+
+pub fn arrangement_names() -> Vec<String> {
+    let folder = std::fs::read_dir(format!("{}/arrangements", config::folder()));
+    let mut names: Vec<String> = folder.into_iter().flatten().flatten().filter_map(|it| it.file_name().into_string().ok()).collect();
+    names.retain(|it| !it.ends_with(".new"));
+    names.sort();
+    names
+}
+
+/// A name that no other has: "Default Copy", "Default Copy 2".
+fn new_name(config: &Config, name: &str) -> String {
+    let is_free = |name: &str| !config.profiles.iter().any(|it| it.name == name);
+    if is_free(name) {
+        return String::from(name);
+    }
+    (2..).map(|number| format!("{} {}", name, number)).find(|it| is_free(it)).unwrap_or(String::new())
+}
+
+/// The fonts whose letters are equally wide.
+fn find_fonts() -> Vec<String> {
+    let output = Command::new("fc-list").args([":spacing=100", "family"]).output();
+    let text = output.ok().map_or(String::new(), |it| String::from_utf8_lossy(&it.stdout).into_owned());
+    let mut names: Vec<String> = text.lines().filter_map(|line| line.split(',').next()).map(|it| String::from(it.trim())).collect();
+    names.retain(|it| !it.is_empty() && !it.contains("Emoji") && !it.contains("SignWrit"));
+    names.sort_by_key(|it| it.to_lowercase());
+    names.dedup();
+    names
+}
+
+impl Editor {
+    /// Turns to a page, or to a tab of one, as in `profiles/colors`.
+    pub fn go_to(&mut self, page: &str) {
+        self.page = String::from(page);
+    }
+
+    pub fn show_profile(&mut self, name: &str) {
+        self.profile = String::from(name);
+        self.go_to("profiles");
+    }
+
+    /// The profile that the window shows.
+    fn shown<'a>(&self, config: &'a Config) -> &'a Profile {
+        let found = config.profiles.iter().find(|it| it.name == self.profile);
+        found.unwrap_or(&config.profiles[config.main])
+    }
+
+    pub fn profile_name(&self, config: &Config) -> String {
+        self.shown(config).name.clone()
+    }
+
+    fn shows_light(&self, profile: &Profile, about: &About) -> bool {
+        if profile.values.is_on("separate_colors") { self.is_light.unwrap_or(!about.is_dark) } else { !about.is_dark }
+    }
+
+    pub fn describe(&mut self, config: &Config, about: &About) -> String {
+        if self.fonts.is_empty() {
+            self.fonts = find_fonts();
+        }
+        let mut page = Page::default();
+        let all = &config.values;
+        if !self.page.is_empty() {
+            page.add("go", &std::mem::take(&mut self.page), "", true, "", "", "");
+        }
+
+        page.page("general", "General");
+        page.tab("Start & End");
+        page.title("Start");
+        page.add("choice", "startup", all.get("startup"), true, "When openTerm2 starts:", "window=Open a window|last=Open the windows of the last time|arrangement=Open the default arrangement|nothing=Open nothing", "");
+        page.check(all, "open_profiles", "Show the list of profiles", "");
+        page.check(all, "restore_sessions", "Bring back what the last windows showed", "Their text and folders. The programs in them start anew.");
+        page.check(all, "show_tips", "Show a tip each time", "");
+        page.title("End");
+        page.check(all, "confirm_close_many", "Ask before several sessions close at once", "Also if nothing runs in them.");
+        page.check(all, "confirm_quit", "Ask before openTerm2 quits", "");
+        page.check(all, "quit_when_closed", "Quit once the last window is closed", "");
+        page.check_if(all.is_on("keep_alive"), all, "quit_kills_jobs", "End what still runs when openTerm2 quits", "Otherwise it goes on, and is there again the next time.");
+        page.check(all, "keep_alive", "Programs go on if openTerm2 crashes", "A small helper holds their terminals until openTerm2 is started again.");
+        page.note("Profiles > Session has what to ask about a single session.");
+        page.tab("Selection");
+        page.check(all, "copy_on_select", "Copy what is selected at once", "The middle button pastes it anyway. This is about the clipboard of Copy and Paste.");
+        page.check(all, "copy_newline", "End copied text with a newline", "");
+        page.check(all, "wrapped_lines", "A triple click selects the whole line, also where it wraps", "");
+        page.check(all, "double_click_smart", "A double click selects by the rules of smart selection", "As four clicks do otherwise.");
+        page.check(all, "command_selection", "A click on a command chooses it", "Find, Copy and Clear are only about its output then.");
+        page.check(all, "shift_arrow_copy_mode", "Shift and an arrow key start copy mode", "");
+        page.add("text", "word_characters", all.get("word_characters"), true, "Letters of a word besides letters and digits:", "", "For a double click.");
+        page.add("text", "word_expression", all.get("word_expression"), true, "Or words as a regular expression:", "", "In place of the letters above.");
+        page.tab("Clipboard");
+        page.check(all, "clipboard_access", "Programs may put text on the clipboard", "Also those on other computers.");
+        page.add("choice", "clipboard_read", all.get("clipboard_read"), true, "Programs may read the clipboard:", ASK, "");
+        page.title("Ask before pasting");
+        page.check(all, "warn_lines", "Several lines", "");
+        page.check_if(all.is_on("warn_lines"), all, "warn_lines_at_prompt", "Only at a shell's prompt", "");
+        page.check(all, "warn_newline", "One line that ends with a newline", "The shell would run it.");
+        page.check(all, "warn_tabs", "Text with tabs", "The shell would complete names.");
+        page.add("number", "tab_spaces", all.get("tab_spaces"), true, "Spaces for a tab:", "1|16|", "If tabs are pasted as spaces.");
+        page.title("Speed");
+        page.add("number", "paste_speed", all.get("paste_speed"), true, "Usual size of a piece:", "1|1000000|bytes", "");
+        page.add("number", "paste_speed_slow", all.get("paste_speed_slow"), true, "Of Paste Slowly:", "1|1000000|bytes", "");
+        page.add("number", "paste_delay_slow", all.get("paste_delay_slow"), true, "Time between its pieces:", "0|100000|ms", "");
+        page.check(all, "quote_dropped", "Put quotes around the names of dropped files", "Otherwise signs that the shell knows get a backslash.");
+        page.tab("Programs");
+        page.title("Web Pages");
+        page.add("text", "web_search", all.get("web_search"), true, "Search with:", "https://duckduckgo.com/?q=%s", "Where words go that are typed as an address. %s is what they are.");
+        page.check(all, "web_block", "Block sites that carry ads and trackers", "Yours go into ~/.config/openterm2/blocked-sites, one in a line.");
+        page.check(all, "web_scripts", "Scripts may open and read pages", "They can see everything that you see, also where you are logged in.");
+        page.check(all, "allow_attention", "They may ask for attention", "The window is marked in the dock, or fireworks go off.");
+        page.check(all, "allow_window_changes", "They may change windows", "Their size and place, and bring them to the front.");
+        page.check(all, "allow_reports", "They may ask for variables", "Such as the session's folder and profile.");
+        page.add("choice", "allow_open_url", all.get("allow_open_url"), true, "They may open web pages:", ASK, "");
+        page.add("choice", "downloads", all.get("downloads"), true, "They may send files:", ASK, "");
+        page.add("folder", "download_folder", all.get("download_folder"), true, "Files go to:", "~/Downloads", "");
+        page.check(all, "api", "Scripts may control openTerm2", "Over a socket that only you can open. The programs it2 and python use it. Takes effect at the next start.");
+        page.check(all, "pretend_iterm", "Tell programs that this is iTerm2", "For those that only turn features on if they know the name.");
+        page.tab("AI");
+        page.check(all, "ai", "Turn on AI features", "What you write in a chat, and what you let it see, is sent to Anthropic. Nothing is sent as long as this is off.");
+        let on = all.is_on("ai");
+        page.add("text", "ai_model", all.get("ai_model"), on, "Model for new chats:", "claude-opus-5-6", "");
+        page.add("choice", "ai_effort", all.get("ai_effort"), on, "Effort:", "low=Low|medium=Medium|high=High|xhigh=Very high", "How much it thinks before it answers.");
+        page.add("text", "ai_url", all.get("ai_url"), on, "Other address:", "https://api.anthropic.com/v1/messages", "For a proxy that has the same interface.");
+        page.add("number", "ai_timeout", all.get("ai_timeout"), on, "Give up after", "10|7200|seconds", "");
+        page.title("A chat about a session may");
+        for (name, label) in [("ai_state", "Check its state:"), ("ai_view", "See what it shows:"), ("ai_commands", "Run commands:"), ("ai_control", "Type into it:"), ("ai_manpages", "Read manual pages:"), ("ai_clipboard", "Use the clipboard:"), ("ai_files", "Write files:")] {
+            page.add("choice", name, all.get(name), on, label, "never=Never|ask=After asking|always=Always", "");
+        }
+        page.add("text", "ai_review_prompt", all.get("ai_review_prompt"), true, "What a code review is told:", "The built-in text", "For workgroups with a review.");
+        page.tab("tmux");
+        page.add("choice", "tmux_windows", all.get("tmux_windows"), true, "Its windows open as", "tabs=Tabs in the same window|new=Tabs in a new window|windows=Windows", "When tmux -CC starts.");
+        page.check(all, "tmux_bury", "Hide the session in which tmux was started", "It is in the menu Session > Buried Sessions.");
+        page.check(all, "tmux_profile", "Use the profile “tmux” for its panes", "If there is one.");
+        page.check(all, "tmux_clipboard", "Copy tmux's buffers to the clipboard", "");
+        page.add("number", "tmux_dashboard_limit", all.get("tmux_dashboard_limit"), true, "Show the dashboard for more than", "1|10000|windows", "");
+        page.add("number", "tmux_pause", all.get("tmux_pause"), true, "Pause a pane that is behind by", "0|86400|seconds", "0 is never.");
+        page.check(all, "tmux_unpause", "Go on by itself after that", "");
+        page.tab("Passwords");
+        page.add("choice", "password_store", all.get("password_store"), true, "Passwords are in", "keyring=The keyring|1password=1Password|lastpass=LastPass|keepassxc=KeePassXC|bitwarden=Bitwarden|keeper=Keeper", "All but the first need the manager's command line.");
+        page.add("file", "password_file", all.get("password_file"), all.get("password_store") == "keepassxc", "Database of KeePassXC:", "*.kdbx", "");
+        page.check(all, "password_probe", "Check that the terminal hides what is typed", "");
+        page.check(all, "password_return", "Press Return after the password", "");
+        page.tab("More");
+        page.title("History");
+        page.add("number", "replay_memory", all.get("replay_memory"), true, "Instant replay uses up to", "1|1000|MB per session", "How much of what a session has shown can be shown again.");
+        page.check(all, "save_history", "Keep commands, folders and pastes for the next time", "In files that only you can read.");
+        page.title("Find and Triggers");
+        page.add("choice", "find_case", all.get("find_case"), true, "Find looks at capitals:", "smart=If there are any in the query|ignore=Never|match=Always", "");
+        page.check(all, "find_swapped", "Return finds the next one below", "Otherwise the one above, which is older.");
+        page.check(all, "triggers_in_apps", "Triggers also look at full screen programs", "");
+        page.add("number", "trigger_lines", all.get("trigger_lines"), true, "Triggers look at up to", "1|1000|rows of one line", "");
+        page.title("Status of Sessions");
+        page.add("text", "status_order", all.get("status_order"), true, "Order of states:", "waiting, done, error, working", "In the cockpit and the toolbelt, with commas between them.");
+        page.add("text", "status_notify", all.get("status_notify"), true, "Tell me when a session is", "waiting", "");
+        page.check(all, "status_merge", "Show the session status and the tasks of programs together", "");
+        page.add("number", "progress_timeout", all.get("progress_timeout"), true, "Forget a progress bar after", "0|10000|minutes", "If its program says nothing more. 0 is never.");
+        page.add("number", "idle_seconds", all.get("idle_seconds"), true, "A session is idle after", "1|100000|seconds", "");
+        page.add("text", "clipping_separator", all.get("clipping_separator"), true, "Between clippings that are sent together:", "", "");
+        page.title("Settings File");
+        page.note(&format!("Settings are saved in {} as you change them, and every open window uses them at once.", config::path()));
+        page.add("button", "!file", "", true, "Open Settings File", "", "");
+
+        page.page("appearance", "Appearance");
+        page.tab("General");
+        page.add("choice", "appearance", all.get("appearance"), true, "Theme:", "=As the desktop|light=Light|dark=Dark", "");
+        if about.has_frames {
+            page.add("choice", "title_bar", all.get("title_bar"), true, "Title bar:", "regular=Regular|compact=Compact: the tabs are in it|minimal=Minimal: and it has the terminal’s colors", "With one bar less, there is room for more text.");
+            page.add("choice", "window_name", all.get("window_name"), all.get("title_bar") != "regular", "The window’s name beside the tabs:", "named=If it has one|always=Always|never=Never", "Edit Window Title in the menu Window gives it one.");
+        }
+        page.add("choice", "tab_bar_place", all.get("tab_bar_place"), true, "Tabs:", "top=At the top|bottom=At the bottom", "");
+        page.add("choice", "status_bar_place", all.get("status_bar_place"), true, "Status bar:", "top=At the top|bottom=At the bottom", "");
+        page.title("Margins");
+        page.add("number", "margin_x", all.get("margin_x"), true, "Left and right:", "0|60|", "The marks of prompts are in the left one, and show from 9 up.");
+        page.add("number", "margin_y", all.get("margin_y"), true, "Top and bottom:", "0|60|", "");
+        page.tab("Windows");
+        page.check(all, "window_numbers", "Numbers in their titles", "");
+        page.check(all, "hide_scrollbars", "No scrollbars", "");
+        page.check(all, "adjust_window", "Resize the window with the size of its text", "Otherwise it keeps its size, and gets more or fewer rows.");
+        page.check(all, "size_to_profile", "Larger and smaller text changes the profile", "Otherwise only the window.");
+        page.check(all, "toolbelt", "New windows have the toolbelt", "");
+        page.add("number", "toolbelt_width", all.get("toolbelt_width"), true, "Its width:", "160|800|", "");
+        page.add("text", "tools", all.get("tools"), true, "Its tools:", "command_history, folders, jobs, notes", "The menu Toolbelt changes this too.");
+        page.tab("Tabs");
+        page.check(all, "tab_bar_always", "Show the tab bar also for a single tab", "");
+        page.check(all, "tabs_in_full", "Show it in full screen", "");
+        page.check(all, "stretch_tabs", "Tabs fill the whole bar", "");
+        page.check(all, "tab_switcher", "Show a list while Ctrl and Tab go through them", "With a small picture of each. Otherwise each press shows the next one at once.");
+        page.check(all, "tab_numbers", "Show their numbers", "");
+        page.check(all, "tab_news", "Mark tabs that have printed something", "Since you last saw them.");
+        page.add("number", "new_output_seconds", all.get("new_output_seconds"), all.is_on("tab_news"), "But not within", "0|60|seconds after a resize", "");
+        page.check(all, "tab_status", "Show the state of their sessions", "");
+        page.check(all, "tabs_at_end", "Open new tabs at the end", "Otherwise beside the present one.");
+        page.tab("Panes");
+        page.check(all, "pane_titles", "Show a title for each pane", "");
+        page.check_if(all.is_on("pane_titles"), all, "pane_titles_always", "Also if there is only one", "");
+        page.check(all, "broadcast_stripes", "Stripes where typing goes to more than one", "");
+        page.tab("Dimming");
+        page.add("slider", "dim_amount", all.get("dim_amount"), true, "How much:", "0|90|Not|More", "");
+        page.check(all, "dim_panes", "Panes without the keyboard", "");
+        page.check(all, "dim_windows", "Windows in the background", "");
+        page.check(all, "dim_text_only", "Only their text, not what is behind it", "");
+
+        page.page("profiles", "Profiles");
+        let profile = self.shown(config);
+        let is_first = profile.name == config.profiles[0].name;
+        let is_main = profile.name == config.profiles[config.main].name;
+        let names: Vec<String> = config
+            .profiles
+            .iter()
+            .map(|it| format!("{}={}{}", it.name, if it.name == config.profiles[config.main].name { "★ " } else { "" }, it.name))
+            .collect();
+        page.add("side", "", "", true, "Profile Name", "", "");
+        page.add("list", "*profile", &profile.name, true, "Profile Name", &names.join("|"), "");
+        page.add("button", "!add", "", true, "+", "", "New profile");
+        page.add("button", "!remove", "", !is_first, "−", "", if is_first { "The first profile stays, since the others may need it" } else { "Delete this profile" });
+        let more = format!("duplicate=Duplicate Profile{}", if is_main { "" } else { "|default=Set as Default" });
+        page.add("menu", "!more", "", true, "Other Actions…", &more, "");
+        page.add("main", "", "", true, "", "", "");
+        self.describe_profile(&mut page, profile, about);
+
+        page.page("keys", "Keys");
+        page.tab("Shortcuts");
+        let prefix = if about.has_mac_keys { "mac" } else { "key" };
+        for entry in actions::entries().filter(|it| !matches!(it.action, actions::Action::ShowTab(_))) {
+            let keys = config.keys.of(entry, about.has_mac_keys);
+            let text = if about.has_mac_keys { actions::spell_mac(keys) } else { actions::spell(keys) };
+            page.add("key", &format!("{}.{}", prefix, actions::id(entry.action)), &text, true, entry.label, "", "");
+        }
+        page.note("Click a key combination, and then press the new one. Backspace takes it away.");
+        page.add("button", "!reset_keys", "", true, "Reset All", "", "Every shortcut as it was at first");
+        page.tab("Bindings");
+        self.describe_binds(&mut page, all, "", "Keys for all sessions. Those of a profile come before these.");
+        page.tab("Navigation");
+        if about.has_mac_keys {
+            page.note("⌘1 to ⌘9 select a tab.");
+        }
+        let held = "none=None|alt=Alt and a number|ctrl=Ctrl and a number|ctrl+alt=Ctrl, Alt and a number|alt+shift=Alt, Shift and a number";
+        page.add("choice", "tab_select_key", all.get("tab_select_key"), true, "To a tab:", "alt=Alt and a number|ctrl=Ctrl and a number|none=None", "");
+        page.add("choice", "window_select_key", all.get("window_select_key"), true, "To a window:", held, "");
+        page.add("choice", "pane_select_key", all.get("pane_select_key"), true, "To a pane:", held, "");
+        page.title("Hotkey");
+        page.add("key", "hotkey", all.get("hotkey"), true, "Show and hide all windows", "", "Works in every app. The desktop asks you once whether that is fine.");
+        page.note(if about.has_hotkeys { "A profile can have a window with a key of its own: see Keys in its settings." } else { "This desktop doesn’t let apps have such keys. Add a shortcut in its own settings that runs: openterm2 --toggle" });
+        page.title("Leader");
+        page.add("key", "leader", all.get("leader"), true, "Leader key", "", "A key that starts a combination, like Ctrl+B in tmux. Bindings that start with “Leader+” follow it.");
+
+        page.page("shortcuts", "Shortcuts");
+        page.tab("Actions");
+        self.describe_numbered(&mut page, all, "action", "Actions of your own, for the menu Shell > Actions, the toolbelt and the status bar.");
+        page.tab("Snippets");
+        self.describe_numbered(&mut page, all, "snippet", "Texts that you often need, for the menu Edit > Snippets, the toolbelt and the status bar.");
+
+        page.page("arrangements", "Arrangements");
+        let saved = arrangement_names();
+        let chosen = saved.iter().find(|it| **it == self.arrangement).or(saved.first()).cloned().unwrap_or(String::new());
+        let main = all.get("default_arrangement");
+        let names: Vec<String> = saved.iter().map(|it| format!("{}={}{}", it, if it == main { "★ " } else { "" }, it)).collect();
+        page.title("Window Arrangements");
+        page.add("list", "*arrangement", &chosen, true, "Arrangement", &names.join("|"), "");
+        let has_any = !chosen.is_empty();
+        page.add("button", "!restore", &chosen, has_any, "Open", "", "Opens these windows");
+        page.add("button", "!default_arrangement", &chosen, has_any && chosen != main, "Make Default", "", "");
+        page.add("button", "!remove_arrangement", &chosen, has_any, "−", "", "Delete this arrangement");
+        page.add("ask", "!save", "", true, "Save the open windows as:", "Name|Save", "Their tabs, panes, folders and profiles. What runs in them isn't saved.");
+        page.title("Workgroups");
+        page.note("Sessions that belong together: a main one, and others that open beside it, in tabs, or in the same pane.");
+        page.add("button", "!workgroups", "", true, "Edit Workgroups…", "", "");
+
+        page.page("pointer", "Pointer");
+        page.check(all, "open_links", if about.has_mac_keys { "⌘ and a click opens links and files" } else { "Ctrl and a click opens links and files" }, "");
+        page.check(all, "move_cursor_click", "Alt and a click moves the cursor", "As if the arrow keys were pressed.");
+        page.check(all, "focus_follows_mouse", "The pane under the pointer has the keyboard", "Without a click.");
+        page.check(all, "wheel_across", "Tell programs about scrolling to the side", "");
+        page.check(all, "ssh_urls", "Links with ssh:// open a session", "");
+        page.title("Buttons");
+        page.add("choice", "middle_click", all.get("middle_click"), true, "Middle:", "paste=Paste what is selected|none=Nothing", "");
+        page.add("choice", "right_click", all.get("right_click"), true, "Right:", "menu=Menu|paste=Paste what is selected|none=Nothing", "");
+        page.check(all, "right_click_reported", "Programs that use the mouse get the right button", "Otherwise it opens the menu there too.");
+
+        page.page("advanced", "Advanced");
+        page.note("Every setting by its name in the settings file. An empty value is the usual one.");
+        for (name, _) in GLOBAL.iter() {
+            page.add("raw", name, all.get(name), true, name, "", "");
+        }
+        page.title(&format!("Of the profile “{}”", profile.name));
+        for (name, _) in PROFILE.iter() {
+            page.add("raw", name, profile.values.get(name), true, name, "", "");
+        }
+        page.text
+    }
+
+    fn describe_profile(&self, page: &mut Page, profile: &Profile, about: &About) {
+        let own = &profile.values;
+        page.tab("General");
+        page.title("Basics");
+        page.add("text", "!name", &profile.name, true, "Name:", "", "");
+        page.add("text", "tags", own.get("tags"), true, "Tags:", "work, server", "For finding it.");
+        page.add("key", "shortcut", own.get("shortcut"), true, "Shortcut", "", "Opens a tab with this profile.");
+        page.title("Command");
+        let start = profile.start();
+        page.add("choice", "start", start, true, "Runs", "login=Your shell|custom=Another shell|command=A command|web=A web page", "");
+        if start == "custom" {
+            page.add("text", "shell", own.get("shell"), true, "Shell:", "/bin/zsh", "");
+        }
+        if start == "command" {
+            page.add("text", "command", own.get("command"), true, "Command:", "ssh example.com", "");
+        }
+        if start == "web" {
+            page.add("text", "url", own.get("url"), true, "Page:", "https://example.com", "");
+            page.check(own, "web_private", "Keep nothing", "No cookies, no history and no cache are left when it closes.");
+        }
+        page.check_if(start == "command", own, "command_in_shell", "Run it through a shell", "So that it can have pipes and variables.");
+        page.check_if(!matches!(start, "command" | "web"), own, "shell_integration", "Load shell integration", "Marks prompts and commands, in bash, zsh, fish, tcsh, nu and xonsh.");
+        page.add("text", "send_text", own.get("send_text"), true, "Type at the start:", "", "Into the shell, with Return after it.");
+        page.add("text", "schemes", own.get("schemes"), true, "Opens addresses that begin with", "ssh, telnet", "");
+        page.title("Folder");
+        page.add("radio", "start_in", own.get("start_in"), true, "", "home=Your home folder|reuse=That of the session before|folder=This one:|advanced=Different ones:", "");
+        page.add("folder", "folder", own.get("folder"), matches!(own.get("start_in"), "folder" | "advanced"), "", "~", "");
+        let folders = "home=Home folder|reuse=That of the session before|folder=The one above";
+        for (name, label) in [("start_in_window", "New windows:"), ("start_in_tab", "New tabs:"), ("start_in_pane", "New panes:")] {
+            let value = own.get(name);
+            page.add("choice", name, if value.is_empty() { "home" } else { value }, own.get("start_in") == "advanced", label, folders, "");
+        }
+        page.title("Titles");
+        page.add("text", "title", own.get("title"), true, "Title:", "\\(name) — \\(path)", "Can have variables. Empty is what the program calls itself, or the folder.");
+        page.add("text", "subtitle", own.get("subtitle"), true, "Second line:", "\\(username)@\\(hostname)", "");
+        page.add("text", "tab_title", own.get("tab_title"), true, "Title of new tabs:", "", "");
+        page.add("text", "window_title", own.get("window_title"), true, "Title of new windows:", "", "");
+        page.check(own, "change_title", "Programs may change titles", "");
+        page.add("choice", "icon", own.get("icon"), true, "Icon in the tab:", "automatic=Of the program that runs|none=None", "");
+        page.title("Badge");
+        page.add("text", "badge", own.get("badge"), true, "Badge:", "\\(username)@\\(hostname)", "Large text behind the terminal's.");
+        page.add("number", "badge_width", own.get("badge_width"), true, "Up to", "1|100|% of the width", "");
+        page.add("number", "badge_height", own.get("badge_height"), true, "And", "1|100|% of the height", "");
+        page.add("number", "badge_top", own.get("badge_top"), true, "From the top:", "0|1000|", "");
+        page.add("number", "badge_right", own.get("badge_right"), true, "From the right:", "0|1000|", "");
+
+        page.tab("Colors");
+        let is_light = self.shows_light(profile, about);
+        let has_two = own.is_on("separate_colors");
+        let prefix = if has_two && is_light { "light." } else { "" };
+        let (colors, set) = (profile.colors(!is_light), profile.own_colors(!is_light));
+        page.check(own, "separate_colors", "Use separate colors for light and dark mode", "");
+        page.add("radio", "*mode", if is_light { "light" } else { "dark" }, has_two, "Editing:", "light=Light|dark=Dark", "");
+        page.column();
+        page.title("Basic Colors");
+        let color = |page: &mut Page, kind: &str, name: &str, label: &str, value: u32| {
+            page.add(kind, &format!("{}{}", prefix, name), &spell_color(value), true, label, if set.contains_key(name) { "1" } else { "0" }, "");
+        };
+        color(page, "color", "foreground", "Foreground:", colors.text);
+        color(page, "color", "background", "Background:", colors.back);
+        color(page, "maybe", "bold_color", "Bold:", if colors.bold == 0 { colors.text } else { colors.bold });
+        color(page, "color", "selection_background", "Selection:", colors.selection);
+        color(page, "maybe", "selection_foreground", "Selected text:", if colors.selected_text == 0 { colors.text } else { colors.selected_text });
+        page.column();
+        page.title("ANSI Colors");
+        page.add("heads", "", "", true, "", "Normal|Bright", "");
+        for (index, label) in ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"].iter().enumerate() {
+            let names = format!("{0}color{1},{0}color{2}", prefix, index, index + 8);
+            let values = format!("{},{}", spell_color(colors.table[index]), spell_color(colors.table[index + 8]));
+            page.add("pair", &names, &values, true, &format!("{}:", label), "", "");
+        }
+        page.column();
+        page.title("Cursor Colors");
+        color(page, "color", "cursor", "Cursor:", colors.cursor);
+        color(page, "maybe", "cursor_text_color", "Cursor text:", if colors.cursor_text == 0 { colors.back } else { colors.cursor_text });
+        color(page, "maybe", "cursor_guide", "Cursor guide:", if colors.guide == 0 { draw::mix(colors.back, colors.cursor, 0.18) } else { colors.guide });
+        let presets = config::preset_names().iter().map(|it| format!("{0}={0}", it)).collect::<Vec<String>>().join("|");
+        page.add("menu", "!preset", "", true, "Color Presets…", &format!("=Factory Defaults|-=-|{}|-=-|<=Import…|>=Export…", presets), "");
+        page.add("end", "", "", true, "", "", "");
+        page.check(own, "bold_bright", "Use bright version of ANSI colors for bold text", "");
+        page.check(own, "smart_cursor", "Choose the cursor's color by what is under it", "So that it is seen everywhere.");
+        page.add("slider", "cursor_boost", own.get("cursor_boost"), true, "Dim everything but the cursor:", "0|100|Not|More", "");
+        page.check(own, "mark_colors", "Marks take their colors from the colors above", "");
+        page.add("maybe", "tab_color", if own.get("tab_color").is_empty() { "#808080" } else { own.get("tab_color") }, true, "Tab:", if own.get("tab_color").is_empty() { "0" } else { "1" }, "");
+        page.check(own, "pane_border", "Border around the active pane", "");
+        page.add("color", "pane_border_color", own.get("pane_border_color"), own.is_on("pane_border"), "Its color:", "1", "");
+        page.add("slider", "contrast", own.get("contrast"), true, "Minimum contrast:", "0|100|Low|High", "Makes text brighter or darker where it is too close to its background.");
+        page.add("slider", "faint", own.get("faint"), true, "Faint text opacity:", "10|100||", "");
+
+        page.tab("Text");
+        page.title("Cursor");
+        page.add("radio", "cursor_shape", own.get("cursor_shape"), true, "", "underline=Underline|bar=Vertical bar|box=Box", "");
+        page.check(own, "cursor_blink", "Blinking cursor", "");
+        page.check(own, "cursor_hide", "Hide when keyboard focus lost", "");
+        page.check(own, "cursor_smooth_blink", "Blink smoothly", "");
+        page.check(own, "cursor_shadow", "Shadow", "");
+        page.title("Text Rendering");
+        page.check(own, "bold_font", "Draw bold text in bold font", "");
+        page.check(own, "italic", "Allow italic text", "");
+        page.check(own, "blink_text", "Allow blinking text", "");
+        page.check(own, "rtl", "Show right-to-left text in its own direction", "");
+        page.title("Font");
+        let usual = if about.font.0.is_empty() { String::from("Same as the desktop") } else { format!("Same as the desktop ({})", about.font.0) };
+        let mut fonts = format!("={}", usual);
+        for name in self.fonts.iter() {
+            fonts.push_str(&format!("|{0}={0}", name));
+        }
+        if !profile.font.is_empty() && !self.fonts.contains(&profile.font) {
+            fonts.push_str(&format!("|{0}={0}", profile.font));
+        }
+        page.add("choice", "font", &profile.font, true, "Font:", &fonts, "");
+        let size = profile.size.unwrap_or(if about.font.1 > 0.0 { about.font.1 } else { 13.0 });
+        page.add("number", "size", &spell(size as f64), true, "Size:", "5|96|", "");
+        page.check(own, "ligatures", "Use ligatures", "Fonts such as Fira Code and JetBrains Mono have signs for !=, => and others.");
+        page.add("text", "font_features", own.get("font_features"), true, "Font features:", "", "Names such as ss01 or zero, with spaces between them. A minus turns one off, as in -calt.");
+        page.add("slider", "column_width", own.get("column_width"), true, "Horizontal spacing:", "50|200||%", "");
+        page.add("slider", "line_height", own.get("line_height"), true, "Vertical spacing:", "50|200||%", "");
+
+        page.title("Non-ASCII Font");
+        let fonts = fonts.replacen(&format!("={}", usual), "=Same as above", 1);
+        page.add("choice", "other_font", &profile.other_font, true, "Font:", &fonts, "Letters that aren't ASCII come from this font if it has them.");
+        page.add("number", "other_size", &spell(profile.other_size.unwrap_or(size) as f64), !profile.other_font.is_empty(), "Size:", "5|96|", "");
+
+        page.tab("Window");
+        page.title("Window Appearance");
+        let transparency = 100.0 - own.number("opacity", 0.1, 1.0) * 100.0;
+        page.add("slider", "transparency", &spell(transparency.round()), true, "Transparency:", "0|90|Opaque|Transparent", "");
+        page.check(own, "keep_opaque", "Keep background colors opaque", "Only the usual background shows what is behind the window, and not what programs color.");
+        let note = if self.can_blur { "Letters are easier to read then. The desktop decides how strong it is." } else { "This desktop can't do that for apps." };
+        page.check_if(self.can_blur && transparency >= 1.0, own, "blur", "Blur what is behind the window", note);
+        page.title("Settings for New Windows");
+        page.add("number", "columns", own.get("columns"), true, "Columns:", "10|1000|", "");
+        page.add("number", "rows", own.get("rows"), true, "Rows:", "3|500|", "");
+        let styles = crate::menus::STYLES.iter().map(|it| format!("{}={}", it.0, it.1)).collect::<Vec<String>>().join("|");
+        page.add("choice", "window_style", own.get("window_style"), true, "Style:", &styles, "Not every desktop lets apps choose the place of their windows.");
+        page.add("text", "screen", own.get("screen"), true, "Screen:", "", "Its number or name. Empty is where the pointer is.");
+        page.check(own, "lock_size", "Keep the size when panes and tabs come", "");
+        page.check(own, "open_toolbelt", "Show the toolbelt", "");
+        page.check(own, "always_window_profile", "Always open this profile in a window", "And never in a tab.");
+        page.title("Background");
+        page.check(own, "use_opacity", "Use the transparency", "The menu View turns it on and off too.");
+        page.add("file", "background_image", own.get("background_image"), true, "Picture:", "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp", "");
+        page.add("choice", "background_mode", own.get("background_mode"), true, "", "fill=Fills the pane|fit=Fits into it|stretch=Is stretched|tile=Is repeated", "");
+        page.add("slider", "background_blend", own.get("background_blend"), true, "Blend:", "0|100|Color|Picture", "");
+        page.add("number", "background_rotate", own.get("background_rotate"), true, "Another picture of its folder every", "0|100000|seconds", "0 is never.");
+
+        page.tab("Terminal");
+        page.title("Scrollback Buffer");
+        let has_end = !own.is_on("unlimited_scrollback");
+        page.add("number", "scrollback", own.get("scrollback"), has_end, "Scrollback lines:", "0|10000000|", "");
+        page.check(own, "unlimited_scrollback", "Unlimited scrollback", "Takes more and more memory for as long as something prints.");
+        page.title("Terminal Emulation");
+        let kinds = ["xterm-256color", "xterm", "xterm-direct", "screen-256color", "tmux-256color", "vt100", "linux", "ansi"];
+        let mut names = kinds.iter().map(|it| format!("{0}={0}", it)).collect::<Vec<String>>().join("|");
+        if !kinds.contains(&own.get("term")) {
+            names.push_str(&format!("|{0}={0}", own.get("term")));
+        }
+        page.add("choice", "term", own.get("term"), true, "Report terminal type:", &names, "The variable TERM in new terminals.");
+        page.check(own, "mouse_reporting", "Enable mouse reporting", "Programs like vim and htop get clicks and the wheel. Shift gives the mouse back meanwhile.");
+        page.check_if(own.is_on("mouse_reporting"), own, "mouse_wheel", "And of the wheel", "");
+        page.check_if(own.is_on("mouse_reporting"), own, "mouse_clicks", "And of clicks", "");
+        page.check_if(own.is_on("mouse_reporting"), own, "mouse_only_in_apps", "Only of full screen programs", "");
+        page.check(own, "alternate_scroll", "The wheel presses arrow keys in full screen programs", "In those that don't know the mouse, like less.");
+        page.check(own, "paste_brackets", "Terminal may enable paste bracketing", "Shells know then what was pasted, and don't run it by itself.");
+        page.check(own, "send_newline", "Lines of pasted text end with a newline", "Otherwise as if Return was pressed.");
+        page.check(own, "no_other_screen", "Keep full screen programs from having a screen of their own", "What they showed stays there then.");
+        page.check(own, "may_resize", "Programs may change the size of the window", "");
+        page.check_if(own.is_on("may_resize"), own, "may_resize_hidden", "Also while nobody sees them", "");
+        page.check(own, "report_title", "Programs may ask for the title", "A harmful file could use that to type something.");
+        page.add("text", "answerback", own.get("answerback"), true, "Answerback:", "", "What old programs get when they ask who is there.");
+        page.add("text", "locale", own.get("locale"), true, "Language:", "auto", "The variable LANG: auto leaves it, none takes it away, and anything else sets it.");
+        page.title("Notifications");
+        page.check(own, "silence_bell", "Silence bell", "");
+        page.check(own, "visual_bell", "Flash visual bell", "");
+        page.check(own, "bell_icon", "Mark the tab when the bell rings", "");
+        page.add("file", "bell_sound", own.get("bell_sound"), true, "Sound:", "*.oga;*.ogg;*.wav;*.mp3", "Empty is that of the desktop.");
+        page.check(own, "alerts", "Notification alerts", "Programs may send notifications, and long commands do when they are done.");
+        page.add("number", "notify_after", own.get("notify_after"), own.is_on("alerts"), "When a command took longer than", "0|86400|seconds", "Only if the window isn't in front. 0 is never.");
+        let on = own.is_on("alerts");
+        page.check_if(on, own, "alert_unfocused", "Only while the session isn't seen", "");
+        page.check_if(on, own, "alert_bell", "When the bell rings", "");
+        page.check_if(on, own, "alert_output", "When a session prints again", "");
+        page.check_if(on, own, "alert_idle", "When it falls silent", "");
+        page.check_if(on, own, "alert_close", "When it ends", "");
+        page.check_if(on, own, "alert_escape", "When a program asks for it", "");
+        page.title("Shell Integration");
+        page.check(own, "marks", "Show mark indicators", "The triangles beside prompts: blue, or red if the command failed.");
+        page.check(own, "offscreen_command", "Show the command above if its prompt has scrolled away", "");
+        page.check_if(own.is_on("offscreen_command"), own, "offscreen_running", "Also while it runs", "");
+        page.check(own, "auto_composer", "Type commands in the composer", "It comes up at each prompt.");
+        page.add("choice", "timestamps", own.get("timestamps"), true, "Show when lines were printed:", "no=Never|yes=Always", "");
+
+        page.tab("Session");
+        page.title("At the End");
+        page.add("choice", "after_end", own.get("after_end"), true, "When a program ends:", "close=Close the session|keep=Keep it|restart=Start it again", "");
+        page.add("number", "undo_seconds", own.get("undo_seconds"), true, "Undo Close works for", "0|3600|seconds", "What runs goes on for that long.");
+        page.title("Ask Before It Closes");
+        page.add("radio", "confirm_close", profile.asks(), true, "", "always=Always|never=Never|jobs=If something runs besides:", "");
+        page.add("text", "ignored_jobs", own.get("ignored_jobs"), profile.asks() == "jobs", "", "ssh, tmux", "Programs that end without a question, with commas between them. The shell itself always does.");
+        page.title("Logs");
+        page.check(own, "log", "Write what new sessions print to a file", "Only you can read it.");
+        let on = own.is_on("log");
+        page.add("folder", "log_folder", own.get("log_folder"), on, "", LOG_FOLDER, "");
+        page.add("text", "log_name", own.get("log_name"), on, "Name of the file:", "", "Can have variables.");
+        page.add("choice", "log_format", own.get("log_format"), on, "As", "raw=Everything, with its sequences|plain=Text|html=HTML with colors|cast=A recording for asciinema", "");
+        page.check(own, "archive", "Keep the text of closed sessions", "The menu Shell > Archives opens them.");
+        page.add("folder", "archive_folder", own.get("archive_folder"), own.is_on("archive"), "", "~/.local/state/openterm2/archives", "");
+        page.title("Status Bar");
+        page.check(own, "status_bar", "Show a status bar", "");
+        page.add("button", "!status_bar", "", true, "Configure Status Bar…", "", "");
+        page.title("Progress");
+        page.check(own, "progress_bar", "Show how far a program is", "If it tells.");
+        page.add("number", "progress_height", own.get("progress_height"), own.is_on("progress_bar"), "Height:", "1|20|", "");
+        page.add("choice", "progress_colors", own.get("progress_colors"), own.is_on("progress_bar"), "Color:", "default=The accent color|green=Green|purple=Purple|text=That of the text", "");
+        page.title("Miscellaneous");
+        page.check(own, "auto_passwords", "Open the password manager when something asks for a password", "");
+        page.check(own, "stay_awake", "Keep the computer awake while a command runs", "");
+        page.check(own, "hold_input", "Hold what is typed until it is let go", "The menu Session > Hold Input does it too.");
+        page.add("text", "idle_code", own.get("idle_code"), true, "When idle, send ASCII code", "0", "For servers that hang up on you. Empty is nothing.");
+        page.add("number", "idle_interval", own.get("idle_interval"), !own.get("idle_code").is_empty(), "Every", "1|100000|seconds", "");
+
+        page.tab("Keys");
+        page.title("General");
+        page.add("choice", "alt_sends", own.get("alt_sends"), true, "Alt sends", "esc=Escape before the key|meta=The key with its eighth bit|normal=What the key types", "");
+        page.check(own, "key_reports", "Programs can change how keys are reported", "Kitty's protocol, with which programs can tell Tab from Ctrl+I.");
+        page.check(own, "csi_u", "Always report keys in the form CSI u", "Only for programs that need it. The one above is better.");
+        page.check(own, "page_keys_scroll", "Page up, page down, home and end scroll outside of full screen programs", "Without Shift, that is. With Shift they always do.");
+        page.check(own, "backspace_is_h", "Backspace sends ^H", "For old computers on the other end.");
+        page.title("Hotkey Window");
+        page.check(own, "hotkey_window", "A window of its own that a key shows and hides", "Works in every app. It opens with the first press.");
+        page.add("key", "window_hotkey", own.get("window_hotkey"), own.is_on("hotkey_window"), "Its key", "", "The desktop asks you once whether that is fine.");
+        page.check_if(own.is_on("hotkey_window"), own, "hotkey_pinned", "Stays when another window gets the keyboard", "");
+        if !about.has_hotkeys {
+            page.note(&format!("This desktop doesn’t let apps have such keys. Add a shortcut in its own settings that runs: openterm2 --toggle={}", profile.name));
+        }
+        page.title("Bindings");
+        self.describe_binds(page, own, "own.", "Keys for sessions with this profile.");
+
+        page.tab("Advanced");
+        page.title("Triggers");
+        page.check(own, "triggers_on", "Use triggers", "They do something when text appears or something happens.");
+        page.add("button", "!triggers", "", true, "Edit Triggers…", "", &format!("{} in this profile", profile.triggers.len()));
+        page.title("Smart Selection");
+        page.add("button", "!rules", "", true, "Edit Rules…", "", "What a click selects, and what its menu offers");
+        page.title("Opening Files");
+        page.add("choice", "semantic", own.get("semantic"), true, "A click on a file’s name", "open=Opens it with its app|editor=Opens it in the editor|url=Opens this address:|command=Runs this command:|always=Runs this command for any text:|coprocess=Runs this coprocess:|text=Types this text:", "");
+        page.add("text", "semantic_with", own.get("semantic_with"), matches!(own.get("semantic"), "url" | "command" | "always" | "coprocess" | "text"), "", "code -g \\1:\\2", "\\1 is the file, \\2 the line, \\3 and \\4 the text before and after it, and \\5 the folder.");
+        page.title("Automatic Profiles");
+        page.add("text", "switch", own.get("switch"), true, "Use this profile for", "root@*, *.example.com:/srv/*", "Users, computers, folders and jobs, with commas between them. Needs shell integration.");
+        page.add("text", "snippet_tags", own.get("snippet_tags"), true, "Snippets with these tags:", "", "Empty is all of them.");
+    }
+
+    // ---- Key bindings, actions and snippets ----
+
+    /// Keys that the user has bound to something. `prefix` tells those of a profile from the others.
+    fn describe_binds(&self, page: &mut Page, values: &Values, prefix: &str, about: &str) {
+        page.note(about);
+        let all: Vec<(&String, &String)> = values.0.iter().filter(|it| it.0.starts_with("bind.")).collect();
+        let chosen = self.chosen.get(&format!("{}bind", prefix)).filter(|it| all.iter().any(|own| own.0 == *it)).cloned().or(all.first().map(|it| it.0.clone())).unwrap_or_default();
+        let names: Vec<String> = all.iter().map(|it| format!("{}={}   {}", it.0, it.0.trim_start_matches("bind."), Deed::read(it.1).label().replace(['|', '='], " "))).collect();
+        page.add("list", &format!("*{}bind", prefix), &chosen, true, "Key", &names.join("|"), "");
+        page.add("key", &format!("!{}bind_add", prefix), "", true, "Bind another key", "", "Click, and then press the key.");
+        page.add("button", &format!("!{}bind_remove", prefix), "", !chosen.is_empty(), "−", "", "Remove this one");
+        if let Some((_, value)) = all.iter().find(|it| *it.0 == chosen) {
+            describe_deed(page, &format!("!{}bind_", prefix), &Deed::read(value));
+        }
+    }
+
+    /// Snippets or actions, which are JSON in numbered lines.
+    fn describe_numbered(&self, page: &mut Page, values: &Values, kind: &str, about: &str) {
+        page.note(about);
+        let all = values.numbered(kind);
+        let chosen = self.chosen.get(kind).and_then(|it| it.parse::<usize>().ok()).unwrap_or(0).min(all.len().saturating_sub(1));
+        let names: Vec<String> = all.iter().enumerate().map(|(at, it)| format!("{}={}", at, it.1.text("title").replace(['|', '='], " "))).collect();
+        page.add("list", &format!("*{}", kind), &chosen.to_string(), true, "Title", &names.join("|"), "");
+        page.add("button", &format!("!{}_add", kind), "", true, "+", "", "A new one");
+        page.add("button", &format!("!{}_remove", kind), "", !all.is_empty(), "−", "", "Remove this one");
+        page.add("button", &format!("!{}_up", kind), "", chosen > 0, "↑", "", "");
+        let Some((_, json)) = all.get(chosen) else {
+            return;
+        };
+        page.add("text", &format!("!{}_title", kind), &json.text("title"), true, "Title:", "", "");
+        if kind == "action" {
+            return describe_deed(page, "!action_", &Deed::read(&json.text("deed")));
+        }
+        page.area("!snippet_text", &json.text("text"), "Text:", "Can have variables, like \\(path)");
+        page.add("text", "!snippet_tags", &json.text("tags"), true, "Tags:", "", "");
+        page.add("choice", "!snippet_escaping", if json.text("escaping") == "none" { "none" } else { "usual" }, true, "Backslashes:", "usual=Have a meaning, like \\n|none=Are only that", "");
+    }
+
+    /// Changes one of those. Returns the new text of the settings, if this was about them.
+    fn set_numbered(&mut self, config: &Config, kind: &str, what: &str, value: &str) -> String {
+        let mut all: Vec<Json> = config.values.numbered(kind).into_iter().map(|it| it.1).collect();
+        let chosen = self.chosen.get(kind).and_then(|it| it.parse::<usize>().ok()).unwrap_or(0).min(all.len().saturating_sub(1));
+        let mut choose = |at: usize| drop(self.chosen.insert(String::from(kind), at.to_string()));
+        match what {
+            "add" => {
+                all.push(if kind == "action" { map([("title", "New Action".into()), ("deed", "send_text: ".into())]) } else { map([("title", "New Snippet".into()), ("text", "".into())]) });
+                choose(all.len() - 1);
+            }
+            "remove" if chosen < all.len() => drop(all.remove(chosen)),
+            "up" if chosen > 0 => {
+                all.swap(chosen, chosen - 1);
+                choose(chosen - 1);
+            }
+            _ => {
+                let Some(own) = all.get_mut(chosen) else {
+                    return config.text.clone();
+                };
+                match what {
+                    "kind" | "with" => {
+                        let mut deed = Deed::read(&own.text("deed"));
+                        if what == "kind" { deed.what = String::from(value) } else { deed.with = String::from(value) }
+                        own.set("deed", deed.write().into());
+                    }
+                    _ => own.set(what, value.into()),
+                }
+            }
+        }
+        let mut text = config.text.clone();
+        for old in config.values.0.keys().filter(|it| it.strip_prefix(kind).map_or(false, |it| it.starts_with('.'))) {
+            text = config::edit(&text, None, old, None);
+        }
+        for (at, own) in all.iter().enumerate() {
+            text = config::edit(&text, None, &format!("{}.{}", kind, at + 1), Some(&own.write()));
+        }
+        text
+    }
+
+    /// The same for key bindings, of all sessions or of a profile.
+    fn set_bind(&mut self, config: &Config, section: Option<&str>, values: &Values, prefix: &str, what: &str, value: &str) -> String {
+        let place = format!("{}bind", prefix);
+        let mut keys: Vec<&String> = values.0.keys().filter(|it| it.starts_with("bind.")).collect();
+        keys.sort();
+        let chosen = self.chosen.get(&place).filter(|it| keys.contains(it)).cloned().or(keys.first().map(|it| (*it).clone())).unwrap_or_default();
+        match what {
+            "add" if !value.is_empty() && value != "none" => {
+                let name = format!("bind.{}", value);
+                self.chosen.insert(place, name.clone());
+                if keys.contains(&&name) { config.text.clone() } else { config::edit(&config.text, section, &name, Some("send_text: ")) }
+            }
+            "remove" => config::edit(&config.text, section, &chosen, None),
+            "kind" | "with" if !chosen.is_empty() => {
+                let mut deed = Deed::read(values.get(&chosen));
+                if what == "kind" { deed = Deed::new(value, "") } else { deed.with = String::from(value) }
+                config::edit(&config.text, section, &chosen, Some(&deed.write()))
+            }
+            _ => config.text.clone(),
+        }
+    }
+
+    /// Changes a setting, or does what a button says.
+    pub fn set(&mut self, config: &Config, about: &About, name: &str, value: &str) -> Vec<Effect> {
+        // Only the text of a snippet has lines, and spaces at its ends that matter.
+        let value = if name == "!snippet_text" { unlines(value) } else { String::from(clean(value).trim()) };
+        let value = value.as_str();
+        let profile = self.shown(config).clone();
+        let section = config.section(&profile.name);
+        let text = config.text.as_str();
+        let save = |text: String| vec![Effect::Save(text)];
+        let or_none = |value: &str| if value.is_empty() { None } else { Some(String::from(value)) };
+        let set = |text: &str, section: Option<&str>, name: &str, value: &str| config::edit(text, section, name, or_none(value).as_deref());
+        match name {
+            "*profile" => self.profile = String::from(value),
+            "*arrangement" => self.arrangement = String::from(value),
+            "*mode" => self.is_light = Some(value == "light"),
+            _ if name.starts_with('*') => drop(self.chosen.insert(String::from(&name[1..]), String::from(value))),
+            "!workgroups" => return vec![Effect::Show("workgroups")],
+            "!status_bar" => return vec![Effect::Show("status_bar")],
+            "!triggers" => return vec![Effect::Show("triggers")],
+            "!rules" => return vec![Effect::Show("rules")],
+            _ if name.starts_with("!action_") || name.starts_with("!snippet_") => {
+                let (kind, what) = name[1..].split_once('_').unwrap_or(("", ""));
+                return save(self.set_numbered(config, kind, what, value));
+            }
+            _ if name.starts_with("!bind_") => return save(self.set_bind(config, None, &config.values, "", &name[6..], value)),
+            _ if name.starts_with("!own.bind_") => return save(self.set_bind(config, section, &profile.values, "own.", &name[10..], value)),
+            "!add" | "!more" if name == "!add" || value == "duplicate" => {
+                let is_copy = name == "!more";
+                self.profile = new_name(config, &if is_copy { format!("{} Copy", profile.name) } else { String::from("New Profile") });
+                return save(config::add_profile(text, &self.profile, if is_copy { Some(section) } else { None }));
+            }
+            "!more" if value == "default" => return save(set(text, None, "default_profile", section.unwrap_or(""))),
+            "!remove" => {
+                if let Some(section) = section {
+                    self.profile = config.profiles[0].name.clone();
+                    let mut text = config::remove_profile(text, section);
+                    if config.values.get("default_profile") == section {
+                        text = set(&text, None, "default_profile", "");
+                    }
+                    return save(text);
+                }
+            }
+            "!name" => {
+                let new = value.replace(['[', ']', '|', '='], "");
+                let new = new.trim();
+                if new.is_empty() || config.profiles.iter().any(|it| it.name == new) {
+                    return Vec::new();
+                }
+                self.profile = String::from(new);
+                let Some(old) = section else {
+                    return save(set(text, None, "name", new));
+                };
+                let mut text = config::rename_profile(text, old, new);
+                if config.values.get("default_profile") == old {
+                    text = set(&text, None, "default_profile", new);
+                }
+                return save(text);
+            }
+            "!preset" => return self.preset(config, about, &profile, value),
+            "!file" => return vec![Effect::Open(config::path())],
+            "!reset_keys" => {
+                let mut text = String::from(text);
+                for name in config.values.0.keys().filter(|it| it.starts_with("key.") || it.starts_with("mac.")) {
+                    text = config::edit(&text, None, name, None);
+                }
+                return save(text);
+            }
+            "!save" => {
+                // It becomes the name of a file.
+                let name = value.replace(['/', '|', '=', '\0'], " ");
+                let name = name.trim().trim_start_matches('.');
+                if !name.is_empty() {
+                    self.arrangement = String::from(name);
+                    return vec![Effect::SaveWindows(String::from(name))];
+                }
+            }
+            "!restore" => return vec![Effect::RestoreWindows(String::from(value))],
+            "!default_arrangement" => return save(set(text, None, "default_arrangement", value)),
+            "!remove_arrangement" => {
+                if arrangement_names().iter().any(|it| it == value) {
+                    let _ = std::fs::remove_file(format!("{}/arrangements/{}", config::folder(), value));
+                }
+            }
+            "transparency" => {
+                let share = value.parse::<f64>().unwrap_or(0.0).max(0.0).min(90.0);
+                return save(set(text, section, "opacity", &format!("{:.2}", 1.0 - share / 100.0)));
+            }
+            _ if name.starts_with("key.") || name.starts_with("mac.") => return save(self.set_key(config, about, name, value)),
+            _ if config::is_of_profile(name) => {
+                let mut text = set(text, section, name, value);
+                if name == "start" && value == "login" {
+                    text = set(&text, section, "shell", "");
+                }
+                // Dark colours are a good start for the light ones only if they are light.
+                return save(text);
+            }
+            _ if GLOBAL.iter().any(|it| it.0 == name) => return save(set(text, None, name, value)),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// A shortcut belongs to one action, so the one that had it before loses it.
+    fn set_key(&self, config: &Config, about: &About, name: &str, value: &str) -> String {
+        let mut text = config.text.clone();
+        let Some(keys) = actions::parse(value) else {
+            return text;
+        };
+        for entry in actions::entries() {
+            let id = format!("{}.{}", &name[..3], actions::id(entry.action));
+            let is_usual = keys == if about.has_mac_keys { entry.mac } else { entry.other };
+            if id == name {
+                text = config::edit(&text, None, name, if is_usual { None } else { Some(value) });
+            } else if keys.1 != 0 && config.keys.of(entry, about.has_mac_keys) == keys && !matches!(entry.action, actions::Action::ShowTab(_)) {
+                text = config::edit(&text, None, &id, Some("none"));
+            }
+        }
+        text
+    }
+
+    /// Chooses colours by their preset's name. `<` and a path import a file, and `>` and a path write one.
+    fn preset(&mut self, config: &Config, about: &About, profile: &Profile, value: &str) -> Vec<Effect> {
+        let is_light = self.shows_light(profile, about);
+        let mut name = String::from(value);
+        if let Some(path) = value.strip_prefix('>') {
+            let path = if path.ends_with(".itermcolors") { String::from(path) } else { format!("{}.itermcolors", path) };
+            config::write_file(&path, &config::write_iterm(&profile.colors(!is_light)));
+            return Vec::new();
+        }
+        if let Some(path) = value.strip_prefix('<') {
+            let text = std::fs::read_to_string(path).unwrap_or(String::new());
+            if config::read_colors(&text).is_empty() {
+                return Vec::new();
+            }
+            let file = path.rsplit('/').next().unwrap_or("Imported");
+            name = String::from(file.rsplit_once('.').map_or(file, |it| it.0)).replace(['|', '='], " ");
+            config::write_file(&format!("{}/colors/{}.itermcolors", config::folder(), name), &text);
+        }
+        let prefix = if profile.values.is_on("separate_colors") && is_light { "light." } else { "" };
+        let section = config.section(&profile.name);
+        let mut text = config.text.clone();
+        // Single colours would stay in front of the preset's.
+        for old in profile.values.0.keys().filter(|it| it.strip_prefix(prefix).map_or(false, config::is_color)) {
+            text = config::edit(&text, section, old, None);
+        }
+        let chosen = if name.is_empty() { None } else { Some(name.as_str()) };
+        vec![Effect::Save(config::edit(&text, section, &format!("{}colors", prefix), chosen))]
+    }
+}
+
+pub const LOG_FOLDER: &str = "~/.local/state/openterm2";

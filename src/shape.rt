@@ -1,0 +1,1998 @@
+//! Text in which a letter isn't on its own: signs that are made of several letters, such as flags and families, text
+//! from right to left, Arabic letters that join, and ligatures.
+//!
+//! A cell has one letter and one accent. A sign with more than that has a number in place of the accent, and the letters
+//! after its first one are in a table that the whole app shares. So a cell stays small, and equal signs are equal cells.
+//!
+//! Everything is made for a grid. Glyphs stay in the cells of their letters, whatever the font says of their widths.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::draw::{Canvas, Extras};
+use crate::font::{self, Font, Segment};
+use crate::glyphs::{self, Glyph, Glyphs};
+use crate::raster;
+use crate::screen::{self, BOLD, Cell, IMAGE, ITALIC, Row, TAIL, WIDE};
+
+/// What Unicode says of letters. tools/bidi.py writes it.
+mod tables {
+    include!("bidi.rt");
+}
+use tables::*;
+
+fn value_in(table: &[(u32, u32, u8)], code: u32) -> Option<u8> {
+    let after = table.partition_point(|it| it.0 <= code);
+    let range = table.get(after.checked_sub(1)?)?;
+    if code <= range.1 { Some(range.2) } else { None }
+}
+
+fn is_in(table: &[(u32, u32)], letter: char) -> bool {
+    let after = table.partition_point(|it| it.0 <= letter as u32);
+    after > 0 && letter as u32 <= table[after - 1].1
+}
+
+// ---- Signs of several letters ----
+
+/// The numbers of signs, as accents. They are for private use, and such letters have cells, so that no accent is one.
+const FIRST_SIGN: u32 = 0xf0000;
+const MOST_SIGNS: usize = 0x20000;
+/// Programs could go on forever. The longest emoji has ten letters, and the tags of a flag seven.
+const MOST_LETTERS: usize = 32;
+
+const JOINER: char = '\u{200d}';
+const NON_JOINER: char = '\u{200c}';
+const AS_TEXT: char = '\u{fe0e}';
+const AS_PICTURE: char = '\u{fe0f}';
+const KEYCAP: char = '\u{20e3}';
+
+/// The letters after the first one, of all signs that were seen.
+#[derive(Default)]
+struct Signs {
+    texts: Vec<Rc<str>>,
+    numbers: HashMap<Rc<str>, u32>,
+}
+
+thread_local! {
+    static SIGNS: RefCell<Signs> = RefCell::new(Signs::default());
+}
+
+/// The letters after a cell's first one, if its accent stands for several.
+fn text_of(accent: char) -> Option<Rc<str>> {
+    let number = (accent as u32).checked_sub(FIRST_SIGN)? as usize;
+    SIGNS.with(|signs| signs.borrow().texts.get(number).cloned())
+}
+
+/// Adds what a cell has after its first letter to a text.
+pub fn push_accents(text: &mut String, accent: char) {
+    match text_of(accent) {
+        Some(all) => text.push_str(&all),
+        None if accent != '\0' => text.push(accent),
+        None => {}
+    }
+}
+
+fn accents(accent: char) -> Vec<char> {
+    let mut text = String::new();
+    push_accents(&mut text, accent);
+    text.chars().collect()
+}
+
+/// The accent of a cell that has one more letter. It stays the same if there are too many.
+pub fn add(accent: char, letter: char) -> char {
+    if accent == '\0' && (letter as u32) < FIRST_SIGN {
+        return letter;
+    }
+    let mut text = String::new();
+    push_accents(&mut text, accent);
+    if text.chars().count() + 1 >= MOST_LETTERS {
+        return accent;
+    }
+    text.push(letter);
+    SIGNS.with(|signs| {
+        let mut signs = signs.borrow_mut();
+        let number = match signs.numbers.get(text.as_str()) {
+            Some(number) => *number,
+            None if signs.texts.len() < MOST_SIGNS => {
+                let number = signs.texts.len() as u32;
+                let text: Rc<str> = Rc::from(text);
+                signs.texts.push(text.clone());
+                signs.numbers.insert(text, number);
+                number
+            }
+            None => return accent,
+        };
+        char::from_u32(FIRST_SIGN + number).unwrap_or(accent)
+    })
+}
+
+fn is_tone(letter: char) -> bool {
+    ('\u{1f3fb}'..='\u{1f3ff}').contains(&letter)
+}
+
+fn is_regional(letter: char) -> bool {
+    ('\u{1f1e6}'..='\u{1f1ff}').contains(&letter)
+}
+
+/// Whether a letter that has a cell of its own belongs to the sign before it instead. Programs that ask for whole signs,
+/// with mode 2027, get what Unicode calls a grapheme cluster, and others only the emoji that nearly all count as one.
+pub fn joins(first: char, accent: char, next: char, has_signs: bool) -> bool {
+    if !has_signs && !is_regional(next) && !is_tone(next) && !is_in(&PICTURES, next) {
+        return false;
+    }
+    if has_signs {
+        let mut before = accents(accent);
+        before.insert(0, first);
+        return is_same_sign(&before, next);
+    }
+    if is_regional(next) {
+        return is_regional(first) && accent == '\0';
+    }
+    if accent == '\0' {
+        return is_tone(next) && is_in(&TINTED, first);
+    }
+    let before = accents(accent);
+    let last = before.iter().rev().copied().find(|it| *it != AS_PICTURE).unwrap_or(first);
+    if is_tone(next) { is_in(&TINTED, last) } else { before.last() == Some(&JOINER) && is_in(&PICTURES, first) }
+}
+
+/// Whether `joins` has to look at the letter before this one. For nearly all letters it hasn't.
+pub fn may_join(next: char, has_signs: bool) -> bool {
+    has_signs && next as u32 >= 0x300 || matches!(next as u32, 0x203c..=0x3299 | 0x1f000..=0x1ffff)
+}
+
+/// Whether a sign takes two cells once it has this letter too, which has `width` cells itself.
+pub fn widens(first: char, next: char, width: usize, has_signs: bool) -> bool {
+    if next == AS_PICTURE {
+        return has_signs && is_in(&SIGNS_OF_EMOJI, first);
+    }
+    width > 0 && (width == 2 || is_regional(next) || is_in(&PICTURES, next))
+}
+
+fn break_of(letter: char) -> u8 {
+    let code = letter as u32;
+    if code < 0x300 && (0x20..0x7f).contains(&code) {
+        return OTHER;
+    }
+    if (0xac00..=0xd7a3).contains(&code) {
+        return if (code - 0xac00) % 28 == 0 { HANGUL_LV } else { HANGUL_LVT };
+    }
+    value_in(&BREAKS, code).unwrap_or(OTHER)
+}
+
+/// Whether there is no end of a grapheme cluster between a part of one and the letter after it, by UAX #29.
+pub fn is_same_sign(before: &[char], next: char) -> bool {
+    let Some(last) = before.last() else {
+        return false;
+    };
+    let (left, right) = (break_of(*last), break_of(next));
+    match (left, right) {
+        (CONTROL, CONTROL) => return *last == '\r' && next == '\n',
+        (CONTROL, _) | (_, CONTROL) => return false,
+        (_, EXTEND | ZWJ | SPACING) | (PREPEND, _) => return true,
+        (HANGUL_L, HANGUL_L | HANGUL_V | HANGUL_LV | HANGUL_LVT) => return true,
+        (HANGUL_LV | HANGUL_V, HANGUL_V | HANGUL_T) | (HANGUL_LVT | HANGUL_T, HANGUL_T) => return true,
+        (REGIONAL, REGIONAL) => return before.iter().rev().take_while(|it| is_regional(**it)).count() % 2 == 1,
+        _ => {}
+    }
+    if left == ZWJ && is_in(&PICTURES, next) {
+        let rest = &before[..before.len() - 1];
+        if rest.iter().rev().find(|it| break_of(**it) != EXTEND).map_or(false, |it| is_in(&PICTURES, *it)) {
+            return true;
+        }
+    }
+    // Consonants with a link between them.
+    if is_in(&CONSONANTS, next) {
+        let mut is_linked = false;
+        for letter in before.iter().rev() {
+            if is_in(&LINKERS, *letter) {
+                is_linked = true;
+            } else if is_in(&CONSONANTS, *letter) {
+                return is_linked;
+            } else if *letter == NON_JOINER || !matches!(break_of(*letter), EXTEND | ZWJ) {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a cell shows an emoji, and not a letter of a font.
+fn is_picture(first: char, rest: &[char]) -> bool {
+    if rest.first() == Some(&AS_TEXT) {
+        return false;
+    }
+    screen::is_emoji(first)
+        || rest.contains(&AS_PICTURE)
+        || is_regional(first) && rest.first().map_or(false, |it| is_regional(*it))
+        || is_in(&PICTURES, first) && rest.iter().any(|it| is_tone(*it) || is_in(&PICTURES, *it))
+}
+
+/// Whether an emoji was made from a letter with one cell, so that it is drawn over the empty one after it too.
+pub fn is_large(first: char, accent: char) -> bool {
+    accent == AS_PICTURE || accent as u32 >= FIRST_SIGN && is_picture(first, &accents(accent))
+}
+
+/// Letters that show nothing, and only change others.
+fn is_silent(letter: char) -> bool {
+    matches!(letter as u32, 0xad | 0x34f | 0x61c | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e
+        | 0x2060..=0x206f | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 | 0xfff0..=0xfff8 | 0xe0000..=0xe0fff)
+}
+
+/// The letter that is another one with an accent, or a syllable of Korean. macOS leaves both apart in the names of files.
+fn compose(first: char, next: char) -> Option<char> {
+    let (first, next) = (first as u32, next as u32);
+    let code = match (first, next) {
+        (0x1100..=0x1112, 0x1161..=0x1175) => 0xac00 + ((first - 0x1100) * 21 + next - 0x1161) * 28,
+        (0xac00..=0xd7a3, 0x11a8..=0x11c2) if (first - 0xac00) % 28 == 0 => first + next - 0x11a7,
+        _ => COMPOSED[COMPOSED.binary_search_by_key(&(first, next), |it| (it.0, it.1)).ok()?].2,
+    };
+    char::from_u32(code)
+}
+
+// ---- From right to left ----
+
+/// The most levels that letters can be nested in, and pairs of brackets that can be open.
+const DEEPEST: u8 = 125;
+const MOST_BRACKETS: usize = 63;
+
+/// In which order the letters of a line show.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Order {
+    /// Whether the line as a whole goes from right to left.
+    pub is_rtl: bool,
+    /// How deep each letter is nested. Those with an odd number go from right to left.
+    pub levels: Vec<u8>,
+    /// The letter that shows in each place, from the left.
+    pub logical: Vec<usize>,
+    /// The place that each letter shows in.
+    pub visual: Vec<usize>,
+}
+
+fn direction(letter: char) -> u8 {
+    value_in(&DIRECTIONS, letter as u32).unwrap_or(L)
+}
+
+/// Whether a letter goes from right to left. Nearly every letter that is asked about is found not to at once.
+fn is_backwards(letter: char) -> bool {
+    matches!(letter as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff)
+        && matches!(direction(letter), R | AL)
+}
+
+/// Orders the letters of a line by Unicode's bidirectional algorithm, UAX #9. `is_rtl` is where the line starts, or none
+/// to go by its first letter that has a direction. Returns none for a line that has no letters from right to left.
+pub fn order(letters: &[char], is_rtl: Option<bool>) -> Option<Order> {
+    if is_rtl != Some(true) && !letters.iter().any(|letter| is_backwards(*letter)) {
+        return None;
+    }
+    let (base, levels) = levels(letters, is_rtl);
+    Some(arrange(base, levels))
+}
+
+fn arrange(base: u8, levels: Vec<u8>) -> Order {
+    let logical = reorder(&levels);
+    let mut visual = vec![0; logical.len()];
+    for (place, letter) in logical.iter().enumerate() {
+        visual[*letter] = place;
+    }
+    Order { is_rtl: base & 1 == 1, levels, logical, visual }
+}
+
+/// Which letter shows in each place: rule L2.
+pub fn reorder(levels: &[u8]) -> Vec<usize> {
+    let mut places: Vec<usize> = (0..levels.len()).collect();
+    let highest = levels.iter().copied().max().unwrap_or(0);
+    let Some(lowest) = levels.iter().copied().filter(|level| level & 1 == 1).min() else {
+        return places;
+    };
+    for level in (lowest..=highest).rev() {
+        let mut at = 0;
+        while at < levels.len() {
+            let end = levels[at..].iter().position(|it| *it < level).map_or(levels.len(), |it| at + it);
+            // The levels stay where they were, since a run that is turned has only such levels in it.
+            places[at..end].reverse();
+            at = end + 1;
+        }
+    }
+    places
+}
+
+/// The first letter with a direction decides: rules P2 and P3. What is isolated doesn't count.
+fn first_direction(classes: &[u8], ends: &[usize], from: usize, to: usize) -> Option<u8> {
+    let mut at = from;
+    while at < to {
+        match classes[at] {
+            L => return Some(0),
+            R | AL => return Some(1),
+            LRI | RLI | FSI => at = ends[at],
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The level of a line, and that of each of its letters.
+pub fn levels(letters: &[char], is_rtl: Option<bool>) -> (u8, Vec<u8>) {
+    let count = letters.len();
+    let classes: Vec<u8> = letters.iter().map(|letter| direction(*letter)).collect();
+
+    // Where each isolated part ends, or the end of the line. The other way around, zero is for ends without a start.
+    let mut ends = vec![count; count];
+    let mut has_start = vec![false; count];
+    let mut open: Vec<usize> = Vec::new();
+    for at in 0..count {
+        match classes[at] {
+            LRI | RLI | FSI => open.push(at),
+            PDI => {
+                if let Some(start) = open.pop() {
+                    ends[start] = at;
+                    has_start[at] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let base = match is_rtl {
+        Some(is_rtl) => is_rtl as u8,
+        None => first_direction(&classes, &ends, 0, count).unwrap_or(0),
+    };
+
+    // Rules X1 to X9: the levels that the text asks for. `kept` are the letters that the rest of the rules see.
+    let mut levels = vec![base; count];
+    let mut types = classes.clone();
+    let mut kept: Vec<usize> = Vec::with_capacity(count);
+    // The level, the class that all letters get or ON for none, and whether it is isolated.
+    let mut stack: Vec<(u8, u8, bool)> = vec![(base, ON, false)];
+    let (mut lost_isolates, mut lost_parts, mut isolates) = (0usize, 0usize, 0usize);
+    for at in 0..count {
+        let (level, forced, is_isolated) = stack.last().copied().unwrap_or((base, ON, false));
+        let odd = (level + 1) | 1;
+        let even = (level + 2) & !1;
+        match classes[at] {
+            class @ (RLE | LRE | RLO | LRO) => {
+                let next = if matches!(class, RLE | RLO) { odd } else { even };
+                if next <= DEEPEST && lost_isolates == 0 && lost_parts == 0 {
+                    stack.push((next, match class { RLO => R, LRO => L, _ => ON }, false));
+                } else if lost_isolates == 0 {
+                    lost_parts += 1;
+                }
+                continue;
+            }
+            PDF => {
+                if lost_isolates == 0 && lost_parts > 0 {
+                    lost_parts -= 1;
+                } else if lost_isolates == 0 && !is_isolated && stack.len() > 1 {
+                    stack.pop();
+                }
+                continue;
+            }
+            BN => continue,
+            class @ (RLI | LRI | FSI) => {
+                levels[at] = level;
+                if forced != ON {
+                    types[at] = forced;
+                }
+                let is_rtl = class == RLI || class == FSI && first_direction(&classes, &ends, at + 1, ends[at]) == Some(1);
+                let next = if is_rtl { odd } else { even };
+                if next <= DEEPEST && lost_isolates == 0 && lost_parts == 0 {
+                    isolates += 1;
+                    stack.push((next, ON, true));
+                } else {
+                    lost_isolates += 1;
+                }
+            }
+            PDI => {
+                if lost_isolates > 0 {
+                    lost_isolates -= 1;
+                } else if isolates > 0 {
+                    lost_parts = 0;
+                    while stack.pop().map_or(false, |it| !it.2) {}
+                    isolates -= 1;
+                }
+                let (level, forced, _) = stack.last().copied().unwrap_or((base, ON, false));
+                levels[at] = level;
+                if forced != ON {
+                    types[at] = forced;
+                }
+            }
+            B => levels[at] = base,
+            _ => {
+                levels[at] = level;
+                if forced != ON {
+                    types[at] = forced;
+                }
+            }
+        }
+        kept.push(at);
+    }
+
+    // Rule X10: runs of one level, and those that isolated parts are between are one sequence.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for at in 1..=kept.len() {
+        if at == kept.len() || levels[kept[at]] != levels[kept[start]] {
+            if start < at {
+                runs.push((start, at));
+            }
+            start = at;
+        }
+    }
+    // The run that starts with each end of an isolated part.
+    let mut run_at = HashMap::new();
+    for (number, run) in runs.iter().enumerate() {
+        if has_start[kept[run.0]] {
+            run_at.insert(kept[run.0], number);
+        }
+    }
+    let mut sequence: Vec<usize> = Vec::new();
+    for run in runs.iter() {
+        if has_start[kept[run.0]] {
+            continue;
+        }
+        sequence.clear();
+        let mut last = *run;
+        loop {
+            sequence.extend_from_slice(&kept[last.0..last.1]);
+            let end = kept[last.1 - 1];
+            match run_at.get(&ends[end]) {
+                Some(next) if matches!(classes[end], LRI | RLI | FSI) => last = runs[*next],
+                _ => break,
+            }
+        }
+        let level = levels[kept[run.0]];
+        let before = if run.0 > 0 { levels[kept[run.0 - 1]] } else { base };
+        let is_open = matches!(classes[kept[last.1 - 1]], LRI | RLI | FSI);
+        let after = if last.1 < kept.len() && !is_open { levels[kept[last.1]] } else { base };
+        let toward = |other: u8| if level.max(other) & 1 == 1 { R } else { L };
+        resolve(letters, &classes, &mut types, &sequence, level, toward(before), toward(after));
+    }
+
+    // Rules I1 and I2.
+    for at in kept.iter() {
+        levels[*at] += match (levels[*at] & 1, types[*at]) {
+            (0, R) | (1, L | EN | AN) => 1,
+            (0, EN | AN) => 2,
+            _ => 0,
+        };
+    }
+    // Rule L1: blanks at the end and before tabs. What the rules above don't see goes with the letter before it.
+    let mut is_end = true;
+    for at in (0..count).rev() {
+        match classes[at] {
+            S | B => is_end = true,
+            WS | FSI | LRI | RLI | PDI | LRE | LRO | RLE | RLO | PDF | BN => {}
+            _ => is_end = false,
+        }
+        if is_end {
+            levels[at] = base;
+        }
+    }
+    let mut before = base;
+    for at in 0..count {
+        if matches!(classes[at], LRE | LRO | RLE | RLO | PDF | BN) {
+            levels[at] = before;
+        }
+        before = levels[at];
+    }
+    (base, levels)
+}
+
+/// Finds the direction of each letter of a sequence, whose places are in `all`: rules W1 to N2. `before` and `after` are
+/// the directions at its ends.
+fn resolve(letters: &[char], classes: &[u8], types: &mut [u8], all: &[usize], level: u8, before: u8, after: u8) {
+    let own = if level & 1 == 1 { R } else { L };
+
+    let mut last = before;
+    for at in all.iter() {
+        if types[*at] == NSM {
+            types[*at] = if matches!(last, LRI | RLI | FSI | PDI) { ON } else { last };
+        }
+        last = types[*at];
+    }
+    let mut strong = before;
+    for at in all.iter() {
+        match types[*at] {
+            L | R => strong = types[*at],
+            AL => {
+                strong = AL;
+                types[*at] = R;
+            }
+            EN if strong == AL => types[*at] = AN,
+            _ => {}
+        }
+    }
+    for index in 1..all.len().saturating_sub(1) {
+        let (left, here, right) = (types[all[index - 1]], types[all[index]], types[all[index + 1]]);
+        if left == right && (here == ES && left == EN || here == CS && matches!(left, EN | AN)) {
+            types[all[index]] = left;
+        }
+    }
+    let mut index = 0;
+    while index < all.len() {
+        if types[all[index]] != ET {
+            index += 1;
+            continue;
+        }
+        let end = all[index..].iter().position(|at| types[*at] != ET).map_or(all.len(), |it| index + it);
+        if index > 0 && types[all[index - 1]] == EN || end < all.len() && types[all[end]] == EN {
+            all[index..end].iter().for_each(|at| types[*at] = EN);
+        }
+        index = end;
+    }
+    let mut strong = before;
+    for at in all.iter() {
+        match types[*at] {
+            ES | ET | CS => types[*at] = ON,
+            L | R => strong = types[*at],
+            EN if strong == L => types[*at] = L,
+            _ => {}
+        }
+    }
+
+    // Rule N0: brackets go with what is between them. Numbers count as from right to left here.
+    let side = |class: u8| match class {
+        L => Some(L),
+        R | EN | AN => Some(R),
+        _ => None,
+    };
+    for (open, close) in brackets(letters, types, all) {
+        let mut found = None;
+        for at in all[open + 1..close].iter() {
+            if let Some(inside) = side(types[*at]) {
+                found = Some(inside);
+                if inside == own {
+                    break;
+                }
+            }
+        }
+        let Some(mut to) = found else {
+            continue;
+        };
+        if to != own && all[..open].iter().rev().find_map(|at| side(types[*at])).unwrap_or(before) != to {
+            to = own;
+        }
+        for bracket in [open, close] {
+            types[all[bracket]] = to;
+            for at in all[bracket + 1..].iter().take_while(|at| classes[**at] == NSM) {
+                types[*at] = to;
+            }
+        }
+    }
+
+    // Rules N1 and N2: the rest goes with what is on both sides, or with the level.
+    let mut index = 0;
+    let mut left = before;
+    while index < all.len() {
+        if let Some(found) = side(types[all[index]]) {
+            left = found;
+            index += 1;
+            continue;
+        }
+        let end = all[index..].iter().position(|at| side(types[*at]).is_some()).map_or(all.len(), |it| index + it);
+        let right = if end < all.len() { side(types[all[end]]).unwrap_or(own) } else { after };
+        all[index..end].iter().for_each(|at| types[*at] = if left == right { left } else { own });
+        index = end;
+    }
+}
+
+/// The pairs of brackets in a sequence, by where they open: definition BD16.
+fn brackets(letters: &[char], types: &[u8], all: &[usize]) -> Vec<(usize, usize)> {
+    // These two are the same as others.
+    let same = |code: u32| match code {
+        0x2329 => 0x3008,
+        0x232a => 0x3009,
+        _ => code,
+    };
+    let mut open: Vec<(u32, usize)> = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, at) in all.iter().enumerate() {
+        if types[*at] != ON {
+            continue;
+        }
+        let code = letters[*at] as u32;
+        let Ok(found) = BRACKETS.binary_search_by_key(&code, |it| it.0) else {
+            continue;
+        };
+        let (_, other, is_open) = BRACKETS[found];
+        if is_open {
+            if open.len() == MOST_BRACKETS {
+                return Vec::new();
+            }
+            open.push((same(other), index));
+        } else if let Some(place) = open.iter().rposition(|it| it.0 == same(code)) {
+            pairs.push((open[place].1, index));
+            open.truncate(place);
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
+/// What a letter from right to left looks like: a bracket opens to the other side.
+pub fn mirror(letter: char) -> char {
+    match MIRRORS.binary_search_by_key(&(letter as u32), |it| it.0) {
+        Ok(found) => char::from_u32(MIRRORS[found].1).unwrap_or(letter),
+        Err(_) => letter,
+    }
+}
+
+/// The order of a row's cells, or none if they are in the order that they are in memory. A row starts on the left, as
+/// programs expect that place their text themselves. Lines and boxes keep what is on their sides apart.
+pub fn order_of(row: &Row) -> Option<Order> {
+    if !row.cells.iter().any(|cell| cell.letter >= '\u{590}' && is_backwards(cell.letter)) {
+        return None;
+    }
+    let mut letters: Vec<char> = Vec::with_capacity(row.cells.len());
+    let mut places = Vec::with_capacity(row.cells.len());
+    for cell in row.cells.iter() {
+        if cell.flags & TAIL == 0 || places.is_empty() {
+            places.push(letters.len());
+            letters.push(match cell.letter {
+                _ if cell.flags & IMAGE != 0 => 'a',
+                '\u{2500}'..='\u{259f}' => '\t',
+                letter => letter,
+            });
+            if cell.accent != '\0' {
+                letters.extend(accents(cell.accent));
+            }
+        } else {
+            places.push(places[places.len() - 1]);
+        }
+    }
+    let (base, levels) = levels(&letters, Some(false));
+    let mut order = arrange(base, places.iter().map(|at| levels[*at]).collect());
+    // A wide letter's first cell stays on the left of its second one.
+    for left in 1..order.logical.len() {
+        let (first, second) = (order.logical[left], order.logical[left - 1]);
+        if second == first + 1 && row.cells[second].flags & TAIL != 0 && row.cells[first].flags & WIDE != 0 {
+            order.logical.swap(left - 1, left);
+            order.visual.swap(first, second);
+        }
+    }
+    Some(order)
+}
+
+/// Which column of a line is at a column of the screen, and whether a place in its right half is in the half that comes
+/// later in the text.
+pub fn logical(row: &Row, column: usize, is_right: bool) -> (usize, bool) {
+    match order_of(row) {
+        Some(order) if column < order.logical.len() => {
+            let at = order.logical[column];
+            (at, is_right != (order.levels[at] & 1 == 1))
+        }
+        _ => (column, is_right),
+    }
+}
+
+// ---- Glyphs from a font's tables ----
+
+/// Bits of what a feature is for: everything, or letters with one of the forms that joining needs.
+const ALWAYS: u32 = 1;
+const ALONE: u32 = 2;
+const AT_END: u32 = 4;
+const BETWEEN: u32 = 8;
+const AT_START: u32 = 16;
+
+/// How much work one text may be, and how many glyphs it may grow to. Only a damaged font needs more.
+const MOST_STEPS: usize = 200_000;
+const MOST_GLYPHS: usize = 2048;
+const DEEPEST_LOOKUP: usize = 8;
+
+/// A glyph of a shaped text.
+#[derive(Clone, Copy, Debug)]
+pub struct Sign {
+    pub glyph: u16,
+    /// The cell of the letter that it came from.
+    pub cell: usize,
+    pub is_mark: bool,
+    /// Whether the font says where on its letter this mark goes. `x` and `y` are from where that letter starts.
+    pub is_placed: bool,
+    /// And whether that place is on another mark, so that they aren't on top of each other.
+    is_on_mark: bool,
+    pub x: f32,
+    pub y: f32,
+    forms: u32,
+    /// From GDEF: 1 is a letter, 2 a ligature, 3 a mark and 4 a part. Marks have classes of their own.
+    class: usize,
+    mark_class: usize,
+    /// Which ligature it belongs to, and to which part of that, counted from one.
+    ligature: u32,
+    part: usize,
+}
+
+/// One rule of how glyphs change or move, with the tables that it consists of.
+struct Lookup {
+    kind: u16,
+    flags: usize,
+    /// A list of the marks that it sees, if its flags say so.
+    set: usize,
+    tables: Vec<usize>,
+    /// Glyphs that it can start at, by the last bits of their numbers. Most rules are done with after a look at this.
+    starts: [u64; 8],
+}
+
+impl Lookup {
+    fn may_start(&self, glyph: u16) -> bool {
+        self.starts[glyph as usize >> 6 & 7] >> (glyph & 63) & 1 == 1
+    }
+
+    fn start_with(&mut self, glyph: usize) {
+        self.starts[glyph >> 6 & 7] |= 1 << (glyph & 63);
+    }
+}
+
+fn number(data: &[u8], at: usize) -> Option<usize> {
+    font::u16_at(data, at).map(|it| it as usize)
+}
+
+/// Where a table is that another one has the place of, or none if there is no such table.
+fn below(data: &[u8], table: usize, at: usize) -> Option<usize> {
+    match number(data, at)? {
+        0 => None,
+        offset => Some(table + offset),
+    }
+}
+
+/// Reads the rules of GSUB, or of GPOS.
+fn read_lookups(data: &[u8], is_places: bool) -> Vec<Lookup> {
+    let mut all = Vec::new();
+    // Tables, and glyphs in their lists. A damaged font could have the same ones again and again.
+    let mut room = (100_000, 2_000_000);
+    let Some(list) = below(data, 0, 8) else {
+        return all;
+    };
+    for index in 0..number(data, list).unwrap_or(0) {
+        // Rules name each other by number, so a damaged one keeps its place.
+        let mut lookup = Lookup { kind: 0, flags: 0, set: 0, tables: Vec::new(), starts: [0; 8] };
+        let _ = read_lookup(data, list, index, is_places, &mut lookup, &mut room);
+        all.push(lookup);
+    }
+    all
+}
+
+fn read_lookup(data: &[u8], list: usize, index: usize, is_places: bool, to: &mut Lookup, room: &mut (usize, usize)) -> Option<()> {
+    let start = below(data, list, list + 2 + index * 2)?;
+    let kind = number(data, start)?;
+    let count = number(data, start + 4)?;
+    to.flags = number(data, start + 2)?;
+    if to.flags & 0x10 != 0 {
+        to.set = number(data, start + 6 + count * 2)?;
+    }
+    for each in 0..count {
+        room.0 = room.0.checked_sub(1)?;
+        let mut table = below(data, start, start + 6 + each * 2)?;
+        let mut real = kind;
+        if kind == if is_places { 9 } else { 7 } {
+            real = number(data, table + 2)?;
+            table = table.checked_add(font::u32_at(data, table + 4)? as usize)?;
+        }
+        to.kind = real as u16;
+        let first = if is_places || !matches!(real, 5 | 6) || number(data, table)? != 3 {
+            below(data, table, table + 2)
+        } else if real == 5 {
+            below(data, table, table + 6)
+        } else {
+            let before = number(data, table + 2)?;
+            below(data, table, table + 6 + before * 2)
+        };
+        let Some(first) = first else {
+            continue;
+        };
+        to.tables.push(table);
+        let is_list = number(data, first)? == 1;
+        for at in 0..number(data, first + 2)? {
+            let (from, end) = if is_list {
+                (number(data, first + 4 + at * 2)?, number(data, first + 4 + at * 2)?)
+            } else {
+                (number(data, first + 4 + at * 6)?, number(data, first + 6 + at * 6)?)
+            };
+            if end >= from + 511 || room.1 < 512 {
+                to.starts = [u64::MAX; 8];
+                break;
+            }
+            room.1 -= (end + 1).saturating_sub(from) + 1;
+            (from..=end).for_each(|glyph| to.start_with(glyph));
+        }
+    }
+    Some(())
+}
+
+/// The rules of each feature that a font has for a script, or for any, if it says nothing of this one.
+fn read_features(data: &[u8], script: [u8; 4]) -> Option<Vec<([u8; 4], Vec<usize>)>> {
+    let (scripts, features) = (below(data, 0, 4)?, below(data, 0, 6)?);
+    let find = |wanted: [u8; 4]| {
+        let index = (0..number(data, scripts)?).find(|it| data.get(scripts + 2 + it * 6..scripts + 6 + it * 6) == Some(&wanted[..]))?;
+        below(data, scripts, scripts + 6 + index * 6)
+    };
+    let own = find(script).or_else(|| find(*b"DFLT")).or_else(|| find(*b"latn"))?;
+    let system = below(data, own, own)?;
+    let mut all = Vec::new();
+    for index in 0..number(data, system + 4)? {
+        let record = features + 2 + number(data, system + 6 + index * 2)? * 6;
+        let name: [u8; 4] = data.get(record..record + 4)?.try_into().ok()?;
+        let feature = below(data, features, record + 4)?;
+        let count = number(data, feature + 2)?;
+        all.push((name, (0..count).filter_map(|it| number(data, feature + 4 + it * 2)).collect()));
+    }
+    Some(all)
+}
+
+/// What to do for a script: the rules of each step, with the letters they are for, and the rules that place marks.
+struct Plan {
+    steps: Vec<Vec<(usize, u32)>>,
+    marks: Vec<usize>,
+}
+
+/// What is wanted of a font.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Want {
+    /// Letters with their accents.
+    Letters,
+    Ligatures,
+    /// Letters that join their neighbours.
+    Joined,
+    /// The same, but each in a cell of its own.
+    Apart,
+}
+
+/// Features that a person chose, or doesn't want.
+pub type Chosen = Vec<([u8; 4], bool)>;
+
+/// Reads names of features, such as `ss01 zero -calt`.
+pub fn read_chosen(text: &str) -> Chosen {
+    let mut all = Vec::new();
+    for word in text.split([' ', ',', ';']) {
+        let (name, value) = word.split_once('=').unwrap_or((word, "1"));
+        let is_on = !name.starts_with('-') && !matches!(value, "0" | "off");
+        if let Ok(name) = name.trim_start_matches(['+', '-']).as_bytes().try_into() {
+            all.push((name, is_on));
+        }
+    }
+    all
+}
+
+/// A font's rules, ready for use.
+pub struct Shaper {
+    pub font: Rc<Font>,
+    changes: Vec<Lookup>,
+    places: Vec<Lookup>,
+    plans: HashMap<([u8; 4], Want), Rc<Plan>>,
+}
+
+impl Shaper {
+    pub fn new(font: Rc<Font>) -> Shaper {
+        let changes = font.table(b"GSUB").map_or(Vec::new(), |data| read_lookups(data, false));
+        let places = font.table(b"GPOS").map_or(Vec::new(), |data| read_lookups(data, true));
+        Shaper { font, changes, places, plans: HashMap::new() }
+    }
+
+    fn plan(&mut self, script: [u8; 4], want: Want, chosen: &Chosen) -> Rc<Plan> {
+        if let Some(known) = self.plans.get(&(script, want)) {
+            return known.clone();
+        }
+        let of = |table: &[u8]| self.font.table(table).and_then(|data| read_features(data, script)).unwrap_or(Vec::new());
+        let features = of(b"GSUB");
+        let step = |names: &[(&[u8; 4], u32)]| {
+            let mut rules: Vec<(usize, u32)> = Vec::new();
+            for (name, forms) in names.iter() {
+                for rule in features.iter().filter(|it| it.0 == **name).flat_map(|it| it.1.iter()) {
+                    rules.push((*rule, *forms));
+                }
+            }
+            // The font's own order counts, and not that of the features.
+            rules.sort();
+            rules.dedup_by(|one, other| one.0 == other.0 && { other.1 |= one.1; true });
+            rules
+        };
+        let steps = if matches!(want, Want::Letters | Want::Ligatures) {
+            let mut names: Vec<(&[u8; 4], u32)> = vec![(b"ccmp", ALWAYS), (b"locl", ALWAYS)];
+            if want == Want::Ligatures {
+                names.extend([(b"calt", ALWAYS), (b"liga", ALWAYS), (b"clig", ALWAYS), (b"rlig", ALWAYS)]);
+            }
+            for (name, is_on) in chosen.iter() {
+                names.retain(|it| it.0 != name);
+                if *is_on {
+                    names.push((name, ALWAYS));
+                }
+            }
+            vec![step(&names)]
+        } else {
+            let mut steps = vec![step(&[(b"ccmp", ALWAYS), (b"locl", ALWAYS)])];
+            for form in [(b"isol", ALONE), (b"fina", AT_END), (b"medi", BETWEEN), (b"init", AT_START)] {
+                steps.push(step(&[form]));
+            }
+            if want == Want::Joined {
+                steps.push(step(&[(b"rlig", ALWAYS)]));
+            }
+            steps.push(step(&[(b"calt", ALWAYS)]));
+            steps
+        };
+        let mut marks: Vec<usize> = of(b"GPOS").into_iter().filter(|it| matches!(&it.0, b"mark" | b"mkmk")).flat_map(|it| it.1).collect();
+        marks.sort();
+        marks.dedup();
+        let plan = Rc::new(Plan { steps, marks });
+        self.plans.insert((script, want), plan.clone());
+        plan
+    }
+
+    /// Turns letters into glyphs. Each letter comes with its cell, and with which of the forms it needs.
+    pub fn shape(&mut self, letters: &[(char, usize, u32)], script: [u8; 4], want: Want, chosen: &Chosen) -> Vec<Sign> {
+        let plan = self.plan(script, want, chosen);
+        let mut work = Work {
+            data: self.font.table(b"GSUB").unwrap_or(&[]),
+            kinds: self.font.table(b"GDEF").unwrap_or(&[]),
+            lookups: &self.changes,
+            signs: Vec::with_capacity(letters.len()),
+            steps: 0,
+            ligatures: 0,
+        };
+        for (letter, cell, forms) in letters.iter() {
+            let is_mark = screen::width_of(*letter) == 0;
+            let mut sign = Sign {
+                glyph: 0, cell: *cell, is_mark, is_placed: false, is_on_mark: false, x: 0.0, y: 0.0, forms: forms | ALWAYS,
+                class: if is_mark { 3 } else { 1 }, mark_class: 0, ligature: 0, part: 0,
+            };
+            work.change(&mut sign, self.font.glyph(*letter));
+            work.signs.push(sign);
+        }
+        for step in plan.steps.iter() {
+            for (number, forms) in step.iter() {
+                work.run(*number, *forms);
+            }
+        }
+        if work.signs.iter().any(|it| it.is_mark) {
+            work.data = self.font.table(b"GPOS").unwrap_or(&[]);
+            work.lookups = &self.places;
+            for number in plan.marks.iter() {
+                work.place(*number);
+            }
+        }
+        work.signs
+    }
+}
+
+/// How the glyphs around one are named: by number, by class, or by a list for each.
+#[derive(Clone, Copy)]
+enum By {
+    Glyph,
+    /// By a table of classes, or none if all are in the same one.
+    Class(Option<usize>),
+    List(usize),
+}
+
+/// A text while its glyphs change. Letters are in the order that they are read in, whatever their direction.
+struct Work<'a> {
+    data: &'a [u8],
+    /// GDEF, which says what kind of a glyph each one is.
+    kinds: &'a [u8],
+    lookups: &'a [Lookup],
+    signs: Vec<Sign>,
+    steps: usize,
+    ligatures: u32,
+}
+
+impl<'a> Work<'a> {
+    fn number(&self, at: usize) -> Option<usize> {
+        number(self.data, at)
+    }
+
+    fn change(&self, sign: &mut Sign, glyph: u16) {
+        sign.glyph = glyph;
+        if let Some(classes) = below(self.kinds, 0, 4) {
+            sign.class = font::class_of(self.kinds, classes, glyph).unwrap_or(0);
+            // Some fonts call accents letters, if those have a width of their own.
+            sign.is_mark = sign.class == 3 || sign.is_mark && sign.class != 2;
+        }
+        sign.mark_class = below(self.kinds, 0, 10).and_then(|classes| font::class_of(self.kinds, classes, glyph)).unwrap_or(0);
+    }
+
+    /// Whether a rule doesn't see a glyph.
+    fn is_unseen(&self, sign: &Sign, flags: usize, set: usize) -> bool {
+        match sign.class {
+            1 => flags & 2 != 0,
+            2 => flags & 4 != 0,
+            3 if flags & 8 != 0 => true,
+            3 if flags & 0x10 != 0 => !self.is_in_set(set, sign.glyph).unwrap_or(false),
+            3 => flags >> 8 != 0 && flags >> 8 != sign.mark_class,
+            _ => false,
+        }
+    }
+
+    fn is_in_set(&self, set: usize, glyph: u16) -> Option<bool> {
+        if number(self.kinds, 2)? < 2 {
+            return None;
+        }
+        let sets = below(self.kinds, 0, 12)?;
+        if set >= number(self.kinds, sets + 2)? {
+            return None;
+        }
+        let list = sets.checked_add(font::u32_at(self.kinds, sets + 4 + set * 4)? as usize)?;
+        Some(font::coverage(self.kinds, list, glyph).is_some())
+    }
+
+    /// Does what a rule says, wherever it applies.
+    fn run(&mut self, number: usize, forms: u32) {
+        let Some(lookup) = self.lookups.get(number) else {
+            return;
+        };
+        let is_from_end = lookup.kind == 8;
+        let mut at = if is_from_end { self.signs.len().wrapping_sub(1) } else { 0 };
+        while at < self.signs.len() && self.steps < MOST_STEPS {
+            let (sign, count) = (&self.signs[at], self.signs.len());
+            let mut next = None;
+            if sign.forms & forms != 0 && lookup.may_start(sign.glyph) && !self.is_unseen(sign, lookup.flags, lookup.set) {
+                next = self.apply(number, at, 0);
+            }
+            at = match next {
+                _ if is_from_end => at.wrapping_sub(1),
+                Some(next) if next > at || self.signs.len() < count => next,
+                _ => at + 1,
+            };
+        }
+    }
+
+    /// Applies a rule at one place. Returns where the text goes on after what it matched.
+    fn apply(&mut self, number: usize, at: usize, depth: usize) -> Option<usize> {
+        self.steps += 1;
+        if depth > DEEPEST_LOOKUP || self.steps > MOST_STEPS || at >= self.signs.len() {
+            return None;
+        }
+        let lookups: &'a [Lookup] = self.lookups;
+        let lookup = lookups.get(number)?;
+        for table in lookup.tables.iter() {
+            let next = match lookup.kind {
+                1 => self.single(*table, at),
+                2 => self.several(*table, at),
+                3 => self.other(*table, at),
+                4 => self.ligature(lookup, *table, at),
+                5 | 6 => self.context(lookup, *table, at, depth),
+                8 => self.backwards(lookup, *table, at),
+                _ => None,
+            };
+            if next.is_some() {
+                return next;
+            }
+        }
+        None
+    }
+
+    /// Where a glyph is in the list that a table starts with.
+    fn index(&self, table: usize, at: usize) -> Option<usize> {
+        font::coverage(self.data, below(self.data, table, table + 2)?, self.signs[at].glyph)
+    }
+
+    fn set(&mut self, at: usize, glyph: usize) {
+        let mut sign = self.signs[at];
+        self.change(&mut sign, glyph as u16);
+        self.signs[at] = sign;
+    }
+
+    fn single(&mut self, table: usize, at: usize) -> Option<usize> {
+        let index = self.index(table, at)?;
+        let glyph = if self.number(table)? == 1 {
+            self.signs[at].glyph.wrapping_add(self.number(table + 4)? as u16) as usize
+        } else {
+            if index >= self.number(table + 4)? {
+                return None;
+            }
+            self.number(table + 6 + index * 2)?
+        };
+        self.set(at, glyph);
+        Some(at + 1)
+    }
+
+    /// One glyph becomes several, or none.
+    fn several(&mut self, table: usize, at: usize) -> Option<usize> {
+        let index = self.index(table, at)?;
+        let list = below(self.data, table, table + 6 + index * 2)?;
+        let count = self.number(list)?;
+        if self.signs.len() + count > MOST_GLYPHS {
+            return None;
+        }
+        let glyphs = (0..count).map(|it| self.number(list + 2 + it * 2)).collect::<Option<Vec<usize>>>()?;
+        let old = self.signs.remove(at);
+        for (index, glyph) in glyphs.into_iter().enumerate() {
+            let mut sign = old;
+            self.change(&mut sign, glyph as u16);
+            self.signs.insert(at + index, sign);
+        }
+        Some(at + count)
+    }
+
+    /// The first of a glyph's alternatives.
+    fn other(&mut self, table: usize, at: usize) -> Option<usize> {
+        let index = self.index(table, at)?;
+        let list = below(self.data, table, table + 6 + index * 2)?;
+        if self.number(list)? == 0 {
+            return None;
+        }
+        self.set(at, self.number(list + 2)?);
+        Some(at + 1)
+    }
+
+    fn ligature(&mut self, lookup: &Lookup, table: usize, at: usize) -> Option<usize> {
+        let index = self.index(table, at)?;
+        let set = below(self.data, table, table + 6 + index * 2)?;
+        for each in 0..self.number(set)? {
+            let own = below(self.data, set, set + 2 + each * 2)?;
+            let (glyph, parts) = (self.number(own)?, self.number(own + 2)?);
+            let Some(places) = self.follow(lookup, By::Glyph, own + 4, parts.checked_sub(1)?, at, false) else {
+                continue;
+            };
+            let first = self.signs[at];
+            // Marks of different parts of a ligature don't become one.
+            let belongs = |place: &usize| {
+                let sign = &self.signs[*place];
+                (sign.ligature, sign.part) == (first.ligature, first.part) || first.part == 0 && (sign.part == 0 || sign.ligature == first.ligature)
+            };
+            if !places.iter().all(belongs) {
+                continue;
+            }
+            let last = places.last().copied().unwrap_or(at);
+            // A letter with its accents, or several accents, are no ligature that others could be on a part of.
+            if !first.is_mark && places.iter().any(|place| !self.signs[*place].is_mark) {
+                self.ligatures += 1;
+                // Marks between the parts stay on theirs.
+                let mut part = 1;
+                for place in at + 1..=last {
+                    if places.contains(&place) {
+                        part += 1;
+                    } else {
+                        (self.signs[place].ligature, self.signs[place].part) = (self.ligatures, part);
+                    }
+                }
+                (self.signs[at].ligature, self.signs[at].part) = (self.ligatures, 0);
+            }
+            for place in places.iter().rev() {
+                self.signs[at].cell = self.signs[at].cell.min(self.signs[*place].cell);
+                self.signs.remove(*place);
+            }
+            self.set(at, glyph);
+            return Some(last + 1 - places.len());
+        }
+        None
+    }
+
+    fn fits(&self, by: By, value_at: usize, glyph: u16) -> Option<bool> {
+        let value = self.number(value_at)?;
+        Some(match by {
+            By::Glyph => value == glyph as usize,
+            By::Class(table) => table.map_or(Some(0), |it| font::class_of(self.data, it, glyph))? == value,
+            By::List(table) => font::coverage(self.data, table + value, glyph).is_some(),
+        })
+    }
+
+    /// The places of the glyphs after one, or before it, that a list wants there. Those that a rule doesn't see are
+    /// passed over.
+    fn follow(&self, lookup: &Lookup, by: By, list: usize, count: usize, at: usize, is_back: bool) -> Option<Vec<usize>> {
+        let mut places = Vec::new();
+        let mut at = at;
+        for index in 0..count {
+            loop {
+                at = if is_back { at.checked_sub(1)? } else { at + 1 };
+                if !self.is_unseen(self.signs.get(at)?, lookup.flags, lookup.set) {
+                    break;
+                }
+            }
+            if !self.fits(by, list + index * 2, self.signs[at].glyph)? {
+                return None;
+            }
+            places.push(at);
+        }
+        Some(places)
+    }
+
+    /// Rules that are for glyphs between certain others. They name the rules to use there.
+    fn context(&mut self, lookup: &Lookup, table: usize, at: usize, depth: usize) -> Option<usize> {
+        let is_chain = lookup.kind == 6;
+        let format = self.number(table)?;
+        if format == 3 {
+            let by = By::List(table);
+            let start = if is_chain { table + 4 + self.number(table + 2)? * 2 } else { table + 2 };
+            let first = if is_chain { start + 2 } else { start + 4 };
+            if self.number(start)? == 0 || !self.fits(by, first, self.signs[at].glyph)? {
+                return None;
+            }
+            return self.between(lookup, [by; 3], table + 2, at, depth);
+        }
+        let mut set = self.index(table, at)?;
+        let mut by = [By::Glyph; 3];
+        let mut sets = table + 4;
+        if format == 2 {
+            let count = if is_chain { 3 } else { 1 };
+            for index in 0..count {
+                by[index] = By::Class(below(self.data, table, table + 4 + index * 2));
+            }
+            // Without a chain, there is only the class of the glyphs themselves.
+            if !is_chain {
+                by[1] = by[0];
+            }
+            let By::Class(Some(own)) = by[1] else {
+                return None;
+            };
+            set = font::class_of(self.data, own, self.signs[at].glyph)?;
+            sets += count * 2;
+        }
+        if set >= self.number(sets)? {
+            return None;
+        }
+        let set = below(self.data, table, sets + 2 + set * 2)?;
+        for index in 0..self.number(set)? {
+            let rule = below(self.data, set, set + 2 + index * 2)?;
+            let next = self.between(lookup, by, rule, at, depth);
+            if next.is_some() {
+                return next;
+            }
+        }
+        None
+    }
+
+    /// One such rule. `by` says how glyphs before, inside and after the place are named. The first one inside is known
+    /// to fit, and only lists name it again.
+    fn between(&mut self, lookup: &Lookup, by: [By; 3], rule: usize, at: usize, depth: usize) -> Option<usize> {
+        let names_first = matches!(by[1], By::List(_)) as usize;
+        let mut places = vec![at];
+        let records;
+        let changes;
+        if lookup.kind == 6 {
+            let before = self.number(rule)?;
+            let inside = rule + 2 + before * 2;
+            let count = self.number(inside)?.checked_sub(1)?;
+            let list = inside + 2 + names_first * 2;
+            places.extend(self.follow(lookup, by[1], list, count, at, false)?);
+            let after = list + count * 2;
+            let ahead = self.number(after)?;
+            self.follow(lookup, by[2], after + 2, ahead, places[places.len() - 1], false)?;
+            self.follow(lookup, by[0], rule + 2, before, at, true)?;
+            records = after + 2 + ahead * 2;
+            changes = self.number(records)?;
+            return self.change_inside(places, records + 2, changes, depth);
+        }
+        let count = self.number(rule)?.checked_sub(1)?;
+        changes = self.number(rule + 2)?;
+        let list = rule + 4 + names_first * 2;
+        places.extend(self.follow(lookup, by[1], list, count, at, false)?);
+        records = list + count * 2;
+        self.change_inside(places, records, changes, depth)
+    }
+
+    fn change_inside(&mut self, mut places: Vec<usize>, records: usize, count: usize, depth: usize) -> Option<usize> {
+        let mut end = places[places.len() - 1] + 1;
+        for index in 0..count {
+            let (which, number) = (self.number(records + index * 4)?, self.number(records + index * 4 + 2)?);
+            let Some(at) = places.get(which).copied() else {
+                continue;
+            };
+            let before = self.signs.len();
+            if self.apply(number, at, depth + 1).is_none() {
+                continue;
+            }
+            // Later changes count from the same start, with the glyphs that are there now.
+            let now = self.signs.len();
+            if now > before {
+                let more = now - before;
+                places.iter_mut().skip(which + 1).for_each(|it| *it += more);
+                for each in 0..more {
+                    places.insert(which + 1 + each, at + 1 + each);
+                }
+                end += more;
+            } else if now < before {
+                let gone = before - now;
+                let last = (which + 1 + gone).min(places.len());
+                places.drain(which + 1..last);
+                places.iter_mut().skip(which + 1).for_each(|it| *it = it.saturating_sub(gone));
+                end = end.saturating_sub(gone);
+            }
+        }
+        Some(end.min(self.signs.len()))
+    }
+
+    /// For letters whose form depends on what comes after, from the end of the text to its start.
+    fn backwards(&mut self, lookup: &Lookup, table: usize, at: usize) -> Option<usize> {
+        let index = self.index(table, at)?;
+        let by = By::List(table);
+        let before = self.number(table + 4)?;
+        let after = table + 6 + before * 2;
+        let ahead = self.number(after)?;
+        self.follow(lookup, by, table + 6, before, at, true)?;
+        self.follow(lookup, by, after + 2, ahead, at, false)?;
+        let glyphs = after + 2 + ahead * 2;
+        if index >= self.number(glyphs)? {
+            return None;
+        }
+        self.set(at, self.number(glyphs + 2 + index * 2)?);
+        Some(at + 1)
+    }
+
+    /// Puts marks where a rule of GPOS says.
+    fn place(&mut self, number: usize) {
+        let lookups: &'a [Lookup] = self.lookups;
+        let Some(lookup) = lookups.get(number).filter(|it| matches!(it.kind, 4..=6)) else {
+            return;
+        };
+        for at in 1..self.signs.len() {
+            let sign = &self.signs[at];
+            if sign.is_mark && lookup.may_start(sign.glyph) && !self.is_unseen(sign, lookup.flags, lookup.set) {
+                lookup.tables.iter().any(|table| self.place_one(lookup, *table, at).is_some());
+            }
+        }
+    }
+
+    fn place_one(&mut self, lookup: &Lookup, table: usize, at: usize) -> Option<()> {
+        let index = self.index(table, at)?;
+        // It goes on the letter before it, or on the mark before it that this rule sees.
+        let is_on_mark = lookup.kind == 6;
+        let mut on = at;
+        loop {
+            on = on.checked_sub(1)?;
+            let sign = &self.signs[on];
+            if if is_on_mark { !self.is_unseen(sign, lookup.flags & !0xf, lookup.set) } else { !sign.is_mark } {
+                break;
+            }
+        }
+        if is_on_mark {
+            // Only on one of the same letter, or of the same part of a ligature.
+            let (mark, sign) = (&self.signs[at], &self.signs[on]);
+            let is_same = if mark.ligature == sign.ligature {
+                mark.ligature == 0 || mark.part == sign.part
+            } else {
+                mark.ligature > 0 && mark.part == 0 || sign.ligature > 0 && sign.part == 0
+            };
+            if !sign.is_mark || !is_same {
+                return None;
+            }
+        }
+        let own = font::coverage(self.data, below(self.data, table, table + 4)?, self.signs[on].glyph)?;
+        let classes = self.number(table + 6)?;
+        let (marks, letters) = (below(self.data, table, table + 8)?, below(self.data, table, table + 10)?);
+        let class = self.number(marks + 2 + index * 4)?;
+        let anchor = below(self.data, marks, marks + 4 + index * 4)?;
+        if class >= classes {
+            return None;
+        }
+        let (start, row) = if lookup.kind == 5 {
+            let ligature = below(self.data, letters, letters + 2 + own * 2)?;
+            let parts = self.number(ligature)?;
+            let (mark, sign) = (&self.signs[at], &self.signs[on]);
+            let is_inside = mark.ligature == sign.ligature && mark.part > 0;
+            (ligature, if is_inside { mark.part.min(parts) } else { parts }.checked_sub(1)?)
+        } else {
+            (letters, own)
+        };
+        let other = below(self.data, start, start + 2 + (row * classes + class) * 2)?;
+        let place = |at: usize| Some((font::i16_at(self.data, at + 2)? as f32, font::i16_at(self.data, at + 4)? as f32));
+        let (to, from) = (place(other)?, place(anchor)?);
+        let base = &self.signs[on];
+        let (x, y) = if is_on_mark { (base.x, base.y) } else { (0.0, 0.0) };
+        // On a mark that has no place itself, this one has none either.
+        let is_placed = !is_on_mark || base.is_placed;
+        let sign = &mut self.signs[at];
+        (sign.x, sign.y, sign.is_placed, sign.is_on_mark) = (x + to.0 - from.0, y + to.1 - from.1, is_placed, is_on_mark);
+        Some(())
+    }
+}
+
+// ---- On the grid ----
+
+/// Looks that aren't in the table: a cell that is drawn as it always is, and one that shows nothing itself.
+const PLAIN: u32 = 0;
+const NOTHING: u32 = 1;
+const FIRST_LOOK: u32 = 2;
+/// How many runs of cells are kept. Text goes by, so all of them are forgotten at some time.
+const MOST_RUNS: usize = 8192;
+const LONGEST_RUN: usize = 256;
+
+/// Kinds of runs, besides `BOLD` and `ITALIC`.
+const LIGATURES: u16 = 1 << 8;
+const JOINED: u16 = 1 << 9;
+const APART: u16 = 1 << 10;
+
+/// How glyphs get the width of their cells.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Fit {
+    /// They keep the font's.
+    Own,
+    /// A piece of a ligature: wider by as much as cells are wider than the font's letters, so that pieces meet.
+    Stretch,
+    /// Letters that join the one before or after them. A line fills the room up to there.
+    Joined(bool, bool),
+}
+
+/// What one or more cells show.
+struct Look {
+    font: Rc<Font>,
+    size: f32,
+    /// Glyphs, and where they go in font units, from the first cell's left edge.
+    signs: Vec<(u16, f32, f32)>,
+    /// How wide the font wants it.
+    advance: f32,
+    cells: usize,
+    fit: Fit,
+    /// For dark text and for light text, once they were needed.
+    pictures: [Option<Rc<Glyph>>; 2],
+}
+
+/// Cells of a run that have one look: the first one, the one after the last, and the look.
+type Part = (usize, usize, u32);
+
+/// A run of cells that was shaped. What isn't in a part is drawn one letter at a time.
+struct Run {
+    parts: Vec<Part>,
+    /// Parts that only make sense together, by the cells that they start and end at.
+    units: Vec<(usize, usize)>,
+}
+
+/// The shaped text of one size of a font.
+#[derive(Default)]
+pub struct Shapes {
+    /// Features that a person chose.
+    pub chosen: Chosen,
+    shapers: Vec<Shaper>,
+    /// By their kind, and then by their letters.
+    runs: Vec<(u16, HashMap<Vec<char>, Rc<Run>>)>,
+    count: usize,
+    looks: Vec<Look>,
+    known: HashMap<(usize, Vec<(u16, u32, u32)>, usize, Fit), u32>,
+    /// The fonts of letters that join, and those that fontconfig was asked about.
+    joining: Vec<Rc<Font>>,
+    asked: HashSet<char>,
+}
+
+impl Shapes {
+    pub fn new(chosen: Chosen) -> Shapes {
+        Shapes { chosen, ..Shapes::default() }
+    }
+
+    fn shape(&mut self, font: &Rc<Font>, letters: &[(char, usize, u32)], script: [u8; 4], want: Want) -> Vec<Sign> {
+        let at = match self.shapers.iter().position(|it| Rc::ptr_eq(&it.font, font)) {
+            Some(at) => at,
+            None => {
+                self.shapers.push(Shaper::new(font.clone()));
+                self.shapers.len() - 1
+            }
+        };
+        self.shapers[at].shape(letters, script, want, &self.chosen)
+    }
+
+    /// Forgets old runs once there are many. Looks that a row has gotten don't outlive this, so it is for between rows.
+    fn make_room(&mut self) {
+        if self.count > MOST_RUNS {
+            self.count = 0;
+            self.runs.clear();
+            self.looks.clear();
+            self.known.clear();
+        }
+    }
+
+    /// The number of a look, which is an old one if it was there before.
+    fn add(&mut self, look: Look) -> u32 {
+        let signs = look.signs.iter().map(|it| (it.0, it.1.to_bits(), it.2.to_bits())).collect();
+        let key = (Rc::as_ptr(&look.font) as usize, signs, look.cells, look.fit);
+        if let Some(known) = self.known.get(&key) {
+            return *known;
+        }
+        let number = FIRST_LOOK + self.looks.len() as u32;
+        self.looks.push(look);
+        self.known.insert(key, number);
+        number
+    }
+}
+
+/// Letters from right to left that are drawn in runs, with the digits and signs among them: those that join, and Hebrew,
+/// since few fonts for terminals have it, and its narrow letters go in the middle of their cells.
+fn is_cursive(letter: char) -> bool {
+    matches!(letter as u32, 0x590..=0x77f | 0x7c0..=0x7ff | 0x840..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc)
+}
+
+/// The name that fonts have for a letter's script.
+fn script_of(letter: char) -> [u8; 4] {
+    *match letter as u32 {
+        0x370..=0x3ff | 0x1f00..=0x1fff => b"grek",
+        0x400..=0x52f | 0x1c80..=0x1c8f | 0xa640..=0xa69f => b"cyrl",
+        0x590..=0x5ff | 0xfb1d..=0xfb4f => b"hebr",
+        0x700..=0x74f | 0x860..=0x86f => b"syrc",
+        0x7c0..=0x7ff => b"nko ",
+        0x600..=0x8ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff => b"arab",
+        0xe00..=0xe7f => b"thai",
+        0xe80..=0xeff => b"lao ",
+        _ => b"latn",
+    }
+}
+
+/// Which neighbours a letter joins: 1 is the one before, 2 the one after, 3 both, and 0 none.
+pub fn joining_of(letter: char) -> u8 {
+    value_in(&JOINING, letter as u32).unwrap_or(0)
+}
+
+/// Which of the four forms each cell's letter has. The letters after a cell's first one can join too, or part it from
+/// the next.
+pub fn forms_of(cells: &[Vec<char>]) -> Vec<(bool, bool)> {
+    let joins = |cell: &Vec<char>| cell.first().map_or(0, |it| joining_of(*it));
+    let is_parted = |cell: &Vec<char>| cell[1..].iter().any(|it| *it == NON_JOINER || ('\u{2066}'..='\u{2069}').contains(it));
+    let is_joined = |cell: &Vec<char>| cell.last() == Some(&JOINER);
+    let meet = |index: usize| {
+        let (one, other) = (&cells[index], &cells[index + 1]);
+        let (before, after) = (joins(one) & 2 != 0, joins(other) & 1 != 0);
+        if is_joined(one) { (before, after) } else { (before && after && !is_parted(one), before && after && !is_parted(one)) }
+    };
+    let mut forms = vec![(false, false); cells.len()];
+    for index in 0..cells.len() {
+        if index + 1 < cells.len() {
+            (forms[index].1, forms[index + 1].0) = meet(index);
+        } else {
+            forms[index].1 = is_joined(&cells[index]) && joins(&cells[index]) & 2 != 0;
+        }
+    }
+    forms
+}
+
+/// Adds an outline, after its points were moved.
+fn push_path<F: Fn(f32, f32) -> (f32, f32)>(to: &mut Vec<Segment>, path: &[Segment], place: F) {
+    for segment in path.iter() {
+        to.push(match *segment {
+            Segment::Move(a, b) => {
+                let p = place(a, b);
+                Segment::Move(p.0, p.1)
+            }
+            Segment::Line(a, b) => {
+                let p = place(a, b);
+                Segment::Line(p.0, p.1)
+            }
+            Segment::Quad(a, b, c, d) => {
+                let (p, q) = (place(a, b), place(c, d));
+                Segment::Quad(p.0, p.1, q.0, q.1)
+            }
+            Segment::Cubic(a, b, c, d, e, f) => {
+                let (p, q, r) = (place(a, b), place(c, d), place(e, f));
+                Segment::Cubic(p.0, p.1, q.0, q.1, r.0, r.1)
+            }
+        });
+    }
+}
+
+/// How far a path goes to the left, right, down and up. It is empty if the first is more than the second.
+fn extent(path: &[Segment]) -> (f32, f32, f32, f32) {
+    let mut all = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    let mut add = |x: f32, y: f32| all = (all.0.min(x), all.1.max(x), all.2.min(y), all.3.max(y));
+    for segment in path.iter() {
+        match *segment {
+            Segment::Move(x, y) | Segment::Line(x, y) => add(x, y),
+            Segment::Quad(a, b, x, y) => {
+                add(a, b);
+                add(x, y);
+            }
+            Segment::Cubic(a, b, c, d, x, y) => {
+                add(a, b);
+                add(c, d);
+                add(x, y);
+            }
+        }
+    }
+    all
+}
+
+impl Glyphs {
+    /// Draws an outline in pixels, whose y goes up from the baseline and whose x starts at a cell's left edge.
+    fn draw_path(&self, path: &[Segment], flags: u16) -> Glyph {
+        let (from, to, _, _) = extent(path);
+        let most = (LONGEST_RUN * self.wide) as f32;
+        if !(from <= to) {
+            return glyphs::NOTHING;
+        }
+        let left = from.max(-most).floor() as i32 - 2;
+        let width = (to.min(most).ceil() as i32 + 2 - left).max(1) as usize;
+        let up = self.tall / 4;
+        let height = self.tall + self.tall / 2;
+        let look = glyphs::look(flags & glyphs::LIGHT != 0, self.scale);
+        let mask = raster::draw_path(path, 1.0, look, width, height, -left as f32, self.baseline + up as f32);
+        let alpha: Vec<u8> = mask.coverage.iter().map(|share| (share.min(1.0) * 255.0 + 0.5) as u8).collect();
+        glyphs::crop(&alpha, width, height, left, -(up as i32))
+    }
+
+    /// The picture of a look. `shaped` has said its number.
+    pub fn look(&mut self, number: u32, flags: u16) -> Rc<Glyph> {
+        let is_light = flags & glyphs::LIGHT != 0;
+        let Some(look) = number.checked_sub(FIRST_LOOK).and_then(|it| self.shapes.looks.get(it as usize)) else {
+            return Rc::new(glyphs::NOTHING);
+        };
+        if let Some(known) = &look.pictures[is_light as usize] {
+            return known.clone();
+        }
+        let picture = Rc::new(self.draw_look(look, flags));
+        self.shapes.looks[(number - FIRST_LOOK) as usize].pictures[is_light as usize] = Some(picture.clone());
+        picture
+    }
+
+    fn draw_look(&self, look: &Look, flags: u16) -> Glyph {
+        let unit = look.size / look.font.units_per_em;
+        let room = (look.cells * self.wide) as f32;
+        let advance = look.advance * unit;
+        let (stretch, start) = match look.fit {
+            Fit::Stretch if advance > 0.0 => {
+                let own = (advance / self.wide as f32).round().max(1.0).min(look.cells as f32) * self.wide as f32;
+                (own / advance, (room - own) / 2.0)
+            }
+            Fit::Joined(_, _) if advance > 0.0 => {
+                let own = advance.min(room);
+                (own / advance, (room - own) / 2.0)
+            }
+            _ => (1.0, 0.0),
+        };
+        let mut path = Vec::new();
+        for (glyph, x, y) in look.signs.iter() {
+            push_path(&mut path, &look.font.outline(*glyph), |a, b| (start + (x + a) * unit * stretch, (y + b) * unit));
+        }
+        if let Fit::Joined(before, after) = look.fit {
+            // The line between letters, that writers use to make words longer. It reaches into the letter a little.
+            let line = look.font.outline(look.font.glyph('\u{640}'));
+            let (from, to, _, _) = extent(&line);
+            let inside = look.size * 0.04;
+            for (is_there, left, right) in [(after, 0.0, start + inside), (before, room - start - inside, room)] {
+                if is_there && start > 0.0 && from < to {
+                    push_path(&mut path, &line, |a, b| (left + (a - from) / (to - from) * (right - left), b * unit));
+                }
+            }
+        }
+        self.draw_path(&path, flags)
+    }
+
+    /// Shapes a run of cells, or remembers what it was. A run of letters that join has a zero before each cell's letters.
+    fn run(&mut self, letters: &[char], kind: u16) -> Rc<Run> {
+        let at = match self.shapes.runs.iter().position(|it| it.0 == kind) {
+            Some(at) => at,
+            None => {
+                self.shapes.runs.push((kind, HashMap::new()));
+                self.shapes.runs.len() - 1
+            }
+        };
+        if let Some(known) = self.shapes.runs[at].1.get(letters) {
+            return known.clone();
+        }
+        let run = Rc::new(if kind & JOINED != 0 { self.join(letters, kind & APART != 0) } else { self.ligate(letters, kind) });
+        self.shapes.runs[at].1.insert(letters.to_vec(), run.clone());
+        self.shapes.count += 1;
+        run
+    }
+
+    /// Splits glyphs up by the cells they are for: the first cell, the one after the last, and the glyphs with their
+    /// places in font units.
+    fn parts_of(font: &Font, signs: &[Sign], count: usize) -> Vec<(usize, usize, Vec<(u16, f32, f32)>, f32)> {
+        let mut parts: Vec<(usize, usize, Vec<(u16, f32, f32)>, f32)> = Vec::new();
+        let mut start = 0.0;
+        for sign in signs.iter() {
+            let is_next = !sign.is_mark && parts.last().map_or(true, |it| sign.cell > it.0);
+            if is_next {
+                if let Some(last) = parts.last_mut() {
+                    last.1 = sign.cell;
+                }
+                parts.push((sign.cell, count, Vec::new(), 0.0));
+                start = 0.0;
+            }
+            let Some(part) = parts.last_mut() else {
+                continue;
+            };
+            if sign.is_mark {
+                part.2.push((sign.glyph, start + sign.x, sign.y));
+            } else {
+                start = part.3;
+                part.2.push((sign.glyph, start, 0.0));
+                part.3 += font.advance(sign.glyph);
+            }
+        }
+        parts
+    }
+
+    /// Finds the ligatures of a run. A font has a glyph for each cell of one, and most of them are empty.
+    fn ligate(&mut self, letters: &[char], kind: u16) -> Run {
+        let mut run = Run { parts: Vec::new(), units: Vec::new() };
+        let Some(font) = self.book.borrow_mut().face(kind) else {
+            return run;
+        };
+        let want = if kind & LIGATURES != 0 { Want::Ligatures } else { Want::Letters };
+        let text: Vec<(char, usize, u32)> = letters.iter().enumerate().map(|(cell, letter)| (*letter, cell, ALWAYS)).collect();
+        let signs = self.shapes.shape(&font, &text, script_of(letters[0]), want);
+        let mut parts = Glyphs::parts_of(&font, &signs, letters.len());
+        parts.retain(|it| it.1 != it.0 + 1 || it.2.len() != 1 || it.2[0].0 != font.glyph(letters[it.0]));
+        for part in parts.iter() {
+            match run.units.last_mut() {
+                Some(unit) if unit.1 == part.0 => unit.1 = part.1,
+                _ => run.units.push((part.0, part.1)),
+            }
+        }
+        let mut unit = 0;
+        for (from, to, signs, advance) in parts {
+            while run.units[unit].1 <= from {
+                unit += 1;
+            }
+            let is_alone = run.units[unit].1 - run.units[unit].0 == 1;
+            let look = if signs.iter().all(|it| font.outline(it.0).is_empty()) {
+                NOTHING
+            } else {
+                let fit = if is_alone { Fit::Own } else { Fit::Stretch };
+                self.shapes.add(Look { font: font.clone(), size: self.size, signs, advance, cells: to - from, fit, pictures: [None, None] })
+            };
+            run.parts.push((from, to, look));
+        }
+        run
+    }
+
+    /// Joins letters. A letter keeps its cell, and only two that have to be one sign share theirs, unless `is_apart`.
+    fn join(&mut self, letters: &[char], is_apart: bool) -> Run {
+        let mut run = Run { parts: Vec::new(), units: Vec::new() };
+        let mut cells: Vec<Vec<char>> = letters.split(|it| *it == '\0').skip(1).map(|it| it.to_vec()).collect();
+        let Some((font, size)) = self.joining_font(&cells) else {
+            return run;
+        };
+        for cell in cells.iter_mut().filter(|it| it.len() > 1) {
+            // Doubling is written closer to the letter than vowels are, whatever the order in the text.
+            cell[1..].sort_by_key(|it| match it { '\u{653}'..='\u{655}' => 0, '\u{651}' => 1, _ => 2 });
+            while let Some(whole) = cell.get(1).and_then(|it| compose(cell[0], *it)).filter(|it| font.glyph(*it) != 0) {
+                cell.splice(..2, [whole]);
+            }
+        }
+        let forms = forms_of(&cells);
+        let mut text = Vec::with_capacity(letters.len());
+        for (index, cell) in cells.iter().enumerate() {
+            let form = match forms[index] {
+                _ if cell.first().map_or(true, |it| joining_of(*it) == 0) => ALWAYS,
+                (false, false) => ALONE,
+                (true, false) => AT_END,
+                (true, true) => BETWEEN,
+                (false, true) => AT_START,
+            };
+            for (at, letter) in cell.iter().enumerate() {
+                if at == 0 || !is_silent(*letter) && font.glyph(*letter) != 0 {
+                    text.push((*letter, index, if at == 0 { form } else { ALWAYS }));
+                }
+            }
+        }
+        let signs = self.shapes.shape(&font, &text, script_of(text.first().map_or('\u{600}', |it| it.0)), if is_apart { Want::Apart } else { Want::Joined });
+        for (from, to, mut signs, advance) in Glyphs::parts_of(&font, &signs, cells.len()) {
+            if signs[0].0 == 0 {
+                continue;
+            }
+            // A mark that the font has no place for goes over the middle.
+            signs.iter_mut().skip(1).filter(|it| it.1 == 0.0 && it.2 == 0.0).for_each(|it| {
+                let (left, right, _, _) = extent(&font.outline(it.0));
+                it.1 = if left < right { (advance - left - right) / 2.0 } else { 0.0 };
+            });
+            let fit = Fit::Joined(forms[from].0, forms[to - 1].1);
+            let look = self.shapes.add(Look { font: font.clone(), size, signs, advance, cells: to - from, fit, pictures: [None, None] });
+            run.parts.push((from, to, look));
+            if to > from + 1 {
+                run.units.push((from, to));
+            }
+        }
+        run
+    }
+
+    /// A font that has all of these letters, or as many as there is one for. One for terminals suits cells best.
+    fn joining_font(&mut self, cells: &[Vec<char>]) -> Option<(Rc<Font>, f32)> {
+        let letters: Vec<char> = cells.iter().filter_map(|it| it.first().copied()).collect();
+        let lacks = |font: &Rc<Font>| letters.iter().filter(|it| font.glyph(**it) == 0).count();
+        let mut book = self.book.borrow_mut();
+        if let Some(own) = book.aside(0).filter(|it| lacks(it) == 0) {
+            return Some((own, self.other_size));
+        }
+        if let Some(own) = book.face(0).filter(|it| lacks(it) == 0) {
+            return Some((own, self.size));
+        }
+        let shapes = &mut self.shapes;
+        // The language counts, since fontconfig takes a font for any other one with the letter instead.
+        let language = match script_of(letters.first().copied()?) {
+            [b'h', ..] => "he",
+            [b's', ..] => "syr",
+            [b'n', ..] => "nqo",
+            _ => "ar",
+        };
+        for letter in letters.iter() {
+            if shapes.joining.iter().any(|font| lacks(font) == 0) {
+                break;
+            }
+            if shapes.asked.insert(*letter) {
+                for family in ["monospace", "sans-serif"] {
+                    let found = book.by_pattern(&format!("{}:charset={:x}:lang={}", family, *letter as u32, language));
+                    if let Some(font) = found.filter(|font| font.glyph(*letter) != 0 && !shapes.joining.iter().any(|it| Rc::ptr_eq(it, font))) {
+                        shapes.joining.push(font);
+                    }
+                }
+            }
+        }
+        let best = shapes.joining.iter().min_by_key(|font| lacks(font)).filter(|font| lacks(font) < letters.len());
+        best.map(|font| (font.clone(), self.size))
+    }
+
+    /// Draws a letter with accents, or a sign of several letters. Returns none for what is drawn as a single letter is.
+    pub fn draw_sign(&mut self, letter: char, accent: char, flags: u16) -> Option<Glyph> {
+        if matches!(accent, '\0' | AS_TEXT | AS_PICTURE) {
+            return None;
+        }
+        let rest = accents(accent);
+        let cells = if flags & glyphs::PAIR != 0 { 2 } else { 1 };
+        if is_picture(letter, &rest) {
+            if let Some(glyph) = self.draw_picture(letter, &rest, cells) {
+                return Some(glyph);
+            }
+        }
+        let marks: Vec<char> = rest.iter().copied().filter(|it| !is_silent(*it)).collect();
+        let Some(first) = marks.first().copied() else {
+            let way = rest.iter().copied().find(|it| matches!(*it, AS_TEXT | AS_PICTURE)).unwrap_or('\0');
+            return Some(self.draw(letter, way, flags));
+        };
+        let (font, mut size) = self.font_of(letter, flags)?;
+        // The font's own letter with this accent is better than what comes of the two, and Korean always is one sign.
+        if let Some(whole) = compose(letter, first).filter(|it| font.glyph(*it) != 0 || ('\u{ac00}'..='\u{d7a3}').contains(it)) {
+            return Some(self.draw(whole, marks[1..].iter().fold('\0', |sum, it| add(sum, *it)), flags));
+        }
+        let mut text = vec![(letter, 0, ALWAYS)];
+        text.extend(marks.iter().enumerate().map(|(index, it)| (*it, index + 1, ALWAYS)));
+        let signs = self.shapes.shape(&font, &text, script_of(letter), Want::Letters);
+        let is_known = signs.iter().all(|it| it.glyph != 0 && (!it.is_mark || it.is_placed));
+        if marks.len() == 1 && screen::width_of(first) == 0 && !is_known {
+            return None;
+        }
+
+        let room = (cells * self.wide) as f32;
+        let advance: f32 = signs.iter().filter(|it| !it.is_mark).map(|it| font.advance(it.glyph)).sum();
+        if advance * size / font.units_per_em > room * 1.08 {
+            size *= room * font.units_per_em / (advance * size);
+        }
+        let unit = size / font.units_per_em;
+        let start = ((room - (advance * unit).min(room)) / 2.0).max(0.0) * (cells - 1) as f32;
+        let mut path = Vec::new();
+        let (mut before, mut pen) = (start, start);
+        // How far up and down the marks reach. One that the font would put on another goes above or below that.
+        let (mut top, mut bottom) = (f32::MIN, f32::MAX);
+        for sign in signs.iter() {
+            if !sign.is_mark {
+                before = pen;
+                pen += font.advance(sign.glyph) * unit;
+                push_path(&mut path, &font.outline(sign.glyph), |a, b| (before + a * unit, b * unit));
+                continue;
+            }
+            let letter = marks[sign.cell.max(1) - 1];
+            let own = if sign.glyph != 0 { Some(font.clone()) } else { self.book.borrow_mut().other(letter) };
+            let Some(own) = own else {
+                continue;
+            };
+            let outline = own.outline(if sign.glyph != 0 { sign.glyph } else { own.glyph(letter) });
+            let scale = size / own.units_per_em;
+            let (left, right, low, high) = extent(&outline);
+            if left >= right {
+                continue;
+            }
+            let (x, mut y) = if sign.is_placed {
+                (before + sign.x * unit, sign.y * unit)
+            } else {
+                (start + (room - (left + right) * scale) / 2.0, 0.0)
+            };
+            let (low, high, gap) = (low * scale + y, high * scale + y, size * 0.04);
+            let is_above = low > size * 0.3;
+            if !sign.is_on_mark && is_above && top > f32::MIN {
+                y += (top + gap - low).max(0.0);
+            } else if !sign.is_on_mark && high < size * 0.1 && bottom < f32::MAX {
+                y += (bottom - gap - high).min(0.0);
+            }
+            let moved = y - if sign.is_placed { sign.y * unit } else { 0.0 };
+            if is_above {
+                top = top.max(high + moved);
+            } else if high < size * 0.1 {
+                bottom = bottom.min(low + moved);
+            }
+            push_path(&mut path, &outline, |a, b| (x + a * scale, y + b * scale));
+        }
+        Some(self.draw_path(&path, flags))
+    }
+
+    /// Draws a sign with the font of emoji, if that has it. It shows the first of its parts if it doesn't know all.
+    fn draw_picture(&mut self, letter: char, rest: &[char], cells: usize) -> Option<Glyph> {
+        let emoji = self.book.borrow_mut().emoji()?;
+        // The font has no names for how a sign should look, since it has only one look.
+        let letters = [letter].into_iter().chain(rest.iter().copied()).filter(|it| !matches!(*it, AS_TEXT | AS_PICTURE));
+        let text: Vec<(char, usize, u32)> = letters.enumerate().map(|(cell, letter)| (letter, cell, ALWAYS)).collect();
+        let signs = self.shapes.shape(&emoji.font, &text, *b"DFLT", Want::Letters);
+        let first = signs.first()?;
+        if is_regional(letter) && signs.len() > 1 {
+            // A country without a flag shows its letters.
+            return None;
+        }
+        // A keycap that isn't known would be a digit without a key.
+        if letter.is_ascii() && signs.len() > 1 {
+            return None;
+        }
+        emoji.draw(first.glyph, cells * self.wide, self.tall)
+    }
+}
+
+/// Whether a cell can be a part of a ligature.
+fn is_plain(cell: &Cell) -> bool {
+    cell.letter != ' ' && cell.accent == '\0' && cell.flags & (WIDE | TAIL | IMAGE) == 0 && !glyphs::draws_itself(cell.letter)
+}
+
+impl<'a> Canvas<'a> {
+    /// Finds the cells of a row that aren't drawn one letter at a time, and returns a look for each cell of it. Most
+    /// rows have none, so this returns none for them.
+    pub fn shaped(&mut self, row: &Row, order: Option<&Order>, extras: &Extras) -> Option<Vec<u32>> {
+        let has_ligatures = self.style.has_ligatures;
+        let is_wanted = has_ligatures || !self.glyphs.shapes.chosen.is_empty();
+        if order.is_none() && !is_wanted {
+            return None;
+        }
+        self.glyphs.shapes.make_room();
+        let faces = if self.style.has_bold { BOLD } else { 0 } | if self.style.has_italic { ITALIC } else { 0 };
+        let cells = &row.cells;
+        let level = |at: usize| order.map_or(0, |it| it.levels[at]);
+        let mut looks: Option<Vec<u32>> = None;
+        let mut letters: Vec<char> = Vec::new();
+        let mut at = 0;
+        while at < cells.len() {
+            let (start, first) = (at, &cells[at]);
+            at += 1;
+            let joins = |cell: &Cell| order.is_some() && is_cursive(cell.letter) && cell.flags & (WIDE | TAIL | IMAGE) == 0;
+            let is_joined = joins(first);
+            if !is_joined && !(is_wanted && is_plain(first) && level(start) & 1 == 0) {
+                continue;
+            }
+            let has_aside = !is_joined && self.glyphs.has_aside(first.letter);
+            if has_aside {
+                continue;
+            }
+            // A change of colour or of font ends a ligature, but letters go on joining there.
+            while at < cells.len() && at - start < LONGEST_RUN && level(at) == level(start) {
+                let next = &cells[at];
+                let belongs = if is_joined {
+                    joins(next)
+                } else {
+                    is_plain(next) && !joins(next) && (next.fg, next.bg, next.flags) == (first.fg, first.bg, first.flags) && !self.glyphs.has_aside(next.letter)
+                };
+                if !belongs {
+                    break;
+                }
+                at += 1;
+            }
+            letters.clear();
+            let mut kind = if is_joined { JOINED } else { first.flags & faces | if has_ligatures { LIGATURES } else { 0 } };
+            for cell in cells[start..at].iter() {
+                if is_joined {
+                    letters.push('\0');
+                }
+                letters.push(cell.letter);
+                if cell.accent != '\0' {
+                    letters.extend(accents(cell.accent));
+                }
+            }
+            // One letter has no ligature, but a person may want another shape of it.
+            if !is_joined && at - start == 1 && self.glyphs.shapes.chosen.is_empty() {
+                continue;
+            }
+            let run = self.glyphs.run(&letters, kind);
+            if run.parts.is_empty() {
+                continue;
+            }
+            // The cursor, and colours that aren't the program's own, take a ligature apart where they are inside it.
+            let is_whole = |from: usize, to: usize| {
+                let colors = self.cell_colors(&cells[from], from, extras);
+                let has_cursor = extras.cursor.map_or(false, |it| it.0 >= from && it.0 < to);
+                to == from + 1 || !has_cursor && (from + 1..to).all(|it| self.cell_colors(&cells[it], it, extras) == colors)
+            };
+            let broken: Vec<(usize, usize)> = run.units.iter().copied().filter(|it| !is_whole(start + it.0, start + it.1)).collect();
+            let is_broken = |cell: usize| broken.iter().any(|it| cell >= it.0 && cell < it.1);
+            let looks = looks.get_or_insert_with(|| vec![PLAIN; cells.len()]);
+            let mut set = |part: &Part| {
+                // Its picture starts in the cell that is on the left.
+                let left = if level(start) & 1 == 1 { part.1 - 1 } else { part.0 };
+                for cell in part.0..part.1 {
+                    looks[start + cell] = if cell == left { part.2 } else { NOTHING };
+                }
+            };
+            run.parts.iter().filter(|it| !is_broken(it.0)).for_each(&mut set);
+            if is_joined && !broken.is_empty() {
+                kind |= APART;
+                self.glyphs.run(&letters, kind).parts.iter().filter(|it| is_broken(it.0)).for_each(&mut set);
+            }
+        }
+        looks
+    }
+}

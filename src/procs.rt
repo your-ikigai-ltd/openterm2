@@ -1,0 +1,98 @@
+//! The programs that run in a terminal, from /proc.
+
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Process {
+    pub pid: i32,
+    pub parent: i32,
+    pub group: i32,
+    pub name: String,
+    /// In the kernel's ticks: how long it has worked.
+    pub ticks: u64,
+    /// Bytes of memory.
+    pub memory: u64,
+}
+
+fn read(pid: i32) -> Option<Process> {
+    let text = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // The name is in brackets, and may have brackets and spaces itself.
+    let (start, end) = (text.find('(')?, text.rfind(')')?);
+    let rest: Vec<&str> = text[end + 1..].split_whitespace().collect();
+    let number = |at: usize| rest.get(at).and_then(|it| it.parse::<i64>().ok()).unwrap_or(0);
+    Some(Process {
+        pid,
+        parent: number(1) as i32,
+        group: number(2) as i32,
+        name: String::from(&text[start + 1..end]),
+        ticks: (number(11) + number(12)) as u64,
+        memory: number(21).max(0) as u64 * 4096,
+    })
+}
+
+pub fn all() -> Vec<Process> {
+    let folder = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    folder.filter_map(|it| it.file_name().to_str()?.parse::<i32>().ok()).filter_map(read).collect()
+}
+
+/// A program and those that it has started, with how deep each is.
+pub fn tree(root: i32) -> Vec<(usize, Process)> {
+    let mut children: HashMap<i32, Vec<Process>> = HashMap::new();
+    let mut to = Vec::new();
+    for it in all() {
+        if it.pid == root {
+            to.push((0, it));
+        } else {
+            children.entry(it.parent).or_default().push(it);
+        }
+    }
+    let mut at = 0;
+    while at < to.len() {
+        let (depth, pid) = (to[at].0, to[at].1.pid);
+        for (index, child) in children.remove(&pid).unwrap_or_default().into_iter().enumerate() {
+            to.insert(at + 1 + index, (depth + 1, child));
+        }
+        at += 1;
+    }
+    to
+}
+
+/// A program and what started it, up to the terminal's first one, with that one last.
+pub fn ancestors(pid: i32, root: i32) -> Vec<Process> {
+    let mut to = Vec::new();
+    let mut next = pid;
+    while to.len() < 64 {
+        let Some(process) = read(next) else {
+            break;
+        };
+        next = process.parent;
+        let is_root = process.pid == root;
+        to.push(process);
+        if is_root || next <= 1 {
+            break;
+        }
+    }
+    to
+}
+
+/// What was started, with its arguments.
+pub fn line(pid: i32) -> String {
+    let bytes = std::fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes).replace('\0', " ");
+    String::from(text.trim())
+}
+
+pub fn terminal(pid: i32) -> String {
+    std::fs::read_link(format!("/proc/{}/fd/0", pid)).ok().and_then(|it| it.to_str().map(String::from)).filter(|it| it.starts_with("/dev/")).unwrap_or_default()
+}
+
+unsafe extern "C" {
+    fn ot_kill(pid: i32, signal: i32) -> i32;
+}
+
+pub fn send_signal(pid: i32, signal: i32) -> bool {
+    pid > 1 && unsafe { ot_kill(pid, signal) } == 0
+}
+
+pub const SIGNALS: [(&str, i32); 10] =
+    [("SIGHUP", 1), ("SIGINT", 2), ("SIGQUIT", 3), ("SIGKILL", 9), ("SIGUSR1", 10), ("SIGUSR2", 12), ("SIGTERM", 15), ("SIGCONT", 18), ("SIGSTOP", 19), ("SIGTSTP", 20)];

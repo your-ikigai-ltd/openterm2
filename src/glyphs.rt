@@ -1,0 +1,590 @@
+//! Pictures of letters. They come from the terminal's font, or from any other installed font that has the letter.
+//! Lines, blocks and braille are drawn here, so that they join without gaps.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::process::Command;
+use std::rc::Rc;
+
+use crate::font::{Font, Segment};
+use crate::image;
+use crate::raster::{self, Look};
+use crate::screen::{self, BOLD, ITALIC};
+use crate::shape::Shapes;
+use crate::theme;
+
+/// What one letter looks like at one size. It has coverage, or if it has colours, pixels.
+pub struct Glyph {
+    pub left: i32,
+    pub top: i32,
+    pub width: usize,
+    pub height: usize,
+    pub alpha: Vec<u8>,
+    pub pixels: Vec<u32>,
+}
+
+pub const NOTHING: Glyph = Glyph { left: 0, top: 0, width: 0, height: 0, alpha: Vec::new(), pixels: Vec::new() };
+
+/// Every font that was needed so far. All windows share it.
+pub struct Book {
+    family: String,
+    /// Regular, bold, italic and both. The inner option is empty if there is no such font.
+    faces: [Option<Option<Rc<Font>>>; 4],
+    files: HashMap<String, Option<Rc<Font>>>,
+    /// The font to use for a letter that the terminal's font doesn't have.
+    others: HashMap<char, Option<Rc<Font>>>,
+    emoji: Option<Option<Rc<Emoji>>>,
+    /// The font for letters that aren't ASCII, if the settings name one, and its faces.
+    aside: String,
+    aside_faces: [Option<Option<Rc<Font>>>; 4],
+}
+
+/// Asks fontconfig for the best font: its family, its file and its number in that file.
+fn find(pattern: &str) -> Option<(String, String, usize)> {
+    let output = Command::new("fc-match").args(["-f", "%{family}\n%{file}\n%{index}", pattern]).output().ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut lines = text.lines();
+    let (family, file) = (lines.next()?, lines.next()?);
+    // The upper half of the number says which instance of a variable font it is.
+    let index = lines.next().and_then(|it| it.parse::<usize>().ok()).unwrap_or(0) & 0xffff;
+    Some((String::from(family), String::from(file), index))
+}
+
+/// Reads one font of a file. A collection has several, whose tables are found from the file's start, so putting the
+/// right list of tables there makes it a file with one font.
+fn read(file: &str, index: usize) -> Option<Font> {
+    let mut data = std::fs::read(file).ok()?;
+    if data.starts_with(b"ttcf") {
+        let number = |at: usize| -> Option<usize> { Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize) };
+        let start = number(12 + index * 4)?;
+        let count = number(start + 4)? >> 16;
+        let end = start.checked_add(12 + count * 16)?;
+        if end > data.len() {
+            return None;
+        }
+        data.copy_within(start..end, 0);
+    }
+    Font::parse(data)
+}
+
+impl Book {
+    pub fn new(family: &str) -> Book {
+        // For a font that isn't there, fontconfig finds another, and that may be one whose letters aren't equally wide.
+        let suits = |name: &str| {
+            let Some((_, file, index)) = find(name).filter(|found| name == "monospace" || found.0.split(',').any(|it| it.eq_ignore_ascii_case(name))) else {
+                return false;
+            };
+            read(&file, index).map_or(false, |font| font.advance(font.glyph('i')) == font.advance(font.glyph('W')))
+        };
+        // The one that was asked for, the Mac's own, or else whatever this computer has for terminals.
+        let family = [family, "SF Mono", "JetBrains Mono", "JetBrainsMono Nerd Font", "monospace"]
+            .iter()
+            .find(|name| !name.is_empty() && suits(name))
+            .map_or(String::from("DejaVu Sans Mono"), |name| String::from(*name));
+        Book { family, faces: [None, None, None, None], files: HashMap::new(), others: HashMap::new(), emoji: None, aside: String::new(), aside_faces: [None, None, None, None] }
+    }
+
+    /// The same with another font for letters that aren't ASCII. An empty name is for none.
+    pub fn with_aside(self, family: &str) -> Book {
+        Book { aside: String::from(family), ..self }
+    }
+
+    /// That font, if there is one.
+    pub fn aside(&mut self, flags: u16) -> Option<Rc<Font>> {
+        if self.aside.is_empty() {
+            return None;
+        }
+        let which = (flags & BOLD != 0) as usize + (flags & ITALIC != 0) as usize * 2;
+        if self.aside_faces[which].is_none() {
+            let style = ["", ":bold", ":italic", ":bold:italic"][which];
+            let found = find(&format!("{}{}", self.aside, style)).filter(|it| it.0.split(',').any(|name| name.eq_ignore_ascii_case(&self.aside)));
+            self.aside_faces[which] = Some(found.and_then(|(_, file, index)| self.open(&file, index)));
+        }
+        self.aside_faces[which].clone().flatten()
+    }
+
+    /// The font that suits a pattern of fontconfig best.
+    pub fn by_pattern(&mut self, pattern: &str) -> Option<Rc<Font>> {
+        let (_, file, index) = find(pattern)?;
+        self.open(&file, index)
+    }
+
+    fn open(&mut self, file: &str, index: usize) -> Option<Rc<Font>> {
+        let key = format!("{}:{}", file, index);
+        self.files.entry(key).or_insert_with(|| read(file, index).map(Rc::new)).clone()
+    }
+
+    pub fn face(&mut self, flags: u16) -> Option<Rc<Font>> {
+        let which = (flags & BOLD != 0) as usize + (flags & ITALIC != 0) as usize * 2;
+        if self.faces[which].is_none() {
+            let style = ["", ":bold", ":italic", ":bold:italic"][which];
+            let found = find(&format!("{}{}", self.family, style));
+            let font = found.and_then(|(_, file, index)| self.open(&file, index)).or_else(|| {
+                let (_, file, index) = find("DejaVu Sans Mono")?;
+                self.open(&file, index)
+            });
+            self.faces[which] = Some(font);
+        }
+        self.faces[which].clone().flatten()
+    }
+
+    /// A font that has this letter.
+    pub fn other(&mut self, letter: char) -> Option<Rc<Font>> {
+        if let Some(known) = self.others.get(&letter) {
+            return known.clone();
+        }
+        // Letters come in groups, so a font that had one often has the next one too.
+        let mut found = self.others.values().flatten().find(|font| font.glyph(letter) != 0).cloned();
+        if found.is_none() {
+            let pattern = format!("{}:charset={:x}", self.family, letter as u32);
+            found = find(&pattern)
+                .and_then(|(_, file, index)| self.open(&file, index))
+                .filter(|font| font.glyph(letter) != 0);
+        }
+        self.others.insert(letter, found.clone());
+        found
+    }
+
+    pub fn emoji(&mut self) -> Option<Rc<Emoji>> {
+        if self.emoji.is_none() {
+            let found = find("Noto Color Emoji").filter(|found| found.0.contains("Emoji"));
+            self.emoji = Some(found.and_then(|(_, file, _)| Emoji::open(&file)).map(Rc::new));
+        }
+        self.emoji.clone().flatten()
+    }
+}
+
+/// The letters of one size, and the size of a cell.
+pub struct Glyphs {
+    pub book: Rc<RefCell<Book>>,
+    /// In pixels.
+    pub size: f32,
+    /// The size of the font for letters that aren't ASCII.
+    pub other_size: f32,
+    pub scale: f32,
+    pub wide: usize,
+    pub tall: usize,
+    pub baseline: f32,
+    known: HashMap<(char, char, u16), Rc<Glyph>>,
+    /// What isn't drawn one letter at a time.
+    pub shapes: Shapes,
+}
+
+/// Flags for `glyph`, besides `BOLD` and `ITALIC`: light text on a dark ground, and a letter with two cells.
+pub const LIGHT: u16 = 1 << 14;
+pub const PAIR: u16 = 1 << 15;
+
+impl Glyphs {
+    /// `points` is the font's size, and `scale` how many pixels there are to a point. `spacing` makes cells wider and
+    /// higher than the font wants.
+    pub fn new(book: Rc<RefCell<Book>>, points: f32, scale: f32, spacing: (f32, f32)) -> Glyphs {
+        let size = points * scale;
+        let (mut wide, mut tall, mut baseline) = (size * 0.6, size * 1.2, size * 0.95);
+        if let Some(font) = book.borrow_mut().face(0) {
+            let unit = size / font.units_per_em;
+            wide = font.advance(font.glyph('M')) * unit;
+            tall = (font.ascent - font.descent + font.line_gap) * unit;
+            baseline = (font.ascent + font.line_gap / 2.0) * unit;
+        }
+        // The room between lines goes above and below the letters.
+        baseline += tall * (spacing.1 - 1.0) / 2.0;
+        let (wide, tall) = (((wide * spacing.0).round() as usize).max(2), ((tall * spacing.1).ceil() as usize).max(4));
+        Glyphs { book, size, other_size: size, scale, wide, tall, baseline: baseline.round(), known: HashMap::new(), shapes: Shapes::default() }
+    }
+
+    pub fn glyph(&mut self, letter: char, accent: char, flags: u16) -> Rc<Glyph> {
+        let flags = flags & (BOLD | ITALIC | LIGHT | PAIR);
+        let key = (letter, accent, flags);
+        if let Some(known) = self.known.get(&key) {
+            return known.clone();
+        }
+        let glyph = Rc::new(self.draw(letter, accent, flags));
+        // There is no end to the letters with accents that a program can print.
+        if self.known.len() >= 16384 {
+            self.known.clear();
+        }
+        self.known.insert(key, glyph.clone());
+        glyph
+    }
+
+    /// Whether a letter comes from the font for those that aren't ASCII.
+    pub fn has_aside(&self, letter: char) -> bool {
+        letter as u32 >= 128 && self.book.borrow_mut().aside(0).map_or(false, |font| font.glyph(letter) != 0)
+    }
+
+    /// The font that has a letter, and its size.
+    pub fn font_of(&self, letter: char, flags: u16) -> Option<(Rc<Font>, f32)> {
+        let mut book = self.book.borrow_mut();
+        if letter as u32 >= 128 {
+            if let Some(font) = book.aside(flags).filter(|font| font.glyph(letter) != 0) {
+                return Some((font, self.other_size));
+            }
+        }
+        match book.face(flags) {
+            Some(face) if face.glyph(letter) != 0 => Some((face, self.size)),
+            face => book.other(letter).or(face).map(|font| (font, self.size)),
+        }
+    }
+
+    pub fn draw(&mut self, letter: char, accent: char, flags: u16) -> Glyph {
+        if letter == ' ' && accent == '\0' {
+            return NOTHING;
+        }
+        if let Some(glyph) = draw_shape(letter, self.wide, self.tall, self.scale) {
+            return glyph;
+        }
+        if let Some(glyph) = self.draw_sign(letter, accent, flags) {
+            return glyph;
+        }
+        let cells = if flags & PAIR != 0 { 2 } else { 1 };
+        if screen::is_emoji(letter) && accent != '\u{fe0e}' || accent == '\u{fe0f}' {
+            let emoji = self.book.borrow_mut().emoji();
+            if let Some(glyph) = emoji.and_then(|it| it.draw(it.font.glyph(letter), cells * self.wide, self.tall)) {
+                return glyph;
+            }
+        }
+        let Some((font, mut size)) = self.font_of(letter, flags) else {
+            return NOTHING;
+        };
+
+        // Icons and letters of other fonts can be too wide for their cells.
+        let room = (cells * self.wide) as f32;
+        let advance = font.advance(font.glyph(letter)) * size / font.units_per_em;
+        if advance > room * 1.08 {
+            size *= room / advance;
+        }
+        let side = self.wide;
+        let (width, height) = ((cells + 2) * self.wide, self.tall + self.tall / 2);
+        let up = self.tall / 4;
+        let start = side as f32 + ((room - advance.min(room)) / 2.0).max(0.0) * (cells - 1) as f32;
+        let look = look(flags & LIGHT != 0, self.scale);
+        let mut text = String::new();
+        text.push(letter);
+        let mut mask = raster::draw_line(&font, &text, size, 0.0, look, width, height, start, self.baseline + up as f32);
+        if accent != '\0' && !('\u{fe00}'..='\u{fe0f}').contains(&accent) {
+            let font = if font.glyph(accent) != 0 { Some(font) } else { self.book.borrow_mut().other(accent) };
+            if let Some(font) = font {
+                // Fonts differ in where they put accents, so this puts the accent's middle over the letter's.
+                let (from, to) = extent(&font.outline(font.glyph(accent)));
+                let x = start + (room - (from + to) * size / font.units_per_em) / 2.0;
+                let text: String = [accent].iter().collect();
+                let over = raster::draw_line(&font, &text, size, 0.0, look, width, height, x, self.baseline + up as f32);
+                for (to, from) in mask.coverage.iter_mut().zip(over.coverage.iter()) {
+                    *to = to.max(*from);
+                }
+            }
+        }
+        let alpha: Vec<u8> = mask.coverage.iter().map(|share| (share.min(1.0) * 255.0 + 0.5) as u8).collect();
+        crop(&alpha, width, height, -(side as i32), -(up as i32))
+    }
+}
+
+/// How far an outline reaches to the left and right, in font units.
+fn extent(path: &[Segment]) -> (f32, f32) {
+    let ends = path.iter().map(|segment| match segment {
+        Segment::Move(x, _) | Segment::Line(x, _) => *x,
+        Segment::Quad(_, _, x, _) => *x,
+        Segment::Cubic(_, _, _, _, x, _) => *x,
+    });
+    let (from, to) = ends.fold((f32::MAX, f32::MIN), |sum, x| (sum.0.min(x), sum.1.max(x)));
+    if from > to { (0.0, 0.0) } else { (from, to) }
+}
+
+pub fn look(is_light: bool, scale: f32) -> Look {
+    theme::look(if is_light { 0xffffffff } else { 0xff000000 }, scale)
+}
+
+/// Keeps only the part that has something in it.
+pub fn crop(alpha: &[u8], width: usize, height: usize, left: i32, top: i32) -> Glyph {
+    let (mut x0, mut x1, mut y0, mut y1) = (width, 0, height, 0);
+    for y in 0..height {
+        for x in 0..width {
+            if alpha[y * width + x] != 0 {
+                (x0, x1, y0, y1) = (x0.min(x), x1.max(x + 1), y0.min(y), y1.max(y + 1));
+            }
+        }
+    }
+    if x0 >= x1 {
+        return NOTHING;
+    }
+    let mut kept = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    for y in y0..y1 {
+        kept.extend_from_slice(&alpha[y * width + x0..y * width + x1]);
+    }
+    let (left, top) = (left + x0 as i32, top + y0 as i32);
+    Glyph { left, top, width: x1 - x0, height: y1 - y0, alpha: kept, pixels: Vec::new() }
+}
+
+// ---- Emoji ----
+
+/// A font whose letters are PNG images, as Noto Color Emoji has them.
+pub struct Emoji {
+    pub font: Rc<Font>,
+    data: Vec<u8>,
+    /// Where the tables with the images' places and with the images start.
+    places: usize,
+    images: usize,
+}
+
+impl Emoji {
+    fn open(file: &str) -> Option<Emoji> {
+        let data = std::fs::read(file).ok()?;
+        let table = |tag: &[u8]| -> Option<usize> {
+            let count = u16::from_be_bytes(data.get(4..6)?.try_into().ok()?) as usize;
+            let record = (0..count).map(|index| 12 + index * 16).find(|at| data.get(*at..at + 4) == Some(tag))?;
+            Some(u32::from_be_bytes(data.get(record + 8..record + 12)?.try_into().ok()?) as usize)
+        };
+        let (places, images) = (table(b"CBLC")?, table(b"CBDT")?);
+        Some(Emoji { font: Rc::new(Font::parse(data.clone())?), data, places, images })
+    }
+
+    fn number(&self, at: usize, size: usize) -> Option<usize> {
+        Some(self.data.get(at..at.checked_add(size)?)?.iter().fold(0, |sum, byte| sum << 8 | *byte as usize))
+    }
+
+    fn png(&self, glyph: usize) -> Option<&[u8]> {
+        // The first size is the only one in Noto's font.
+        let list = self.places + self.number(self.places + 8, 4)?;
+        let count = self.number(self.places + 16, 4)?;
+        for index in 0..count {
+            let entry = list + index * 8;
+            let (first, last) = (self.number(entry, 2)?, self.number(entry + 2, 2)?);
+            if glyph < first || glyph > last {
+                continue;
+            }
+            let table = list + self.number(entry + 4, 4)?;
+            let (kind, format) = (self.number(table, 2)?, self.number(table + 2, 2)?);
+            let start = self.images + self.number(table + 4, 4)?;
+            let at = match kind {
+                1 => self.number(table + 8 + (glyph - first) * 4, 4)?,
+                3 => self.number(table + 8 + (glyph - first) * 2, 2)?,
+                _ => return None,
+            };
+            let header = match format {
+                17 => 5,
+                18 => 8,
+                19 => 0,
+                _ => return None,
+            };
+            let length = self.number(start + at + header, 4)?;
+            let from = start + at + header + 4;
+            return self.data.get(from..from.checked_add(length)?);
+        }
+        None
+    }
+
+    pub fn draw(&self, glyph: u16, room: usize, tall: usize) -> Option<Glyph> {
+        if glyph == 0 {
+            return None;
+        }
+        let (width, height, pixels) = image::decode(self.png(glyph as usize)?)?;
+        let share = (room as f32 / width as f32).min(tall as f32 / height as f32);
+        let to_wide = ((width as f32 * share) as usize).max(1);
+        let to_tall = ((height as f32 * share) as usize).max(1);
+        Some(Glyph {
+            left: (room - to_wide.min(room)) as i32 / 2,
+            top: (tall - to_tall.min(tall)) as i32 / 2,
+            width: to_wide,
+            height: to_tall,
+            alpha: Vec::new(),
+            pixels: image::scale(&pixels, width, height, to_wide, to_tall),
+        })
+    }
+}
+
+// ---- Lines and blocks ----
+
+/// U+2500 to U+257F: how heavy the arms up, right, down and left are. 1 is light, 2 heavy and 3 double.
+const ARMS: [u16; 128] = [
+    0x0101, 0x0202, 0x1010, 0x2020, 0x0101, 0x0202, 0x1010, 0x2020, 0x0101, 0x0202, 0x1010, 0x2020, // 2500
+    0x0110, 0x0210, 0x0120, 0x0220, 0x0011, 0x0012, 0x0021, 0x0022, 0x1100, 0x1200, 0x2100, 0x2200, // 250c
+    0x1001, 0x1002, 0x2001, 0x2002, 0x1110, 0x1210, 0x2110, 0x1120, 0x2120, 0x2210, 0x1220, 0x2220, // 2518
+    0x1011, 0x1012, 0x2011, 0x1021, 0x2021, 0x2012, 0x1022, 0x2022, 0x0111, 0x0112, 0x0211, 0x0212, // 2524
+    0x0121, 0x0122, 0x0221, 0x0222, 0x1101, 0x1102, 0x1201, 0x1202, 0x2101, 0x2102, 0x2201, 0x2202, // 2530
+    0x1111, 0x1112, 0x1211, 0x1212, 0x2111, 0x1121, 0x2121, 0x2112, 0x2211, 0x1122, 0x1221, 0x2212, // 253c
+    0x1222, 0x2122, 0x2221, 0x2222, 0x0101, 0x0202, 0x1010, 0x2020, // 2548
+    0x0303, 0x3030, 0x0310, 0x0130, 0x0330, 0x0013, 0x0031, 0x0033, 0x1300, 0x3100, 0x3300, 0x1003, // 2550
+    0x3001, 0x3003, 0x1310, 0x3130, 0x3330, 0x1013, 0x3031, 0x3033, 0x0313, 0x0131, 0x0333, 0x1303, // 255c
+    0x3101, 0x3303, 0x1313, 0x3131, 0x3333, 0, 0, 0, 0, 0, 0, 0, // 2568
+    0x0001, 0x1000, 0x0100, 0x0010, 0x0002, 0x2000, 0x0200, 0x0020, 0x0201, 0x1020, 0x0102, 0x2010, // 2574
+];
+
+struct Shape {
+    wide: usize,
+    tall: usize,
+    alpha: Vec<u8>,
+}
+
+impl Shape {
+    fn fill(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, value: u8) {
+        let clip = |value: f32, most: usize| (value.round().max(0.0) as usize).min(most);
+        for y in clip(y0, self.tall)..clip(y1, self.tall) {
+            for x in clip(x0, self.wide)..clip(x1, self.wide) {
+                self.alpha[y * self.wide + x] = value;
+            }
+        }
+    }
+
+    /// Fills where `distance` is below zero, with smooth edges.
+    fn smooth<F: Fn(f32, f32) -> f32>(&mut self, distance: F) {
+        for y in 0..self.tall {
+            for x in 0..self.wide {
+                let share = (0.5 - distance(x as f32 + 0.5, y as f32 + 0.5)).max(0.0).min(1.0);
+                let at = y * self.wide + x;
+                self.alpha[at] = self.alpha[at].max((share * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+}
+
+/// Whether a letter is one that `draw_shape` knows.
+pub fn draws_itself(letter: char) -> bool {
+    matches!(letter as u32, 0x2500..=0x259f | 0x2800..=0x28ff | 0xe0b0 | 0xe0b2)
+}
+
+fn draw_shape(letter: char, wide: usize, tall: usize, scale: f32) -> Option<Glyph> {
+    let code = letter as u32;
+    let mut on = Shape { wide, tall, alpha: vec![0; wide * tall] };
+    let (w, h) = (wide as f32, tall as f32);
+    let eighth = |part: u32, whole: f32| whole * part as f32 / 8.0;
+    match code {
+        0x2500..=0x257f => draw_box(&mut on, code, scale),
+        0x2580 => on.fill(0.0, 0.0, w, h / 2.0, 255),
+        0x2581..=0x2588 => on.fill(0.0, h - eighth(code - 0x2580, h), w, h, 255),
+        0x2589..=0x258f => on.fill(0.0, 0.0, eighth(0x2590 - code, w), h, 255),
+        0x2590 => on.fill(w / 2.0, 0.0, w, h, 255),
+        0x2591..=0x2593 => on.fill(0.0, 0.0, w, h, ((code - 0x2590) * 64) as u8),
+        0x2594 => on.fill(0.0, 0.0, w, h / 8.0, 255),
+        0x2595 => on.fill(w - w / 8.0, 0.0, w, h, 255),
+        0x2596..=0x259f => {
+            // Bits for the quarters: top left, top right, bottom left, bottom right.
+            let quarters = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14][(code - 0x2596) as usize];
+            for index in 0..4 {
+                if quarters >> index & 1 == 1 {
+                    let (x, y) = ((index % 2) as f32 * w / 2.0, (index / 2) as f32 * h / 2.0);
+                    on.fill(x, y, x + w / 2.0, y + h / 2.0, 255);
+                }
+            }
+        }
+        0x2800..=0x28ff => {
+            let radius = (w / 7.0).max(0.7);
+            for (bit, (column, row)) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)].iter().enumerate() {
+                if code >> bit & 1 == 1 {
+                    let (cx, cy) = ((*column as f32 * 2.0 + 1.0) * w / 4.0, (*row as f32 * 2.0 + 1.0) * h / 8.0);
+                    on.smooth(|x, y| ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt() - radius);
+                }
+            }
+        }
+        // Powerline's solid arrows.
+        0xe0b0 | 0xe0b2 => {
+            let slope = (w * w + h * h / 4.0).sqrt();
+            on.smooth(|x, y| {
+                let x = if code == 0xe0b0 { x } else { w - x };
+                (x * h / 2.0 + (y - h / 2.0).abs() * w - w * h / 2.0) / slope
+            });
+        }
+        _ => return None,
+    }
+    Some(Glyph { left: 0, top: 0, width: wide, height: tall, alpha: on.alpha, pixels: Vec::new() })
+}
+
+fn draw_box(on: &mut Shape, code: u32, scale: f32) {
+    let (w, h) = (on.wide as f32, on.tall as f32);
+    let light = scale.round().max(1.0);
+    // The middle is where a light line starts, so that all lines share it.
+    let (mx, my) = (((w - light) / 2.0).floor(), ((h - light) / 2.0).floor());
+    let (cx, cy) = (mx + light / 2.0, my + light / 2.0);
+
+    if (0x256d..=0x2570).contains(&code) {
+        // A quarter of a circle, with straight ends.
+        let radius = w.min(h) / 2.0;
+        let (right, down) = (code == 0x256d || code == 0x2570, code == 0x256d || code == 0x256e);
+        let (ox, oy) = (if right { cx + radius } else { cx - radius }, if down { cy + radius } else { cy - radius });
+        on.smooth(|x, y| {
+            let (dx, dy) = (if right { ox - x } else { x - ox }, if down { oy - y } else { y - oy });
+            let away = if dx > 0.0 && dy > 0.0 {
+                ((dx * dx + dy * dy).sqrt() - radius).abs()
+            } else if dy <= 0.0 && dx > 0.0 {
+                (x - cx).abs()
+            } else if dx <= 0.0 && dy > 0.0 {
+                (y - cy).abs()
+            } else {
+                return 9.0;
+            };
+            away - light / 2.0
+        });
+        return;
+    }
+    if (0x2571..=0x2573).contains(&code) {
+        let slope = (w * w + h * h).sqrt();
+        if code != 0x2572 {
+            on.smooth(|x, y| (x * h + y * w - w * h).abs() / slope - light / 2.0);
+        }
+        if code != 0x2571 {
+            on.smooth(|x, y| (x * h - y * w).abs() / slope - light / 2.0);
+        }
+        return;
+    }
+
+    let arms = ARMS[(code - 0x2500) as usize];
+    let arm = |index: u32| arms >> (12 - index * 4) & 15;
+    let (up, right, down, left) = (arm(0), arm(1), arm(2), arm(3));
+    let dashes = match code {
+        0x2504..=0x2507 => 3,
+        0x2508..=0x250b => 4,
+        0x254c..=0x254f => 2,
+        _ => 0,
+    };
+    if dashes > 0 {
+        let is_flat = right != 0;
+        let thick = if right.max(up) == 2 { light * 2.0 } else { light };
+        let step = if is_flat { w } else { h } / dashes as f32;
+        for index in 0..dashes {
+            let (from, to) = ((index as f32 + 0.2) * step, (index as f32 + 0.8) * step);
+            if is_flat {
+                on.fill(from, my, to, my + thick, 255);
+            } else {
+                on.fill(mx, from, mx + thick, to, 255);
+            }
+        }
+        return;
+    }
+
+    // Each arm is one line, or two that are `gap` from the middle. It starts where it meets the lines across it.
+    let gap = light + (w / 8.0).round().max(1.0);
+    for index in 0..4 {
+        let (own, opposite) = ([up, right, down, left][index], [down, left, up, right][index]);
+        if own == 0 {
+            continue;
+        }
+        // The arms on the side of a smaller and a larger coordinate.
+        let (before, after) = if index % 2 == 0 { (left, right) } else { (up, down) };
+        let is_across_double = before == 3 || after == 3;
+        // How far past the middle a line on this side reaches: 1 is short of it by the gap, and -1 beyond it.
+        let reach = |side: u16, other: u16| -> f32 {
+            if own != 3 {
+                return if is_across_double && opposite == 0 && before == after { gap } else if is_across_double { -gap } else { 0.0 };
+            }
+            if side == 3 {
+                gap
+            } else if side == 0 && other == 3 {
+                -gap
+            } else {
+                0.0
+            }
+        };
+        let offsets: &[(f32, f32)] =
+            &if own == 3 { [(-gap, reach(before, after)), (gap, reach(after, before))] } else { [(0.0, reach(0, 0)); 2] };
+        let thick = if own == 2 { light * 2.0 } else { light };
+        // A heavy line across this one is thicker, and has to be covered at the corner.
+        let corner = if before.max(after) == 2 { light * 2.0 } else { light };
+        for (offset, start) in offsets.iter() {
+            match index {
+                0 => on.fill(mx + offset, 0.0, mx + offset + thick, my - start + corner * (*start <= 0.0) as u8 as f32, 255),
+                1 => on.fill(mx + start, my + offset, w, my + offset + thick, 255),
+                2 => on.fill(mx + offset, my + start, mx + offset + thick, h, 255),
+                _ => on.fill(0.0, my + offset, mx - start + corner * (*start <= 0.0) as u8 as f32, my + offset + thick, 255),
+            }
+        }
+    }
+}

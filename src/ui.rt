@@ -1,0 +1,178 @@
+//! Descriptions of windows and panels, as hosts read them: a line for each thing, with tabs between its fields.
+
+use crate::config::Values;
+
+#[derive(Default)]
+pub struct Page {
+    pub text: String,
+}
+
+/// Between lines of a text that has some, since the ends of lines are between things.
+pub const BREAK: char = '\x1e';
+
+/// A value has no tabs or ends of lines, since those are between the fields.
+pub fn clean(text: &str) -> String {
+    text.chars().map(|it| if it.is_control() { ' ' } else { it }).collect()
+}
+
+/// The same for text with several lines.
+pub fn lines(text: &str) -> String {
+    text.chars().map(|it| if it == '\n' { BREAK } else if it.is_control() { ' ' } else { it }).collect()
+}
+
+pub fn unlines(text: &str) -> String {
+    text.replace(BREAK, "\n")
+}
+
+/// A row of a list: its name, its text, what is below it, and marks like `dot=#ff0000` with `|` between them.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Row {
+    pub key: String,
+    pub text: String,
+    pub below: String,
+    pub marks: Vec<String>,
+}
+
+impl Row {
+    pub fn new(key: &str, text: &str) -> Row {
+        Row { key: String::from(key), text: String::from(text), ..Row::default() }
+    }
+
+    pub fn below(mut self, text: &str) -> Row {
+        self.below = String::from(text);
+        self
+    }
+
+    pub fn mark(mut self, mark: &str) -> Row {
+        self.marks.push(String::from(mark));
+        self
+    }
+
+    pub fn mark_if(self, on: bool, mark: &str) -> Row {
+        if on { self.mark(mark) } else { self }
+    }
+}
+
+impl Page {
+    pub fn add(&mut self, kind: &str, name: &str, value: &str, is_on: bool, label: &str, more: &str, about: &str) {
+        let is_long = matches!(kind, "area" | "say" | "code" | "web");
+        let value = if is_long { lines(value) } else { clean(value) };
+        let label = if kind == "say" || kind == "note" { lines(label) } else { clean(label) };
+        let fields = [kind, name, &value, if is_on { "1" } else { "0" }, &label, &clean(more), &clean(about)];
+        self.text.push_str(&fields.join("\t"));
+        self.text.push('\n');
+    }
+
+    pub fn page(&mut self, id: &str, label: &str) {
+        self.add("page", id, "", true, label, "", "");
+    }
+
+    pub fn tab(&mut self, label: &str) {
+        self.add("tab", &label.to_lowercase().replace(' ', "_"), "", true, label, "", "");
+    }
+
+    pub fn title(&mut self, label: &str) {
+        self.add("title", "", "", true, label, "", "");
+    }
+
+    pub fn note(&mut self, label: &str) {
+        self.add("note", "", "", true, label, "", "");
+    }
+
+    pub fn column(&mut self) {
+        self.add("column", "", "", true, "", "", "");
+    }
+
+    pub fn end(&mut self) {
+        self.add("end", "", "", true, "", "", "");
+    }
+
+    /// Things beside each other, up to `end_bar`.
+    pub fn bar(&mut self) {
+        self.add("bar", "", "", true, "", "", "");
+    }
+
+    pub fn end_bar(&mut self) {
+        self.add("endbar", "", "", true, "", "", "");
+    }
+
+    pub fn fill(&mut self) {
+        self.add("fill", "", "", true, "", "", "");
+    }
+
+    pub fn check(&mut self, from: &Values, name: &str, label: &str, about: &str) {
+        self.check_if(true, from, name, label, about);
+    }
+
+    pub fn check_if(&mut self, is_on: bool, from: &Values, name: &str, label: &str, about: &str) {
+        self.add("check", name, if from.is_on(name) { "yes" } else { "no" }, is_on, label, "", about);
+    }
+
+    pub fn switch(&mut self, name: &str, on: bool, label: &str, about: &str) {
+        self.add("check", name, if on { "yes" } else { "no" }, true, label, "", about);
+    }
+
+    pub fn button(&mut self, name: &str, label: &str, about: &str) {
+        self.add("button", name, "", true, label, "", about);
+    }
+
+    pub fn button_if(&mut self, is_on: bool, name: &str, label: &str, about: &str) {
+        self.add("button", name, "", is_on, label, "", about);
+    }
+
+    /// A button with an icon, which stays down if it is a switch: `on` is "yes" or "no" then, and nothing otherwise.
+    pub fn tool(&mut self, name: &str, icon: &str, on: &str, is_on: bool, about: &str) {
+        self.add("tool", name, on, is_on, about, icon, about);
+    }
+
+    pub fn text(&mut self, name: &str, value: &str, label: &str, hint: &str, about: &str) {
+        self.add("text", name, value, true, label, hint, about);
+    }
+
+    pub fn choice(&mut self, name: &str, value: &str, label: &str, options: &[(String, String)], about: &str) {
+        self.add("choice", name, value, true, label, &options_of(options), about);
+    }
+
+    /// A field that tells every letter, for searching.
+    pub fn search(&mut self, name: &str, value: &str, hint: &str) {
+        self.add("search", name, value, true, "", hint, "");
+    }
+
+    /// Text with several lines, that tells every change.
+    pub fn area(&mut self, name: &str, value: &str, label: &str, hint: &str) {
+        self.add("area", name, value, true, label, hint, "");
+    }
+
+    /// A list. `menu` is what a click with the right button offers, as options.
+    pub fn rows(&mut self, name: &str, chosen: &str, label: &str, menu: &str, rows: &[Row]) {
+        self.add("rows", name, chosen, true, label, menu, "");
+        for row in rows.iter() {
+            self.add("row", &row.key, "", true, &row.text, &row.below, &row.marks.join("|"));
+        }
+    }
+}
+
+/// Options as `value=Label|value=Label`.
+pub fn options_of(options: &[(String, String)]) -> String {
+    let safe = |text: &str| clean(text).replace('|', "¦");
+    options.iter().map(|it| format!("{}={}", safe(&it.0).replace('=', "꞊"), safe(&it.1))).collect::<Vec<String>>().join("|")
+}
+
+pub fn pairs(options: &[(&str, &str)]) -> Vec<(String, String)> {
+    options.iter().map(|it| (String::from(it.0), String::from(it.1))).collect()
+}
+
+/// Letters of a query in their order, not necessarily beside each other. Returns how good the match is, or nothing.
+pub fn score(text: &str, query: &str) -> Option<i32> {
+    let (text, query): (Vec<char>, Vec<char>) = (text.to_lowercase().chars().collect(), query.to_lowercase().chars().collect());
+    let (mut at, mut points, mut run) = (0, 0, 0);
+    for letter in query.iter() {
+        let found = text[at..].iter().position(|it| it == letter)?;
+        run = if found == 0 && at > 0 { run + 1 } else { 0 };
+        let is_start = at + found == 0 || !text[at + found - 1].is_alphanumeric();
+        points += 10 + run * 8 + if is_start { 12 } else { 0 } - (found as i32).min(9);
+        at += found + 1;
+    }
+    // Among equal ones, short texts are what was meant more often.
+    Some(points - text.len().min(200) as i32 / 10)
+}

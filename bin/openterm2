@@ -1,0 +1,44 @@
+#!/bin/sh
+# Starts openTerm2 with the parts that suit this desktop: openterm2 [--ui=NAME] [--folder=PATH] [--set=NAME=VALUE] [-e COMMAND...]
+# NAME is cascabel, gtk4, gtk3 or qt6.
+# openterm2 --toggle[=PROFILE] shows or hides all windows, or the hotkey window of a profile, for a shortcut of the desktop.
+here=$(dirname "$(readlink -f "$0")")
+if [ -d "$here/../lib/openterm2" ]; then
+  parts=$here/../lib/openterm2 OPENTERM2_DATA=$here/../share/openterm2
+else
+  # In the project itself.
+  parts=$here/../build OPENTERM2_DATA=$here/..
+fi
+export OPENTERM2_DATA
+
+case ${1:-} in
+  --toggle|--toggle=*)
+    name=${1#--toggle}; name=${name#=}; shift
+    about=$(printf '{"profile": "%s", "token": "%s"}' "$(printf %s "$name" | sed 's/[\\"]/\\&/g')" "${XDG_ACTIVATION_TOKEN:-}")
+    for it in "${XDG_RUNTIME_DIR:-/nowhere}"/openterm2/*.sock; do
+      [ -S "$it" ] && OPENTERM2_SOCKET=$it python3 "$OPENTERM2_DATA/utilities/it2" call app.toggle "$about" >/dev/null 2>&1 && exit
+    done
+    # Nobody runs yet, so this one begins with it.
+    [ -n "$name" ] && set -- "--hotkey=$name" "$@" ;;
+esac
+
+ui=${OPENTERM2_UI:-}
+case ${1:-} in
+  --ui=*) ui=${1#--ui=}; shift ;;
+  -h|--help) sed -n '2,4s/^# //p' "$0"; exit ;;
+esac
+if [ -z "$ui" ]; then
+  case :${XDG_CURRENT_DESKTOP:-}: in
+    *:Cascabel:*) order="cascabel gtk4 gtk3 qt6" ;;
+    *:KDE:*|*:LXQt:*|*:DDE:*) order="qt6 gtk4 gtk3 cascabel" ;;
+    *:XFCE:*|*:MATE:*|*:X-Cinnamon:*|*:LXDE:*) order="gtk3 gtk4 qt6 cascabel" ;;
+    *) order="gtk4 gtk3 qt6 cascabel" ;;
+  esac
+  for it in $order; do
+    # The native one needs Wayland, and the others know X11 too.
+    [ "$it" = cascabel ] && [ -z "${WAYLAND_DISPLAY:-}" ] && continue
+    [ -x "$parts/openterm2-$it" ] && ui=$it && break
+  done
+fi
+[ -x "$parts/openterm2-$ui" ] || { echo "openterm2: there is no openterm2-$ui here" >&2; exit 1; }
+exec "$parts/openterm2-$ui" "$@"

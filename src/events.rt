@@ -1,0 +1,1268 @@
+//! What programs ask for with their sequences, and what follows from what happens in a terminal: triggers, other profiles,
+//! statuses, titles and notifications.
+
+use crate::actions::Deed;
+use crate::app::{App, Request, folder_of, panes_of, short_folder, spell_time};
+use crate::config::Profile;
+use crate::errands::Task as Errand;
+use crate::expr::{Missing, Template};
+use crate::json::Json;
+use crate::parser;
+use crate::regex::{self, is_like};
+use crate::screen::*;
+use crate::session::{Place, Progress, Session, Status, Task, clock};
+use crate::trigger::{self, Trigger};
+use crate::vars::{About, Scope, host_name};
+
+/// How urgent the states of the Program Status Protocol are, the most urgent first, with what they are shown as.
+const STATES: [(&str, &str, u32); 5] = [
+    ("blocked", "waiting", 0xff4a90e2),
+    ("error", "error", 0xffff453a),
+    ("done", "done", 0xff30d158),
+    ("working", "working", 0xffff9500),
+    ("idle", "idle", 0xff30d158),
+];
+
+/// The usual dot of a status that comes without one.
+pub fn dot_of(text: &str) -> u32 {
+    match text.to_lowercase().as_str() {
+        "background" => 0xffaf52de,
+        other => STATES.iter().find(|it| it.1 == other).map_or(0, |it| it.2),
+    }
+}
+
+impl Session {
+    /// The task that matters most, if programs report some.
+    pub fn urgent_task(&self) -> Option<&Task> {
+        let rank = |task: &&Task| (STATES.iter().position(|it| it.0 == task.state).unwrap_or(9), u64::MAX - task.order);
+        self.tasks.iter().min_by_key(rank)
+    }
+
+    /// The status that the tab shows.
+    pub fn shown_status(&self) -> Option<Status> {
+        let Some(task) = self.urgent_task() else {
+            return self.status.clone().filter(|it| !it.text.is_empty() || it.dot != 0);
+        };
+        let (_, text, dot) = STATES.iter().find(|it| it.0 == task.state).copied()?;
+        let waits = match task.kind.as_str() {
+            "permission" => "Waiting for approval",
+            "question" => "Waiting for an answer",
+            "auth" => "Waiting for login",
+            _ => "",
+        };
+        let message = if task.message.is_empty() && task.state == "blocked" { String::from(waits) } else { task.message.clone() };
+        let detail = if task.title.is_empty() || message.is_empty() { format!("{}{}", task.title, message) } else { format!("{}: {}", task.title, message) };
+        Some(Status { text: String::from(text), dot, detail, ..Status::default() })
+    }
+}
+
+impl App {
+    pub fn event(&mut self, id: u64, event: Event) {
+        let now = self.now();
+        let window = self.window_of(id);
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let profile = session.profile.clone();
+        let may_attention = self.config.is_on("allow_attention");
+        let may_change_window = self.config.is_on("allow_window_changes");
+        match event {
+            Event::Title(_) | Event::Name(_, _) if !profile.can_change_title => {}
+            Event::Copy(_) if !self.config.is_on("clipboard_access") => {}
+            Event::Title(title) => {
+                session.title = title.clone();
+                session.screen.title = title;
+                self.refresh_texts(id);
+            }
+            Event::Name(_, name) => {
+                session.titles.icon = name;
+                self.refresh_texts(id);
+            }
+            Event::PushTitle(true) => session.titles.stack.push((session.title.clone(), session.titles.icon.clone())),
+            Event::PushTitle(false) => {
+                if let Some((title, icon)) = session.titles.stack.pop() {
+                    (session.title, session.titles.icon) = (title.clone(), icon);
+                    session.screen.title = title;
+                    self.refresh_texts(id);
+                }
+            }
+            Event::Bell => {
+                session.bells += 1;
+                let is_seen = window.map_or(false, |index| self.is_seen(index, id));
+                if let Some(index) = window {
+                    if !profile.is_silent {
+                        let sound = profile.values.get("bell_sound");
+                        self.requests.push(if sound.is_empty() { Request::Bell(self.windows[index].id) } else { Request::Sound(String::from(sound)) });
+                    }
+                }
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    if profile.flashes {
+                        session.flashed = Some(now);
+                    }
+                    session.has_bell = !is_seen && profile.values.is_on("bell_icon");
+                }
+                if let Some(index) = window {
+                    self.windows[index].is_bar_stale = true;
+                    self.redraw(index);
+                }
+                if profile.values.is_on("alert_bell") {
+                    self.tell(id, "Bell", "The bell rang.");
+                }
+                self.happened(id, "bell", &[]);
+            }
+            Event::Copy(text) => {
+                self.remember_copy(&text);
+                self.requests.push(Request::Copy(0, text));
+            }
+            Event::AskCopied => match self.config.values.get("clipboard_read") {
+                "yes" => self.give_copied(id),
+                "ask" => self.announce(id, "clipboard_read", "A program wants to read the clipboard.", &[
+                    ("Allow Once", Deed::new("choose", "clipboard:once")),
+                    ("Always", Deed::new("choose", "clipboard:always")),
+                    ("Never", Deed::new("choose", "clipboard:never")),
+                ]),
+                _ => {}
+            },
+            Event::Folder(folder) => {
+                session.has_integration = true;
+                if session.folder != folder {
+                    session.folder = folder.clone();
+                    let host = self.host_key(id);
+                    self.history.used_folder(&host, &folder);
+                    self.refresh_texts(id);
+                    self.happened(id, "folder", &[folder]);
+                    self.check_profile(id);
+                }
+            }
+            Event::Host(user, host) => {
+                let host = if host == host_name() || host == "localhost" { String::new() } else { host };
+                let (is_new_host, is_new_user) = (session.host != host, !user.is_empty() && session.user != user);
+                if is_new_user {
+                    session.user = user.clone();
+                }
+                session.host = host.clone();
+                if is_new_host || is_new_user {
+                    self.refresh_texts(id);
+                    if is_new_host {
+                        self.happened(id, "host", &[if host.is_empty() { host_name() } else { host }]);
+                    }
+                    if is_new_user {
+                        self.happened(id, "user", &[user]);
+                    }
+                    self.check_profile(id);
+                }
+            }
+            Event::Shell(_, shell) => {
+                session.has_integration = true;
+                session.shell = shell;
+            }
+            Event::Notify(title, body) => {
+                if profile.values.is_on("alert_escape") {
+                    let name = if title.is_empty() { session.shown_title.clone() } else { title.clone() };
+                    self.tell(id, &name, &body);
+                }
+                self.happened(id, "notification", &[body, title]);
+            }
+            Event::Prompt => {
+                session.started = None;
+                session.has_integration = true;
+                // What a program that is gone has left behind.
+                session.tasks.retain(|it| matches!(it.state.as_str(), "done" | "error"));
+                if session.screen.modes.bracketed && session.screen.modes.mouse != Mouse::Off {
+                    session.screen.modes.mouse = Mouse::Off;
+                }
+                if std::mem::take(&mut session.alerts_next) {
+                    let name = session.shown_title.clone();
+                    let text = format!("The command in “{}” has finished.", name);
+                    // On the desktop if nobody looks at the window, and otherwise right there.
+                    if window.map_or(false, |index| self.is_seen(index, id)) { self.show_alert("Command Finished", &text, Vec::new()) } else { self.tell_anyway(id, "Command Finished", &text) }
+                }
+                self.happened(id, "prompt", &[]);
+                self.prompt_event(id, "prompt");
+            }
+            Event::Started => {
+                session.started = Some(now);
+                session.looked = 0.0;
+                let command = session.screen.command.and_then(|it| session.command(it)).map_or(String::new(), |it| it.text.clone());
+                let (folder, host, user) = (folder_of(session), session.host.clone(), session.user.clone());
+                if let Some(own) = session.screen.command.and_then(|it| session.screen.command_mut(it)) {
+                    (own.folder, own.host, own.user) = (folder.clone(), host, user);
+                }
+                if !command.trim().is_empty() {
+                    let host = self.host_key(id);
+                    self.history.used_command(&host, command.trim(), &folder);
+                }
+                self.prompt_event(id, "command");
+            }
+            Event::Done(status) => {
+                let took = session.started.take().map_or(0.0, |started| now - started);
+                session.looked = 0.0;
+                let folder = short_folder(&session.folder);
+                let command = session.screen.command.and_then(|it| session.command(it)).map_or(String::new(), |it| it.text.clone());
+                let is_seen = window.map_or(false, |index| self.is_seen(index, id));
+                if profile.alerts && profile.notify_after > 0.0 && took >= profile.notify_after && !is_seen {
+                    let title = if status == 0 { "Command done" } else { "Command failed" };
+                    let what = if command.is_empty() { String::from("It") } else { format!("“{}”", command.chars().take(60).collect::<String>()) };
+                    self.tell(id, title, &format!("{} took {}, in {}.", what, spell_time(took), folder));
+                }
+                self.refresh_texts(id);
+                self.happened(id, "command", &[status.to_string()]);
+                self.prompt_event(id, "end");
+                self.command_ended_for_chat(id);
+            }
+            Event::Progress(state, share) => {
+                let was_there = session.progress.is_some();
+                session.progress = match state {
+                    0 => None,
+                    4 => Some(Progress { state, share: share.or(session.progress.and_then(|it| it.share)), time: now }),
+                    1..=3 => Some(Progress { state, share, time: now }),
+                    _ => session.progress,
+                };
+                let is_there = session.progress.is_some();
+                if was_there && !is_there {
+                    self.end_status(id);
+                }
+                if was_there != is_there {
+                    self.happened(id, "progress", &[String::from(if is_there { "appeared" } else { "disappeared" })]);
+                }
+                self.session_changed(id);
+            }
+            Event::Status(fields) => {
+                let values: Vec<(String, Json)> = fields.into_iter().map(|(name, value)| (name, Json::from(value))).collect();
+                let _ = self.set_status_fields(id, &values);
+            }
+            Event::Report(fields) => self.report(id, &fields),
+            Event::Profile(name) => self.use_profile(id, &name),
+            Event::Property(values) => {
+                for (name, value) in values {
+                    let own = if crate::config::is_of_profile(&name) { vec![(name, value.plain())] } else { crate::dynamic::property(&name, &value) };
+                    own.into_iter().for_each(|(name, value)| self.set_own(id, &name, &value));
+                }
+            }
+            Event::Color(name, value) => self.change_color(id, &name, &value),
+            Event::TabColor(None) => {
+                session.tab_color = None;
+                self.session_changed(id);
+            }
+            Event::TabColor(Some((part, value))) => {
+                let shift = 16 - 8 * part.min(2) as u32;
+                let old = session.tab_color.unwrap_or(0xff000000);
+                session.tab_color = Some(old & !(0xff << shift) | value << shift);
+                self.session_changed(id);
+            }
+            Event::Attention(kind) => match kind.as_str() {
+                "fireworks" => {
+                    session.fireworks = Some(now);
+                    self.session_changed(id);
+                }
+                "flash" => {
+                    session.flashed = Some(now);
+                    self.session_changed(id);
+                }
+                kind if may_attention => {
+                    if let Some(index) = window {
+                        self.requests.push(Request::Attention(self.windows[index].id, (kind != "no") as i32));
+                    }
+                }
+                _ => {}
+            },
+            Event::Variable(name, value) => self.set_variable(About::Session(id), &format!("user.{}", name), Json::from(value)),
+            Event::AskVariable(name) => {
+                if self.config.is_on("allow_reports") {
+                    let value = self.variable(About::Session(id), &name).unwrap_or(Json::Null).plain();
+                    let answer = format!("\x1b]1337;ReportVariable={}\x1b\\", crate::image::to_base64(value.as_bytes()));
+                    self.answer_program(id, &answer);
+                }
+            }
+            Event::Badge(text) => self.set_own(id, "badge", &text),
+            Event::Guide(on) => {
+                session.guide = Some(on);
+                self.stale_session(id);
+            }
+            Event::Url(address) => match self.config.values.get("allow_open_url") {
+                "yes" => self.open_address(id, &address),
+                "ask" => self.announce(id, "", &format!("A program wants to open {}", address.chars().take(120).collect::<String>()), &[
+                    ("Open", Deed::new("open_url", &address)),
+                    ("No", Deed::new("ignore", "")),
+                ]),
+                _ => {}
+            },
+            Event::Download(name, bytes) => self.downloaded(id, &name, bytes),
+            Event::Upload => self.wants_upload(id),
+            Event::Disinter => self.unbury(id),
+            Event::Custom(name, payload) => {
+                self.custom_sequence(id, &name, &payload);
+                self.happened(id, "escape", &[name, payload]);
+            }
+            Event::Pointer(name) => {
+                if let Some(index) = window {
+                    self.requests.push(Request::PointerName(self.windows[index].id, name));
+                }
+            }
+            Event::KeyLabel(key, label) => {
+                if label.is_empty() { drop(session.key_labels.remove(&key)) } else { drop(session.key_labels.insert(key, label)) }
+                self.session_changed(id);
+            }
+            Event::PushLabels(name) => {
+                let keeps = name.starts_with('.');
+                let labels = session.key_labels.clone();
+                session.label_stack.push((name, labels));
+                if !keeps {
+                    session.key_labels.clear();
+                }
+            }
+            Event::PopLabels(name) => {
+                while let Some((own, labels)) = session.label_stack.pop() {
+                    session.key_labels = labels;
+                    if name.is_empty() || own == name {
+                        break;
+                    }
+                }
+                self.session_changed(id);
+            }
+            Event::Background(path) => {
+                if path.is_empty() {
+                    self.set_own(id, "background_image", "");
+                } else {
+                    self.announce(id, "background_image", &format!("A program wants to show {} behind the text.", path), &[
+                        ("Allow", Deed::new("set", &format!("background_image = {}", path))),
+                        ("No", Deed::new("ignore", "")),
+                    ]);
+                }
+            }
+            Event::Size(rows, columns) => {
+                let may = may_change_window && profile.values.is_on("may_resize");
+                let is_front = window.map_or(false, |index| self.active_id(index) == Some(id));
+                if let (Some(index), true) = (window, may && (is_front || profile.values.is_on("may_resize_hidden"))) {
+                    self.resize_to(index, id, columns, rows);
+                }
+            }
+            Event::SetFrame([_, _, width, height]) if may_change_window => {
+                if let Some(index) = window {
+                    self.requests.push(Request::Resize(self.windows[index].id, width as i32, height as i32));
+                }
+            }
+            Event::AskFrame | Event::AskScreens => {
+                if let Some(index) = window {
+                    // A Wayland desktop doesn't tell where a window is, only how large it is.
+                    let (width, height) = (self.windows[index].width, self.windows[index].height);
+                    let answer = if event == Event::AskFrame { format!("WindowFrame=0;0;{};{}", width, height) } else { format!("ScreenFrames=0,0,{},{}", width, height) };
+                    self.answer_program(id, &format!("\x1b]1337;{}\x1b\\", answer));
+                }
+            }
+            Event::Raise if may_attention => self.reveal_session(id),
+            Event::ClearCaptured => {
+                let ids: Vec<u32> = session.screen.notes.iter().filter(|it| matches!(it.1, Note::Captured { .. })).map(|it| *it.0).collect();
+                ids.into_iter().for_each(|it| session.screen.untag(it));
+            }
+            Event::Rpc(text) => self.remote_call(id, &text),
+            Event::Tmux(event) => self.tmux_event(id, event),
+            Event::Line(line) => self.line_done(id, line),
+            Event::Document(kind, is_wide, text) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    crate::markdown::show(session, &kind, is_wide, &text);
+                }
+            }
+            Event::Reset => {
+                session.tasks.clear();
+                session.progress = None;
+                self.session_changed(id);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn answer_program(&mut self, id: u64, text: &str) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.send(text.as_bytes());
+        }
+    }
+
+    /// Whether the user sees a session now: its window has the keyboard, and its tab is in front.
+    pub fn is_seen(&self, index: usize, id: u64) -> bool {
+        let window = &self.windows[index];
+        window.has_focus && window.tabs.get(window.active).map_or(false, |tab| panes_of(tab).contains(&id))
+    }
+
+    pub fn session_changed(&mut self, id: u64) {
+        if let Some(index) = self.window_of(id) {
+            self.windows[index].is_bar_stale = true;
+            self.redraw(index);
+        }
+        self.is_fresh = false;
+    }
+
+    /// Everything of a session has to be drawn again.
+    pub fn stale_session(&mut self, id: u64) {
+        if let Some(index) = self.window_of(id) {
+            self.windows[index].shown.retain(|it| it.id != id);
+            self.windows[index].is_bar_stale = true;
+            self.redraw(index);
+        }
+        self.is_fresh = false;
+    }
+
+    /// The user and the host of a session, as histories are sorted by.
+    pub fn host_key(&self, id: u64) -> String {
+        self.sessions.get(&id).map_or(String::new(), |it| if it.host.is_empty() { String::new() } else { format!("{}@{}", it.user, it.host) })
+    }
+
+    // ---- Notifications ----
+
+    /// Tells the user something on the desktop, if the session's profile wants that and it isn't seen now.
+    pub fn tell(&mut self, id: u64, title: &str, body: &str) {
+        let Some(profile) = self.sessions.get(&id).map(|it| it.profile.clone()) else {
+            return;
+        };
+        let is_seen = self.window_of(id).map_or(false, |index| self.is_seen(index, id));
+        if profile.alerts && !(is_seen && profile.values.is_on("alert_unfocused")) {
+            self.tell_anyway(id, title, body);
+        }
+    }
+
+    pub fn tell_anyway(&mut self, id: u64, title: &str, body: &str) {
+        let title = if title.is_empty() { "openTerm2" } else { title };
+        let serial = self.menu.notify(title, body);
+        self.calls.insert(serial, format!("notify {}", id));
+    }
+
+    // ---- Other profiles ----
+
+    /// Gives a session another profile. Its own settings stay.
+    pub fn use_profile(&mut self, id: u64, name: &str) {
+        let name = if name.is_empty() { self.config.profiles[self.config.main].name.clone() } else { String::from(name) };
+        if !self.config.has_profile(&name) {
+            return;
+        }
+        let base = self.config.profile(&name);
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.profile = self.config.with_own(&base, &session.own);
+            crate::app::prepare(session, &self.config);
+        }
+        self.profile_changed(id);
+    }
+
+    pub fn profile_changed(&mut self, id: u64) {
+        self.refresh_look();
+        if let Some(index) = self.window_of(id) {
+            self.arrange(index);
+        }
+        self.refresh_texts(id);
+        self.menus_changed();
+    }
+
+    /// A setting of only this session.
+    pub fn set_own(&mut self, id: u64, name: &str, value: &str) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let name = if name == "transparency" { "opacity" } else { name };
+        session.own.insert(String::from(name), String::from(value));
+        let base = self.config.profile(&session.profile.name);
+        session.profile = self.config.with_own(&base, &session.own);
+        crate::app::prepare(session, &self.config);
+        self.profile_changed(id);
+    }
+
+    pub fn change_color(&mut self, id: u64, name: &str, value: &str) {
+        if name == "preset" {
+            let Some(session) = self.sessions.get_mut(&id) else {
+                return;
+            };
+            session.own.retain(|name, _| !crate::config::is_color(name));
+            self.set_own(id, "colors", value);
+            return;
+        }
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        // "i:3@0.5" is a colour of the palette, half transparent, and "p3:ff0000" names a colour space.
+        let (base, alpha) = value.split_once('@').map_or((value, 255), |(base, alpha)| (base, (alpha.parse::<f32>().unwrap_or(1.0).max(0.0).min(1.0) * 255.0) as u32));
+        let color = match base.strip_prefix("i:").and_then(|it| it.parse::<usize>().ok()) {
+            Some(index) => session.parser.colors.table.get(index).copied(),
+            None => parser::parse_color(&format!("#{}", base.rsplit(':').next().unwrap_or("").trim_start_matches('#'))),
+        };
+        if name == "tab" {
+            session.tab_color = color;
+        } else if let (Some(color), Some(place)) = (color, session.parser.colors.place(name)) {
+            *place = color & 0xffffff | if name == "badge" && alpha == 255 { 0x80 } else { alpha } << 24;
+        }
+        self.stale_session(id);
+    }
+
+    /// Looks whether another profile's rules are about where the session is now.
+    pub fn check_profile(&mut self, id: u64) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let host = if session.host.is_empty() { host_name() } else { session.host.clone() };
+        let user = if session.user.is_empty() { std::env::var("USER").unwrap_or(String::new()) } else { session.user.clone() };
+        let place = (user.as_str(), host.as_str(), session.folder.as_str(), session.job.as_str(), session.job_line.as_str());
+        let mut best: Option<(i32, String)> = None;
+        for profile in self.config.profiles.iter() {
+            for rule in profile.values.words("switch") {
+                if let Some(points) = score(&rule, place) {
+                    if best.as_ref().map_or(true, |it| points > it.0) {
+                        best = Some((points, profile.name.clone()));
+                    }
+                }
+            }
+        }
+        let current = session.profile.name.clone();
+        let is_sticky = self.config.profile(&current).values.words("switch").iter().any(|it| it.starts_with('!'));
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if session.profile_stack.is_empty() {
+            session.profile_stack.push(current.clone());
+        }
+        let wanted = match best {
+            Some((_, name)) => {
+                match session.profile_stack.iter().position(|it| *it == name) {
+                    Some(at) => session.profile_stack.truncate(at + 1),
+                    None => session.profile_stack.push(name.clone()),
+                }
+                name
+            }
+            None if is_sticky => return,
+            None => {
+                session.profile_stack.truncate(1);
+                session.profile_stack[0].clone()
+            }
+        };
+        if wanted != current {
+            self.use_profile(id, &wanted);
+        }
+    }
+
+    // ---- Statuses ----
+
+    /// Sets some fields of a session's status. Those that aren't named stay.
+    pub fn set_status_fields(&mut self, id: u64, fields: &[(String, Json)]) -> Result<Json, String> {
+        let get = |names: &[&str]| fields.iter().find(|it| names.contains(&it.0.replace('-', "_").as_str())).map(|it| it.1.plain());
+        let color = |text: &str| if text.is_empty() { 0 } else { parser::parse_color(text).unwrap_or(0) };
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Err(String::from("there is no such session"));
+        };
+        let before = session.shown_status().map(|it| it.text);
+        let mut status = session.status.clone().unwrap_or_default();
+        if let Some(open) = get(&["if_turn_open"]) {
+            if status.is_turn_open != Some(open == "true" || open == "1") {
+                return Ok(self.status_json(id));
+            }
+        }
+        if let Some(count) = get(&["if_background_tasks"]) {
+            if count.parse::<u32>().ok() != Some(status.tasks) {
+                return Ok(self.status_json(id));
+            }
+        }
+        if let Some(text) = get(&["status"]) {
+            status.text = text;
+            status.ends = false;
+            status.then = None;
+        }
+        if let Some(dot) = get(&["indicator", "dot_color"]) {
+            status.dot = color(&dot);
+        } else if status.dot == 0 {
+            status.dot = dot_of(&status.text);
+        }
+        if let Some(text) = get(&["status_color", "text_color"]) {
+            status.color = color(&text);
+        }
+        if let Some(detail) = get(&["detail"]) {
+            status.detail = detail;
+        }
+        if let Some(count) = get(&["background_tasks"]).and_then(|it| it.parse::<u32>().ok()) {
+            status.tasks = count;
+        }
+        if let Some(more) = get(&["background_tasks_delta"]).and_then(|it| it.parse::<i64>().ok()) {
+            status.tasks = (status.tasks as i64 + more).max(0) as u32;
+        }
+        if let Some(open) = get(&["turn_open"]) {
+            status.is_turn_open = Some(open == "true" || open == "1");
+        }
+        if get(&["expires_on"]).as_deref() == Some("progress-end") {
+            status.ends = true;
+            let text = get(&["then_status"]).unwrap_or(String::new());
+            let dot = get(&["then_indicator", "then_dot_color"]).map_or(dot_of(&text), |it| color(&it));
+            let then = Status { dot, color: get(&["then_status_color", "then_text_color"]).map_or(0, |it| color(&it)), detail: get(&["then_detail"]).unwrap_or(String::new()), text, ..Status::default() };
+            status.then = Some(Box::new(then));
+        }
+        match get(&["progress"]).as_deref() {
+            Some("running") => session.progress = Some(Progress { state: 3, share: None, time: f64::MAX }),
+            Some("stopped") => session.progress = None,
+            _ => {}
+        }
+        session.status = Some(status);
+        self.status_changed(id, before);
+        Ok(self.status_json(id))
+    }
+
+    fn status_changed(&mut self, id: u64, before: Option<String>) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let after = session.shown_status().map(|it| it.text);
+        if after != before {
+            session.is_snoozed = false;
+            let (name, detail) = (session.shown_title.clone(), session.shown_status().map_or(String::new(), |it| it.detail));
+            let text = after.unwrap_or(String::new());
+            let is_wanted = self.config.values.words("status_notify").iter().any(|it| !text.is_empty() && text.to_lowercase().contains(&it.to_lowercase()));
+            let watched = self.window_of(id).map_or(false, |index| std::mem::take(&mut self.windows[index].watches_status));
+            if is_wanted {
+                self.tell(id, &format!("{}: {}", name, text), &detail);
+            }
+            if watched {
+                self.menus_changed();
+                self.show_alert(&format!("{} is now {}", name, if text.is_empty() { "without a status" } else { &text }), &detail, Vec::new());
+                self.tell_anyway(id, &format!("{}: {}", name, text), &detail);
+            }
+            self.server_event("status", &[("session", self.name_of_session(id)), ("status", Json::from(text))]);
+        }
+        self.refresh_texts(id);
+        self.session_changed(id);
+    }
+
+    /// The progress bar is gone, and some statuses end with that.
+    pub fn end_status(&mut self, id: u64) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if let Some(status) = session.status.as_mut().filter(|it| it.ends && it.tasks == 0) {
+            let then = status.then.take().map(|it| *it);
+            let before = session.shown_status().map(|it| it.text);
+            session.status = then.filter(|it| !it.text.is_empty() || it.dot != 0);
+            self.status_changed(id, before);
+        }
+    }
+
+    /// The Program Status Protocol: a program says what it is doing, and we decide how that looks.
+    fn report(&mut self, id: u64, fields: &[(String, String)]) {
+        let get = |name: &str| fields.iter().find(|it| it.0 == name).map_or("", |it| it.1.as_str());
+        let read = |name: &str, most: usize| -> Option<String> {
+            let text = String::from_utf8(crate::image::from_base64(get(name).as_bytes())).ok()?;
+            if text.len() > most || text.chars().any(|it| it.is_control()) { None } else { Some(text) }
+        };
+        let (state, own) = (get("state"), get("id"));
+        let (Some(title), Some(message)) = (read("title", 192), read("msg", 2048)) else {
+            return;
+        };
+        let is_name = own.is_empty() || own.len() <= 128 && own.split('/').count() <= 8 && own.split('/').all(|it| !it.is_empty() && it.len() <= 32);
+        let Some(session) = self.sessions.get_mut(&id).filter(|_| is_name && (state == "clear" || STATES.iter().any(|it| it.0 == state))) else {
+            return;
+        };
+        let before = session.shown_status().map(|it| it.text);
+        if state == "clear" {
+            session.tasks.retain(|it| !own.is_empty() && it.id != own && !it.id.starts_with(&format!("{}/", own)));
+        } else {
+            let progress = get("progress").parse::<u32>().ok().map(|it| it.min(100)).filter(|_| state == "working" || state == "blocked");
+            let order = session.tasks.iter().map(|it| it.order).max().unwrap_or(0) + 1;
+            session.tasks.retain(|it| it.id != own);
+            if session.tasks.len() < 256 {
+                let of = |text: &str| String::from(text);
+                session.tasks.push(Task { id: of(own), state: of(state), progress, kind: of(get("kind")), app: of(get("app")), title, message, order });
+            }
+        }
+        let shown = session.urgent_task().and_then(|it| Some((it.state.clone(), it.progress?)));
+        let now = self.start.elapsed().as_secs_f64();
+        session.progress = shown.map(|(state, share)| Progress { state: if state == "blocked" { 4 } else { 1 }, share: Some(share), time: now });
+        self.status_changed(id, before);
+    }
+
+    /// The user has seen a result once a key is pressed there.
+    pub fn status_seen(&mut self, id: u64) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let mut has_changed = false;
+        for task in session.tasks.iter_mut().filter(|it| matches!(it.state.as_str(), "done" | "error")) {
+            task.state = String::from("idle");
+            has_changed = true;
+        }
+        if let Some(status) = session.status.as_mut().filter(|it| matches!(it.text.to_lowercase().as_str(), "done" | "error")) {
+            status.text = String::from("idle");
+            status.dot = dot_of("idle");
+            has_changed = true;
+        }
+        if has_changed {
+            self.refresh_texts(id);
+            self.session_changed(id);
+        }
+    }
+
+    // ---- Triggers ----
+
+    /// A line is complete, so triggers look at it.
+    fn line_done(&mut self, id: u64, line: u64) {
+        let in_apps = self.config.is_on("triggers_in_apps");
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        if session.screen.is_other && !in_apps || !session.profile.values.is_on("triggers_on") {
+            return;
+        }
+        // A wrapped line is looked at when its last part is done.
+        if session.screen.line(line).map_or(true, |row| row.wraps) {
+            return;
+        }
+        self.look_at(id, line, false);
+    }
+
+    /// What was printed since the last time may have what an instant trigger waits for.
+    pub fn look_at_cursor(&mut self, id: u64) {
+        let in_apps = self.config.is_on("triggers_in_apps");
+        if let Some(session) = self.sessions.get(&id) {
+            let has_instant = session.triggers.iter().any(|it| it.trigger.is_instant && it.trigger.is_on);
+            if has_instant && (!session.screen.is_other || in_apps) {
+                self.look_at(id, session.screen.cursor_line(), true);
+            }
+        }
+    }
+
+    fn look_at(&mut self, id: u64, line: u64, is_instant: bool) {
+        let most = self.config.values.number("trigger_lines", 1.0, 1000.0) as usize;
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let (mut letters, mut places) = session.logical(line);
+        let room = most * session.screen.columns;
+        if letters.len() > room {
+            let from = letters.len() - room;
+            (letters, places) = (letters.split_off(from), places.split_off(from));
+        }
+        if letters.is_empty() {
+            return;
+        }
+        let start = places[0].0;
+        let mut fired: Vec<(usize, Vec<String>, (Place, Place))> = Vec::new();
+        for (at, armed) in session.triggers.iter().enumerate() {
+            let trigger = &armed.trigger;
+            let is_wanted = trigger.is_on && trigger.event == "text" && (trigger.is_instant == is_instant || !is_instant) && self.runs_job(id, &trigger.job);
+            if !is_wanted || armed.seen == Some(start) {
+                continue;
+            }
+            let Some(regex) = &armed.regex else {
+                continue;
+            };
+            let all = regex.find_all(&letters, if is_instant { 1 } else { 100 });
+            for found in all.iter() {
+                let Some((from, to)) = found[0] else {
+                    continue;
+                };
+                let end = places.get(to.wrapping_sub(1)).map_or(places[0], |it| (it.0, it.1 + 1));
+                fired.push((at, regex::groups(&letters, found), (places.get(from).copied().unwrap_or(end), end)));
+            }
+            if trigger.action == "stop" && !all.is_empty() {
+                break;
+            }
+        }
+        for (at, groups, place) in fired {
+            let Some(session) = self.sessions.get_mut(&id) else {
+                return;
+            };
+            let Some(armed) = session.triggers.get_mut(at) else {
+                return;
+            };
+            if is_instant {
+                armed.seen = Some(start);
+            }
+            let trigger = armed.trigger.clone();
+            self.fire(id, at, &trigger, &groups, Some(place));
+        }
+    }
+
+    fn runs_job(&self, id: u64, job: &str) -> bool {
+        job.is_empty() || self.sessions.get(&id).map_or(false, |it| it.ancestors.iter().any(|it| it.eq_ignore_ascii_case(job)))
+    }
+
+    /// Something happened, and there may be triggers for it. The values are `\1`, `\2` and so on.
+    pub fn happened(&mut self, id: u64, event: &str, values: &[String]) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let first = values.first().map_or("", |it| it.as_str());
+        let mut fired = Vec::new();
+        for (at, armed) in session.triggers.iter().enumerate() {
+            let trigger = &armed.trigger;
+            if !trigger.is_on || trigger.event != event || !(event.starts_with("job") || self.runs_job(id, &trigger.job)) {
+                continue;
+            }
+            let filter = trigger.filter.trim();
+            let is_it = match event {
+                "command" => match filter {
+                    "" | "any" => true,
+                    "zero" => first == "0",
+                    "nonzero" => first != "0",
+                    code => first == code,
+                },
+                "progress" => filter.is_empty() || filter == "either" || filter == first,
+                "job" | "job_ended" => filter.eq_ignore_ascii_case(first) || trigger.job.eq_ignore_ascii_case(first),
+                "variable" => filter.split(' ').next() == values.get(1).map(|it| it.as_str()) && armed.regex.as_ref().map_or(true, |it| it.is_in(first)),
+                "folder" | "host" | "user" | "escape" | "notification" | "long" => armed.regex.as_ref().map_or(true, |it| it.is_in(first)),
+                _ => true,
+            };
+            if is_it {
+                fired.push((at, trigger.clone()));
+            }
+        }
+        let groups: Vec<String> = std::iter::once(String::new()).chain(values.iter().cloned()).collect();
+        for (at, trigger) in fired {
+            let is_stop = trigger.action == "stop";
+            self.fire(id, at, &trigger, &groups, None);
+            if is_stop {
+                break;
+            }
+        }
+        self.server_event("event", &[("session", self.name_of_session(id)), ("name", Json::from(event)), ("values", Json::List(values.iter().map(|it| Json::from(it.as_str())).collect()))]);
+    }
+
+    pub fn variable_changed(&mut self, id: u64, name: &str, value: &Json) {
+        self.happened(id, "variable", &[value.plain(), String::from(name)]);
+    }
+
+    /// Time has passed: triggers for silence and for long commands.
+    pub fn look_at_time(&mut self, id: u64, now: f64) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if session.triggers.is_empty() {
+            return;
+        }
+        let quiet = now - session.last_output;
+        let ran = session.started.map_or(0.0, |it| now - it);
+        let command = session.screen.command.and_then(|it| session.command(it)).map_or(String::new(), |it| it.text.clone());
+        let mut fired = Vec::new();
+        for (at, armed) in session.triggers.iter_mut().enumerate().filter(|it| it.1.trigger.is_on) {
+            let (is_due, values) = match armed.trigger.event.as_str() {
+                "idle" => {
+                    let wanted = armed.trigger.seconds(30.0);
+                    (quiet >= wanted, vec![wanted.to_string()])
+                }
+                "active" => {
+                    // It is told once something comes after the silence.
+                    let was_idle = quiet >= armed.trigger.seconds(30.0);
+                    if was_idle {
+                        armed.is_told = true;
+                    } else if std::mem::take(&mut armed.is_told) {
+                        fired.push((at, armed.trigger.clone(), Vec::new()));
+                    }
+                    continue;
+                }
+                "long" => {
+                    let is_it = armed.regex.as_ref().map_or(true, |it| it.is_in(&command));
+                    (ran >= armed.trigger.seconds(60.0) && is_it, vec![command.clone(), format!("{:.0}", ran)])
+                }
+                _ => continue,
+            };
+            if is_due && !armed.is_told {
+                fired.push((at, armed.trigger.clone(), values));
+            }
+            armed.is_told = is_due;
+        }
+        for (at, trigger, values) in fired {
+            if self.runs_job(id, &trigger.job) {
+                let groups: Vec<String> = std::iter::once(String::new()).chain(values).collect();
+                self.fire(id, at, &trigger, &groups, None);
+            }
+        }
+    }
+
+    /// Does what a trigger says.
+    fn fire(&mut self, id: u64, at: usize, trigger: &Trigger, groups: &[String], place: Option<(Place, Place)>) {
+        let with = trigger::fill(&trigger.with, groups);
+        // Variables may be in it as well.
+        let with = if with.contains("\\(") { self.fill_with(id, &with, groups) } else { with };
+        let now = self.now();
+        let folder = self.sessions.get(&id).map_or(String::from("/"), folder_of);
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let line = place.map_or(session.screen.cursor_line(), |it| it.0.0);
+        match trigger.action.as_str() {
+            "annotate" => {
+                if let Some((from, to)) = place {
+                    session.screen.tag(from.0, from.1, cells_between(from, to, session.screen.columns), Note::Annotation { text: with, is_open: true });
+                    session.screen.touch(from.0);
+                }
+            }
+            "attention" => {
+                if let Some(index) = self.window_of(id) {
+                    self.requests.push(Request::Attention(self.windows[index].id, 1));
+                }
+            }
+            "buffer" => self.hold_input(id, with.trim() != "stop"),
+            "capture" => {
+                let note = Note::Captured { trigger: at as u32, groups: groups.to_vec(), is_done: false };
+                session.screen.tag(line, 0, 0, note);
+                self.is_fresh = false;
+            }
+            "highlight" | "highlight_line" => {
+                let (fg, bg) = trigger::colors(&with);
+                if let Some((from, to)) = place {
+                    let (from, to) = if trigger.action == "highlight" { (from, to) } else { ((from.0, 0), (to.0, session.screen.columns)) };
+                    session.screen.change_text(from, to, |cell| {
+                        if fg != 0 {
+                            cell.fg = fg;
+                        }
+                        if bg != 0 {
+                            cell.bg = bg;
+                        }
+                    });
+                }
+            }
+            "style" => {
+                let mut flags = 0;
+                for (word, flag) in [("bold", BOLD), ("italic", ITALIC), ("underline", UNDERLINE), ("strike", STRIKE), ("blink", BLINK), ("inverse", INVERSE), ("faint", FAINT)] {
+                    flags |= if with.contains(word) { flag } else { 0 };
+                }
+                if let Some((from, to)) = place {
+                    session.screen.change_text(from, to, |cell| cell.flags |= flags);
+                }
+            }
+            "link" => {
+                if let Some((from, to)) = place {
+                    let link = session.screen.extra(Extra { address: with, id: format!("trigger{}", line), line: 0 });
+                    session.screen.change_text(from, to, |cell| cell.link = link);
+                }
+            }
+            "fold" => {
+                let named = session.screen.notes.iter().filter(|it| crate::menus::mark_name(it.1) == Some(with.as_str())).map(|it| *it.0).max();
+                if let Some((from, _)) = named.and_then(|it| session.screen.find_tag(it)) {
+                    session.screen.fold(from, line);
+                }
+            }
+            "inject" => {
+                session.feed(with.as_bytes(), now);
+                let events = std::mem::take(&mut session.screen.events);
+                events.into_iter().filter(|it| !matches!(it, Event::Line(_))).for_each(|it| self.event(id, it));
+            }
+            "function" => {
+                let extra = vec![(String::from("matches"), Json::List(groups.iter().map(|it| Json::from(it.as_str())).collect()))];
+                if let Err(why) = self.call(About::Session(id), &with, extra) {
+                    self.log_problem(&format!("A trigger's function failed: {}", why));
+                }
+            }
+            "passwords" => self.open_passwords(id, &with),
+            "notify" => self.tell_anyway(id, "", &with),
+            "alert" => self.show_alert(&with, "", Vec::new()),
+            "prompt" => {
+                if let Some((from, to)) = place {
+                    session.screen.prompt_at(from.0, to);
+                    self.event(id, Event::Prompt);
+                }
+            }
+            "folder" => self.event(id, Event::Folder(with)),
+            "host" => {
+                let old = (session.user.clone(), session.host.clone());
+                let (user, host) = with.split_once('@').map_or((old.0.as_str(), with.as_str()), |(user, host)| (user, if host.is_empty() { old.1.as_str() } else { host }));
+                self.event(id, Event::Host(String::from(user), String::from(host)));
+            }
+            "bell" => {
+                if let Some(index) = self.window_of(id) {
+                    self.requests.push(Request::Bell(self.windows[index].id));
+                }
+            }
+            "run" => drop(self.run_errand(&with, &folder, Errand::Log(with.clone()))),
+            "coprocess" | "silent_coprocess" => {
+                if session.coprocess.is_none() {
+                    self.start_coprocess(id, &with, trigger.action == "silent_coprocess");
+                }
+            }
+            "send" => session.send(with.as_bytes()),
+            "mark" | "named_mark" => {
+                let name = if trigger.action == "mark" { String::new() } else { with.clone() };
+                session.screen.tag(line, 0, 0, Note::Mark(name));
+                session.screen.touch(line);
+                if trigger.action == "mark" && with == "stop" {
+                    session.scroll_to(line);
+                }
+                self.is_fresh = false;
+            }
+            "setting" => {
+                if let Some((name, value)) = with.split_once('=') {
+                    self.set_own(id, name.trim(), value.trim());
+                }
+            }
+            "status" => {
+                let (text, colors) = with.split_once('#').map_or((with.as_str(), String::new()), |(text, color)| (text, format!("#{}", color)));
+                let (dot, color) = colors.split_once([' ', ',']).unwrap_or((&colors, ""));
+                let fields = [("status", text.trim()), ("dot_color", dot.trim()), ("text_color", color.trim())];
+                let fields: Vec<(String, Json)> = fields.iter().filter(|it| it.0 == "status" || !it.1.is_empty()).map(|it| (String::from(it.0), Json::from(it.1))).collect();
+                let _ = self.set_status_fields(id, &fields);
+            }
+            "title" => {
+                session.name = with;
+                self.refresh_texts(id);
+            }
+            "variable" => {
+                if let Some((name, value)) = with.split_once('=') {
+                    self.set_variable(About::Session(id), &format!("user.{}", name.trim()), Json::from(value.trim()));
+                }
+            }
+            "stop_capture" => self.event(id, Event::ClearCaptured),
+            "enter_workgroup" => self.enter_workgroup(id, &with),
+            "exit_workgroup" => self.exit_workgroup(id, with.trim() == "leader"),
+            "deed" => self.run(id, &Deed::read(&with)),
+            "chat" => self.tell_chat(id, &with),
+            _ => {}
+        }
+        self.stale_line(id, line);
+    }
+
+    fn stale_line(&mut self, id: u64, _line: u64) {
+        if let Some(index) = self.window_of(id) {
+            self.redraw(index);
+        }
+    }
+
+    // ---- Titles, badges and what runs ----
+
+    /// Looks what runs in a session, which its title, its tab and triggers may be about.
+    pub fn look_at_job(&mut self, id: u64) {
+        let now = self.now();
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        session.looked = now;
+        let Some((front, root)) = session.pty.as_ref().map(|it| (it.front(), it.process)) else {
+            return;
+        };
+        if front == session.job_id && front > 0 && now - session.last_output > 2.0 {
+            return;
+        }
+        let all = crate::procs::ancestors(if front > 0 { front } else { root }, root);
+        let names: Vec<String> = all.iter().map(|it| it.name.to_lowercase()).collect();
+        let job = all.first().map_or(String::new(), |it| it.name.clone());
+        let line = crate::procs::line(front);
+        let old = std::mem::replace(&mut session.ancestors, names.clone());
+        session.job_id = front;
+        let is_silent = session.pty.as_ref().map_or(false, |it| it.is_silent());
+        let asks = is_silent && !session.asked_password && session.profile.values.is_on("auto_passwords") && !session.is_at_prompt();
+        session.asked_password = is_silent;
+        let is_new = session.job != job || session.job_line != line;
+        (session.job, session.job_line) = (job, line);
+        if asks && self.window_of(id).map_or(false, |index| self.is_seen(index, id)) {
+            self.open_passwords(id, "");
+        }
+        if is_new {
+            self.refresh_texts(id);
+            self.check_profile(id);
+            let started: Vec<String> = names.iter().filter(|it| !old.contains(it)).cloned().collect();
+            let ended: Vec<String> = old.iter().filter(|it| !names.contains(it)).cloned().collect();
+            started.iter().for_each(|it| self.happened(id, "job", &[it.clone()]));
+            ended.iter().for_each(|it| self.happened(id, "job_ended", &[it.clone()]));
+            if !ended.is_empty() {
+                // A program that has ended isn't working any more.
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.tasks.retain(|it| matches!(it.state.as_str(), "done" | "error") || it.app.is_empty() || !ended.contains(&it.app.to_lowercase()));
+                }
+            }
+        }
+    }
+
+    /// Fills in the title, the subtitle and the badge of a session, and what depends on them.
+    pub fn refresh_texts(&mut self, id: u64) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let (badge, subtitle) = (session.profile.badge.clone(), session.profile.subtitle.clone());
+        let title = self.build_title(session);
+        let mut fill = |template: &Template| if template.is_plain() { template.source.clone() } else { template.text(&mut Scope { app: self, about: About::Session(id), extra: Vec::new(), may_act: false }, Missing::Empty) };
+        let (badge, subtitle) = (fill(&badge), fill(&subtitle));
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let is_new_badge = session.badge != badge;
+        let has_changed = is_new_badge || session.shown_title != title || session.shown_subtitle != subtitle;
+        (session.badge, session.shown_title, session.shown_subtitle) = (badge, title, subtitle);
+        if is_new_badge {
+            self.stale_session(id);
+        }
+        if has_changed {
+            self.session_changed(id);
+        }
+        if let Some(index) = self.window_of(id) {
+            self.refresh_title(index);
+        }
+    }
+
+    /// A session's title, of the parts that its profile names.
+    fn build_title(&self, session: &Session) -> String {
+        let parts = &session.profile.title;
+        if session.web.is_some() {
+            return session.title.clone();
+        }
+        if parts.is_empty() {
+            if !session.name.is_empty() {
+                return session.name.clone();
+            }
+            if !session.title.is_empty() {
+                return session.title.clone();
+            }
+            return if session.folder.is_empty() { String::from("openTerm2") } else { short_folder(&session.folder) };
+        }
+        let has = |name: &str| parts.iter().any(|it| it == name);
+        let (own, profile) = (session.own_name(), session.profile.name.clone());
+        let mut name = String::new();
+        if has("name") {
+            name = own.clone();
+        } else if has("profile") {
+            name = profile.clone();
+        } else if has("profile_name") {
+            name = if own == profile { own } else { format!("{}: {}", profile, own) };
+        }
+        let job = if has("command") && !session.job_line.is_empty() { session.job_line.clone() } else if has("job") || has("command") { session.job.clone() } else { String::new() };
+        if !job.is_empty() {
+            name = if name.is_empty() { job } else { format!("{} ({})", name, job) };
+        }
+        let user = if session.user.is_empty() { std::env::var("USER").unwrap_or(String::new()) } else { session.user.clone() };
+        let host = if session.host.is_empty() { host_name() } else { session.host.clone() };
+        let mut place = match (has("user"), has("host")) {
+            (true, true) => format!("{}@{}", user, host),
+            (true, false) => user,
+            (false, true) => host,
+            _ => String::new(),
+        };
+        if has("path") {
+            let folder = short_folder(&folder_of(session));
+            place = if place.is_empty() { folder } else { format!("{}:{}", place, folder) };
+        }
+        let mut all = vec![name, place];
+        if has("tty") {
+            all.push(session.pty.as_ref().map_or(String::new(), |it| crate::procs::terminal(it.process)));
+        }
+        if has("size") {
+            all.push(format!("{}×{}", session.screen.columns, session.screen.rows));
+        }
+        all.retain(|it| !it.is_empty());
+        if all.is_empty() { profile } else { all.join(" — ") }
+    }
+
+    /// A tab's title: what the user called it, or its session's.
+    pub fn tab_title(&mut self, index: usize, at: usize) -> String {
+        let (id, format, active) = {
+            let tab = &self.windows[index].tabs[at];
+            (tab.id, tab.title.clone(), tab.active)
+        };
+        let format = if format.is_empty() { self.sessions.get(&active).map_or(String::new(), |it| it.profile.values.text("tab_title")) } else { format };
+        if format.is_empty() {
+            return self.sessions.get(&active).map_or(String::new(), |it| it.shown_title.clone());
+        }
+        self.fill_template(About::Tab(id), &Template::new(&format))
+    }
+
+    pub fn refresh_title(&mut self, index: usize) {
+        if self.windows[index].tabs.is_empty() {
+            return;
+        }
+        let format = self.windows[index].title_format.clone();
+        let mut title = if format.is_empty() { self.tab_title(index, self.windows[index].active) } else { self.fill_template(About::Window(self.windows[index].id), &Template::new(&format)) };
+        if self.config.is_on("window_numbers") {
+            title = format!("{}. {}", index + 1, title);
+        }
+        let window = &mut self.windows[index];
+        if window.title != title {
+            window.title = title.clone();
+            // The bar may show it.
+            window.is_bar_stale = true;
+            self.requests.push(Request::Title(window.id, title));
+        }
+    }
+
+    pub fn menus_changed(&mut self) {
+        self.requests.push(Request::Menus);
+        self.menu.changed();
+        self.is_fresh = false;
+    }
+
+    /// Something that a script or a setting did wrong, for the console.
+    pub fn log_problem(&mut self, text: &str) {
+        self.scripts.say(&format!("{} {}", crate::app::spell_date(clock(), "%H:%M:%S"), text));
+        self.is_fresh = false;
+    }
+}
+
+fn cells_between(from: Place, to: Place, columns: usize) -> usize {
+    ((to.0 - from.0) as usize * columns + to.1).saturating_sub(from.1).max(1)
+}
+
+/// How well a rule for switching profiles fits: "user@host:/path&job". Nothing if it doesn't.
+pub fn score(rule: &str, place: (&str, &str, &str, &str, &str)) -> Option<i32> {
+    let (user, host, folder, job, line) = place;
+    let rule = rule.trim().trim_start_matches('!');
+    let (rule, wanted_job) = rule.split_once('&').unwrap_or((rule, ""));
+    let (wanted_user, rest) = rule.split_once('@').unwrap_or(("", rule));
+    let (wanted_host, wanted_folder) = if rest.starts_with('/') { ("", rest) } else { rest.split_once(':').unwrap_or((rest, "")) };
+    let mut points = 0;
+    if !wanted_host.is_empty() && wanted_host != "*" {
+        points += if wanted_host.eq_ignore_ascii_case(host) { 16 } else if wanted_host.contains('*') && is_like(host, wanted_host) { 8 } else { return None };
+    }
+    if !wanted_job.is_empty() {
+        if !is_like(job, wanted_job) && !is_like(line, wanted_job) && !is_like(line.rsplit('/').next().unwrap_or(""), wanted_job) {
+            return None;
+        }
+        points += 4;
+    }
+    if !wanted_user.is_empty() {
+        points += if wanted_user == user { 2 } else { return None };
+    }
+    if !wanted_folder.is_empty() {
+        points += if wanted_folder == folder { 1 } else if wanted_folder.contains('*') && is_like(folder, wanted_folder) { 0 } else { return None };
+    }
+    if rule.is_empty() && wanted_job.is_empty() { None } else { Some(points) }
+}
+
+/// Whether a rule could be about anything.
+pub fn is_rule(rule: &str) -> bool {
+    score(rule, ("", "", "", "", "")).is_some() || rule.trim_start_matches('!').chars().any(|it| it.is_alphanumeric())
+}
+
+/// The profile's own triggers, ready for a session.
+pub fn arm(profile: &Profile) -> Vec<trigger::Armed> {
+    profile.triggers.iter().cloned().map(Trigger::arm).collect()
+}
+
+/// For filters of lists: words with "name:", "tag:" and "command:" before them, quotes, `^` and `$`.
+pub fn profile_matches(profile: &Profile, query: &str) -> bool {
+    let words = |text: &str| -> Vec<String> { text.to_lowercase().split_whitespace().map(String::from).collect() };
+    let (name, tags, command) = (words(&profile.name), words(&profile.values.get("tags").replace(',', " ")), words(profile.values.get("command")));
+    let mut rest = query.trim().to_lowercase();
+    while !rest.is_empty() {
+        let (mut fields, mut term) = (vec![&name, &tags], rest.as_str());
+        for (prefix, own) in [("name:", &name), ("tag:", &tags), ("command:", &command)] {
+            if let Some(after) = term.strip_prefix(prefix) {
+                (fields, term) = (vec![own], after);
+            }
+        }
+        let is_start = term.starts_with('^');
+        term = term.trim_start_matches('^');
+        let (word, after) = match term.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').map_or((quoted, ""), |(word, after)| (word, after)),
+            None => term.find(char::is_whitespace).map_or((term, ""), |at| term.split_at(at)),
+        };
+        let (word, is_end) = match (word.strip_suffix('$'), after.strip_prefix('$')) {
+            (Some(word), _) => (String::from(word), true),
+            (None, Some(_)) => (String::from(word), true),
+            _ => (String::from(word), false),
+        };
+        let wanted: Vec<&str> = word.split_whitespace().collect();
+        let count = wanted.len().max(1);
+        let is_at = |all: &[String]| {
+            wanted.iter().enumerate().all(|(at, wanted)| {
+                let own = &all[at];
+                let (is_first, is_last) = (at == 0, at + 1 == count);
+                match (is_first && is_start || !is_first, is_last && is_end || !is_last) {
+                    (true, true) => own == wanted,
+                    (true, false) => own.starts_with(wanted),
+                    (false, true) => own.ends_with(wanted),
+                    _ => own.contains(wanted),
+                }
+            })
+        };
+        if !wanted.is_empty() && !fields.iter().any(|field| field.windows(count).any(is_at)) {
+            return false;
+        }
+        rest = String::from(after.trim_start_matches('$').trim());
+    }
+    true
+}

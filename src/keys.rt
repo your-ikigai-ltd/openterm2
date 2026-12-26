@@ -1,0 +1,259 @@
+//! What a key sends to the program. Keys are X11's keysyms, which GTK, Qt and Wayland all use.
+
+use crate::screen::Modes;
+
+pub const SHIFT: u32 = 1;
+pub const CONTROL: u32 = 4;
+pub const ALT: u32 = 8;
+pub const LOGO: u32 = 64;
+
+pub const BACKSPACE: u32 = 0xff08;
+pub const TAB: u32 = 0xff09;
+pub const RETURN: u32 = 0xff0d;
+pub const ESCAPE: u32 = 0xff1b;
+pub const HOME: u32 = 0xff50;
+pub const LEFT: u32 = 0xff51;
+pub const UP: u32 = 0xff52;
+pub const RIGHT: u32 = 0xff53;
+pub const DOWN: u32 = 0xff54;
+pub const PAGE_UP: u32 = 0xff55;
+pub const PAGE_DOWN: u32 = 0xff56;
+pub const END: u32 = 0xff57;
+pub const BACK_TAB: u32 = 0xfe20;
+pub const PAD_RETURN: u32 = 0xff8d;
+pub const DELETE: u32 = 0xffff;
+
+/// `text` is what the key would type. `full` says that the program knows kitty's keyboard protocol.
+pub fn encode(sym: u32, held: u32, text: &str, modes: &Modes, full: bool) -> Vec<u8> {
+    let held = held & (SHIFT | CONTROL | ALT | LOGO);
+    // How sequences spell the held keys.
+    let code = 1 + (held & SHIFT != 0) as u32
+        + (held & ALT != 0) as u32 * 2
+        + (held & CONTROL != 0) as u32 * 4
+        + (held & LOGO != 0) as u32 * 8;
+    let letter = |last: char| -> Vec<u8> {
+        if code > 1 {
+            format!("\x1b[1;{}{}", code, last).into_bytes()
+        } else if modes.app_cursor {
+            format!("\x1bO{}", last).into_bytes()
+        } else {
+            format!("\x1b[{}", last).into_bytes()
+        }
+    };
+    let number = |number: u32, last: char| -> Vec<u8> {
+        if code > 1 {
+            format!("\x1b[{};{}{}", number, code, last).into_bytes()
+        } else {
+            format!("\x1b[{}{}", number, last).into_bytes()
+        }
+    };
+    let with_alt = |bytes: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        if held & ALT != 0 {
+            out.push(0x1b);
+        }
+        out.extend_from_slice(bytes);
+        out
+    };
+
+    match sym {
+        UP | 0xff97 => return letter('A'),
+        DOWN | 0xff99 => return letter('B'),
+        RIGHT | 0xff98 => return letter('C'),
+        LEFT | 0xff96 => return letter('D'),
+        HOME | 0xff95 => return letter('H'),
+        END | 0xff9c => return letter('F'),
+        PAGE_UP | 0xff9a => return number(5, '~'),
+        PAGE_DOWN | 0xff9b => return number(6, '~'),
+        0xff63 | 0xff9e => return number(2, '~'),
+        0xffff | 0xff9f => return number(3, '~'),
+        // F1 to F4 are letters, and the others numbers with gaps.
+        0xffbe..=0xffc1 if code == 1 => return format!("\x1bO{}", (b'P' + (sym - 0xffbe) as u8) as char).into_bytes(),
+        0xffbe..=0xffc1 => return letter((b'P' + (sym - 0xffbe) as u8) as char),
+        0xffc2..=0xffc9 => return number([15, 17, 18, 19, 20, 21, 23, 24][(sym - 0xffc2) as usize], '~'),
+        RETURN | PAD_RETURN => {
+            return if full && code > 1 { number(13, 'u') } else { with_alt(b"\r") };
+        }
+        TAB if code == 1 => return vec![b'\t'],
+        TAB | BACK_TAB => {
+            return if full && held & !SHIFT != 0 {
+                number(9, 'u')
+            } else if held & SHIFT != 0 || sym == BACK_TAB {
+                b"\x1b[Z".to_vec()
+            } else {
+                with_alt(b"\t")
+            };
+        }
+        BACKSPACE => {
+            return if full && code > 1 { number(127, 'u') } else { with_alt(if held & CONTROL != 0 { &[8] } else { &[127] }) };
+        }
+        ESCAPE => return if full { number(27, 'u') } else { with_alt(&[27]) },
+        _ => {}
+    }
+
+    // Keys with Latin letters have the same number as the letter.
+    let latin = if (0x20..0x7f).contains(&sym) { Some(sym as u8) } else { None };
+    if full && held & (CONTROL | ALT) != 0 {
+        if let Some(latin) = latin {
+            return number(latin.to_ascii_lowercase() as u32, 'u');
+        }
+    }
+    if held & CONTROL != 0 {
+        if let Some(latin) = latin {
+            let control = match latin {
+                b'a'..=b'z' | b'A'..=b'Z' | b'[' | b'\\' | b']' | b'^' | b'_' | b'@' => Some(latin & 31),
+                b' ' | b'2' | b'`' => Some(0),
+                b'3'..=b'7' => Some(latin - b'3' + 27),
+                b'8' | b'?' => Some(127),
+                b'/' => Some(31),
+                b'-' => Some(31),
+                _ => None,
+            };
+            if let Some(control) = control {
+                return with_alt(&[control]);
+            }
+        }
+    }
+    if text.is_empty() || held & LOGO != 0 {
+        return Vec::new();
+    }
+    with_alt(text.as_bytes())
+}
+
+/// The numbers that a Mac's keyboard has for its keys, which scripts for iTerm2 know them by.
+pub fn mac_code(sym: u32) -> Option<u32> {
+    const PLACES: &str = "asdfhgzxcv.bqweryt123465=97-80]ou[ip.lj'k;\\,/nm";
+    match sym {
+        RETURN => Some(36),
+        TAB => Some(48),
+        0x20 => Some(49),
+        0x60 => Some(50),
+        0x2e => Some(47),
+        BACKSPACE => Some(51),
+        ESCAPE => Some(53),
+        LEFT => Some(123),
+        RIGHT => Some(124),
+        DOWN => Some(125),
+        UP => Some(126),
+        HOME => Some(115),
+        PAGE_UP => Some(116),
+        0xffff => Some(117),
+        END => Some(119),
+        PAGE_DOWN => Some(121),
+        0xffbe..=0xffc9 => Some([122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111][(sym - 0xffbe) as usize]),
+        _ => {
+            let letter = char::from_u32(sym)?.to_ascii_lowercase();
+            PLACES.chars().position(|it| it == letter).map(|it| it as u32)
+        }
+    }
+}
+
+/// What kitty's protocol calls a key: its number, and the letter that ends its sequence.
+fn number_of(sym: u32) -> Option<(u32, char)> {
+    Some(match sym {
+        ESCAPE => (27, 'u'),
+        RETURN => (13, 'u'),
+        TAB | BACK_TAB => (9, 'u'),
+        BACKSPACE => (127, 'u'),
+        0xff63 => (2, '~'),
+        0xffff => (3, '~'),
+        LEFT => (1, 'D'),
+        RIGHT => (1, 'C'),
+        UP => (1, 'A'),
+        DOWN => (1, 'B'),
+        HOME => (1, 'H'),
+        END => (1, 'F'),
+        PAGE_UP => (5, '~'),
+        PAGE_DOWN => (6, '~'),
+        0xffbe => (1, 'P'),
+        0xffbf => (1, 'Q'),
+        0xffc0 => (13, '~'),
+        0xffc1 => (1, 'S'),
+        0xffc2..=0xffc9 => ([15, 17, 18, 19, 20, 21, 23, 24][(sym - 0xffc2) as usize], '~'),
+        0xffca..=0xffd5 => (57376 + sym - 0xffca, 'u'),
+        PAD_RETURN => (57414, 'u'),
+        0xffb0..=0xffb9 => (57399 + sym - 0xffb0, 'u'),
+        // Keys that only change others.
+        0xffe5 => (57358, 'u'),
+        0xffe1 => (57441, 'u'),
+        0xffe3 => (57442, 'u'),
+        0xffe9 => (57443, 'u'),
+        0xffeb => (57444, 'u'),
+        0xffe2 => (57447, 'u'),
+        0xffe4 => (57448, 'u'),
+        0xffea => (57449, 'u'),
+        0xffec => (57450, 'u'),
+        _ => (char::from_u32(if sym & 0xff000000 == 0x01000000 { sym & 0xffffff } else { sym }).filter(|it| !it.is_control() && (*it as u32) < 0xe000 || *it as u32 > 0xffff)?.to_lowercase().next()? as u32, 'u'),
+    })
+}
+
+pub fn is_modifier(sym: u32) -> bool {
+    (0xffe1..=0xffee).contains(&sym) || (0xfe01..=0xfe13).contains(&sym) || sym == 0xff7f
+}
+
+/// A key as kitty's protocol reports it, with the flags that the program has set. `kind` is 1 if it was pressed, 2 if it
+/// repeats, and 3 if it was let go. Nothing means that the usual way is right for it.
+pub fn report(sym: u32, held: u32, text: &str, flags: u32, kind: u32) -> Option<Vec<u8>> {
+    let (number, last) = number_of(sym)?;
+    let has_all = flags & 8 != 0;
+    if is_modifier(sym) && !has_all {
+        return None;
+    }
+    let held = held & (SHIFT | CONTROL | ALT | LOGO);
+    let is_text = last == 'u' && number >= 32 && number != 127;
+    let is_old = matches!(sym, RETURN | TAB | BACK_TAB | BACKSPACE);
+    // What was let go is only told about if pressing it was told too.
+    let is_told = has_all || last != 'u' || sym == ESCAPE || held & !SHIFT != 0 || is_old && held != 0;
+    if !is_told || kind == 3 && flags & 2 == 0 {
+        return None;
+    }
+    let code = 1 + (held & SHIFT != 0) as u32 + (held & ALT != 0) as u32 * 2 + (held & CONTROL != 0) as u32 * 4 + (held & LOGO != 0) as u32 * 8;
+    let mut first = number.to_string();
+    let upper = char::from_u32(sym).filter(|it| is_text && held & SHIFT != 0 && *it as u32 != number);
+    if let Some(upper) = upper.filter(|_| flags & 4 != 0) {
+        first = format!("{}:{}", number, upper as u32);
+    }
+    let kind = if flags & 2 != 0 && kind != 1 { format!(":{}", kind) } else { String::new() };
+    let typed: Vec<String> = text.chars().filter(|it| !it.is_control()).map(|it| (it as u32).to_string()).collect();
+    let with_text = has_all && flags & 16 != 0 && !typed.is_empty() && kind != ":3" && held & (CONTROL | ALT | LOGO) == 0;
+    let mut out = String::from("\x1b[");
+    let needs_code = code > 1 || !kind.is_empty() || with_text;
+    if number != 1 || last == 'u' || last == '~' || needs_code {
+        out.push_str(&first);
+    }
+    if needs_code {
+        out.push_str(&if code == 1 && kind.is_empty() { String::from(";") } else { format!(";{}{}", code, kind) });
+    }
+    if with_text {
+        out.push_str(&format!(";{}", typed.join(":")));
+    }
+    out.push(last);
+    Some(out.into_bytes())
+}
+
+/// A key as xterm reports it if modifyOtherKeys is on, for those that would look like another one. With `is_short`, it is
+/// in the form of `CSI u`.
+pub fn other_keys(sym: u32, held: u32, level: u32, is_short: bool) -> Option<Vec<u8>> {
+    let held = held & (SHIFT | CONTROL | ALT | LOGO);
+    let code = 1 + (held & SHIFT != 0) as u32 + (held & ALT != 0) as u32 * 2 + (held & CONTROL != 0) as u32 * 4 + (held & LOGO != 0) as u32 * 8;
+    let number = match sym {
+        RETURN => 13,
+        TAB | BACK_TAB => 9,
+        BACKSPACE => 127,
+        ESCAPE => 27,
+        0x20..=0x7e => sym,
+        _ => return None,
+    };
+    let is_letter = (0x40..=0x7e).contains(&sym);
+    let is_wanted = match sym {
+        TAB | BACK_TAB => held & (CONTROL | ALT) != 0,
+        RETURN | BACKSPACE | ESCAPE => held != 0 && (level > 1 || held & CONTROL != 0),
+        _ if level > 1 => held & (CONTROL | ALT) != 0,
+        // The others have had their own bytes for ever, such as Ctrl+C.
+        _ => held & CONTROL != 0 && (held & SHIFT != 0 && is_letter || !is_letter && !matches!(sym, 0x20 | 0x2f | 0x32..=0x38)),
+    };
+    if !is_wanted {
+        return None;
+    }
+    Some(if is_short { format!("\x1b[{};{}u", number, code) } else { format!("\x1b[27;{};{}~", code, number) }.into_bytes())
+}

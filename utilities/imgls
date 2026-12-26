@@ -1,0 +1,43 @@
+#!/bin/sh
+# Lists files, with a small picture of each image.
+# Usage: imgls [FILE...]
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+# Sends standard input as a file: send ABOUT. tmux only takes it in parts.
+send() {
+  if [ -n "$wrap" ]; then
+    osc "1337;MultipartFile=$1"
+    base64 | tr -d "\n" | fold -w 65536 | while read -r part || [ -n "$part" ]; do osc "1337;FilePart=$part"; done
+    osc "1337;FileEnd"
+  else
+    printf "\033]1337;File=%s:" "$1"; base64 | tr -d "\n"; printf "\007"
+  fi
+}
+case ${1-} in -h|--help) usage 0 ;; esac
+list() {
+  if [ -d "$1" ]; then
+    for each in "$1"/*; do [ ! -e "$each" ] || entry "$each"; done
+  elif [ -e "$1" ]; then entry "$1"
+  else echo "imgls: there is no $1" >&2; code=1
+  fi
+}
+entry() {
+  case $(printf %s "$1" | tr "[:upper:]" "[:lower:]") in
+    *.png|*.jpg|*.jpeg|*.gif|*.webp|*.bmp|*.svg|*.tif|*.tiff|*.avif|*.heic|*.ico)
+      if [ -f "$1" ] && [ -r "$1" ]; then
+        send "name=$(printf %s "${1##*/}" | base64 | tr -d "\n");inline=1;width=4;height=2" < "$1"
+      fi ;;
+    *) printf "    " ;;
+  esac
+  # A name can have anything in it, also sequences.
+  printf " %s\n" "$(ls -ld "$1" | tr -d "[:cntrl:]")"
+}
+code=0
+if [ $# -eq 0 ]; then
+  for it in *; do [ ! -e "$it" ] || entry "$it"; done
+else
+  for it in "$@"; do list "$it"; done
+fi
+exit $code

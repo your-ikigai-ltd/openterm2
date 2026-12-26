@@ -1,0 +1,295 @@
+//! Turns outlines into coverage, the way that macOS does it: with no hinting, no colour fringes,
+//! exact area coverage and fractional positions.
+//!
+//! macOS can also thicken text a little, which it calls font smoothing. `Look::weight` does that, by moving
+//! each edge outwards before filling, so stems grow evenly and glyphs keep their shape.
+
+use crate::font::{Font, Segment};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    /// How far each edge moves outwards, in pixels, across and down. Zero is macOS with font smoothing off.
+    pub weight: (f32, f32),
+    /// Coverage is raised to this power. One leaves it alone.
+    pub gamma: f32,
+}
+
+pub const PLAIN: Look = Look { weight: (0.0, 0.0), gamma: 1.0 };
+
+/// Coverage from 0 to 1 for a rectangle of pixels.
+pub struct Mask {
+    pub width: usize,
+    pub height: usize,
+    pub coverage: Vec<f32>,
+}
+
+/// Collects signed areas. Each line adds to the cells that it crosses, and a running sum along a row
+/// then gives the exact area of the shape in each pixel.
+struct Canvas {
+    width: usize,
+    height: usize,
+    cells: Vec<f32>,
+}
+
+impl Canvas {
+    fn new(width: usize, height: usize) -> Canvas {
+        Canvas { width, height, cells: vec![0.0; (width + 2) * height] }
+    }
+
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        if y0 == y1 {
+            return;
+        }
+        let (sign, x0, y0, x1, y1) = if y0 < y1 { (1.0, x0, y0, x1, y1) } else { (-1.0, x1, y1, x0, y0) };
+        let slope = (x1 - x0) / (y1 - y0);
+        let limit = self.width as f32;
+        let mut x = if y0 < 0.0 { x0 - y0 * slope } else { x0 };
+        let first = y0.max(0.0) as usize;
+        let last = (y1.ceil().max(0.0) as usize).min(self.height);
+        for row in first..last {
+            let top = (row as f32).max(y0);
+            let bottom = ((row + 1) as f32).min(y1);
+            let tall = bottom - top;
+            if tall <= 0.0 {
+                continue;
+            }
+            let next = x + slope * tall;
+            let area = sign * tall;
+            let (left, right) = if x < next { (x, next) } else { (next, x) };
+            let (left, right) = (left.max(0.0).min(limit), right.max(0.0).min(limit));
+            self.span(row * (self.width + 2), left, right, area);
+            x = next;
+        }
+    }
+
+    /// Spreads one row's part of a line over the pixels between `left` and `right`.
+    fn span(&mut self, row: usize, left: f32, right: f32, area: f32) {
+        let start = left.floor();
+        let first = start as usize;
+        let end = right.ceil();
+        if end <= start + 1.0 {
+            let middle = (left + right) / 2.0 - start;
+            self.cells[row + first] += area * (1.0 - middle);
+            self.cells[row + first + 1] += area * middle;
+            return;
+        }
+        let per_pixel = 1.0 / (right - left);
+        let inside = 1.0 - (left - start);
+        let head = 0.5 * per_pixel * inside * inside;
+        let count = (end - start) as usize;
+        let tail_width = right - end + 1.0;
+        let tail = 0.5 * per_pixel * tail_width * tail_width;
+        self.cells[row + first] += area * head;
+        if count == 2 {
+            self.cells[row + first + 1] += area * (1.0 - head - tail);
+        } else {
+            let second = per_pixel * (inside + 0.5);
+            self.cells[row + first + 1] += area * (second - head);
+            for index in 2..count - 1 {
+                self.cells[row + first + index] += area * per_pixel;
+            }
+            let before = second + (count - 3) as f32 * per_pixel;
+            self.cells[row + first + count - 1] += area * (1.0 - before - tail);
+        }
+        self.cells[row + first + count] += area * tail;
+    }
+
+    fn finish(self, gamma: f32) -> Mask {
+        let mut coverage = Vec::with_capacity(self.width * self.height);
+        for row in 0..self.height {
+            let mut sum = 0.0;
+            for column in 0..self.width {
+                sum += self.cells[row * (self.width + 2) + column];
+                let value = sum.abs().min(1.0);
+                coverage.push(if gamma == 1.0 { value } else { value.powf(gamma) });
+            }
+        }
+        Mask { width: self.width, height: self.height, coverage }
+    }
+}
+
+type Point = (f32, f32);
+
+/// Flattens an outline into closed polygons, in pixels with y down.
+fn flatten(path: &[Segment], scale: f32, x: f32, y: f32) -> Vec<Vec<Point>> {
+    let place = |a: f32, b: f32| -> Point { (x + a * scale, y - b * scale) };
+    let mut all: Vec<Vec<Point>> = Vec::new();
+    let mut current: Vec<Point> = Vec::new();
+    let mut here: Point = (0.0, 0.0);
+    for segment in path.iter() {
+        match *segment {
+            Segment::Move(a, b) => {
+                if current.len() > 2 {
+                    all.push(current);
+                }
+                here = place(a, b);
+                current = vec![here];
+            }
+            Segment::Line(a, b) => {
+                here = place(a, b);
+                current.push(here);
+            }
+            Segment::Quad(a, b, c, d) => {
+                let (p, q) = (place(a, b), place(c, d));
+                let bend = (here.0 - 2.0 * p.0 + q.0).abs() + (here.1 - 2.0 * p.1 + q.1).abs();
+                let steps = pieces(bend * 0.25);
+                for step in 1..steps + 1 {
+                    let t = step as f32 / steps as f32;
+                    let u = 1.0 - t;
+                    current.push((
+                        u * u * here.0 + 2.0 * u * t * p.0 + t * t * q.0,
+                        u * u * here.1 + 2.0 * u * t * p.1 + t * t * q.1,
+                    ));
+                }
+                here = q;
+            }
+            Segment::Cubic(a, b, c, d, e, f) => {
+                let (p, q, r) = (place(a, b), place(c, d), place(e, f));
+                let first = (here.0 - 2.0 * p.0 + q.0).abs() + (here.1 - 2.0 * p.1 + q.1).abs();
+                let second = (p.0 - 2.0 * q.0 + r.0).abs() + (p.1 - 2.0 * q.1 + r.1).abs();
+                let steps = pieces(first.max(second) * 0.75);
+                for step in 1..steps + 1 {
+                    let t = step as f32 / steps as f32;
+                    let u = 1.0 - t;
+                    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    current.push((
+                        k0 * here.0 + k1 * p.0 + k2 * q.0 + k3 * r.0,
+                        k0 * here.1 + k1 * p.1 + k2 * q.1 + k3 * r.1,
+                    ));
+                }
+                here = r;
+            }
+        }
+    }
+    if current.len() > 2 {
+        all.push(current);
+    }
+    all
+}
+
+/// Enough lines that none is more than about a fiftieth of a pixel from its curve.
+fn pieces(error: f32) -> usize {
+    ((error / 0.02).sqrt().ceil() as usize).max(1).min(48)
+}
+
+fn signed_area(polygon: &[Point]) -> f32 {
+    let mut sum = 0.0;
+    let mut before = polygon[polygon.len() - 1];
+    for point in polygon.iter() {
+        sum += before.0 * point.1 - point.0 * before.1;
+        before = *point;
+    }
+    sum / 2.0
+}
+
+/// Moves each edge outwards by `by`. Holes shrink, since they wind the other way.
+fn embolden(polygon: &[Point], by: (f32, f32)) -> Vec<Point> {
+    let mut points: Vec<Point> = Vec::with_capacity(polygon.len());
+    for point in polygon.iter() {
+        let repeated = match points.last() {
+            Some(last) => (last.0 - point.0).abs() + (last.1 - point.1).abs() < 0.0005,
+            None => false,
+        };
+        if !repeated {
+            points.push(*point);
+        }
+    }
+    while points.len() > 1 {
+        let (first, last) = (points[0], points[points.len() - 1]);
+        if (first.0 - last.0).abs() + (first.1 - last.1).abs() >= 0.0005 {
+            break;
+        }
+        points.pop();
+    }
+    let count = points.len();
+    if count < 3 {
+        return points;
+    }
+
+    let normal = |from: Point, to: Point| -> Point {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        (dy / length, -dx / length)
+    };
+    let mut moved = Vec::with_capacity(count);
+    for index in 0..count {
+        let here = points[index];
+        let a = normal(points[(index + count - 1) % count], here);
+        let b = normal(here, points[(index + 1) % count]);
+        // The mitre, cut off where a corner is so sharp that it would become a spike.
+        let along = (1.0 + a.0 * b.0 + a.1 * b.1).max(0.4);
+        moved.push((here.0 + (a.0 + b.0) / along * by.0, here.1 + (a.1 + b.1) / along * by.1));
+    }
+    moved
+}
+
+/// Draws one glyph with its origin at `x`, `y`, both of which can lie between pixels.
+fn draw_glyph(canvas: &mut Canvas, font: &Font, glyph: u16, size: f32, x: f32, y: f32, look: Look) {
+    fill(canvas, &font.outline(glyph), size / font.units_per_em, x, y, look);
+}
+
+fn fill(canvas: &mut Canvas, path: &[Segment], scale: f32, x: f32, y: f32, look: Look) {
+    let mut polygons = flatten(path, scale, x, y);
+    if look.weight != (0.0, 0.0) {
+        // The outer contours have the larger area, so their direction is that of the sum.
+        let total: f32 = polygons.iter().map(|polygon| signed_area(polygon)).sum();
+        let sign = if total > 0.0 { 1.0 } else { -1.0 };
+        let by = (look.weight.0 * sign, look.weight.1 * sign);
+        polygons = polygons.iter().map(|polygon| embolden(polygon, by)).collect();
+    }
+    for polygon in polygons.iter() {
+        if polygon.len() < 3 {
+            continue;
+        }
+        let mut before = polygon[polygon.len() - 1];
+        for point in polygon.iter() {
+            canvas.line(before.0, before.1, point.0, point.1);
+            before = *point;
+        }
+    }
+}
+
+/// Draws an outline with its origin at `x`, `y`.
+pub fn draw_path(path: &[Segment], scale: f32, look: Look, width: usize, height: usize, x: f32, y: f32) -> Mask {
+    let mut canvas = Canvas::new(width, height);
+    fill(&mut canvas, path, scale, x, y, look);
+    canvas.finish(look.gamma)
+}
+
+/// Where each glyph goes, in pixels from the start of the line. `tracking` is added after each glyph.
+pub fn layout(font: &Font, text: &str, size: f32, tracking: f32) -> (Vec<(u16, f32)>, f32) {
+    let scale = size / font.units_per_em;
+    let mut placed = Vec::new();
+    let mut x = 0.0;
+    let mut before: Option<u16> = None;
+    for character in text.chars() {
+        let glyph = font.glyph(character);
+        if let Some(left) = before {
+            x += font.kern(left, glyph) * scale;
+        }
+        placed.push((glyph, x));
+        x += font.advance(glyph) * scale + tracking;
+        before = Some(glyph);
+    }
+    (placed, x)
+}
+
+/// Draws a line of text with its baseline `y` pixels down and its start at `x`.
+pub fn draw_line(
+    font: &Font,
+    text: &str,
+    size: f32,
+    tracking: f32,
+    look: Look,
+    width: usize,
+    height: usize,
+    x: f32,
+    y: f32,
+) -> Mask {
+    let mut canvas = Canvas::new(width, height);
+    let (placed, _) = layout(font, text, size, tracking);
+    for (glyph, offset) in placed.iter() {
+        draw_glyph(&mut canvas, font, *glyph, size, x + *offset, y, look);
+    }
+    canvas.finish(look.gamma)
+}

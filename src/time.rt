@@ -1,0 +1,397 @@
+//! What happens without the user: programs that print, timers, and everything that is looked at from time to time.
+
+use crate::app::{App, Drag, FLASH, Request, folder_of, panes_of};
+use crate::layout::Area;
+use crate::pty;
+use crate::session::Session;
+
+/// How often what runs in the sessions is looked at, and how often the computer itself.
+const LOOK: f64 = 1.0;
+/// Panels are described again at most this often.
+const REFRESH: f64 = 0.05;
+
+impl App {
+    /// Gives every terminal of a window its letters and its size.
+    pub fn arrange(&mut self, index: usize) {
+        let Some(window) = self.windows.get_mut(index) else {
+            return;
+        };
+        window.is_stale = true;
+        window.is_bar_stale = true;
+        let (scale, zoom) = (window.scale, window.zoom);
+        let pad = |points: f32| (points * scale).round() as i32;
+        let (pad_x, pad_y) = (pad(window.margin.0), pad(window.margin.1));
+        let mut panes: Vec<(u64, Area, usize)> = Vec::new();
+        for tab in 0..window.tabs.len() {
+            let count = panes_of(&window.tabs[tab]).len();
+            panes.extend(window.panes(tab).into_iter().map(|it| (it.0, it.1, count)));
+        }
+        let ids: Vec<u64> = panes.iter().map(|it| it.0).collect();
+        window.frames.retain(|id, _| ids.contains(id));
+        for (id, area, count) in panes {
+            let Some((profile, is_tmux)) = self.sessions.get(&id).map(|it| (it.profile.clone(), it.is_tmux_pane())) else {
+                continue;
+            };
+            let glyphs = self.glyphs_of(&profile, zoom, scale);
+            let frame = self.frame_of(index, id, count);
+            self.windows[index].frames.insert(id, frame);
+            let inner = self.windows[index].inner(id, area);
+            if let Some(session) = self.sessions.get_mut(&id) {
+                let cell = (glyphs.borrow().wide, glyphs.borrow().tall);
+                session.glyphs = Some(glyphs);
+                let columns = (inner.width - 2 * pad_x).max(0) as usize / cell.0;
+                let rows = (inner.height - 2 * pad_y).max(0) as usize / cell.1;
+                // tmux says how large its panes are.
+                let size = if is_tmux { (session.screen.columns, session.screen.rows) } else { (columns.max(2), rows.max(1)) };
+                session.resize((size.0, size.1, cell));
+            }
+        }
+        self.tmux_window_resized(index);
+        self.redraw(index);
+    }
+
+    /// A terminal has something to read, or the bus has, or a program that talks with us.
+    pub fn ready(&mut self, fd: i32) {
+        if self.menu.fd() == Some(fd) {
+            return self.read_bus();
+        }
+        if self.watch == Some(fd) {
+            pty::empty(fd);
+            return self.reload();
+        }
+        if self.server_ready(fd) || self.errand_ready(fd) {
+            return;
+        }
+        if self.is_in_transaction() {
+            // What programs print has to wait until the script is done. The descriptor stays ready.
+            return;
+        }
+        let now = self.now();
+        let find = |app: &App, test: &dyn Fn(&crate::pty::Pty) -> bool| app.sessions.iter().find(|it| it.1.pty.as_ref().map_or(false, |it| test(it))).map(|it| *it.0);
+        if let Some(id) = find(self, &|it| it.end == fd) {
+            // The last output may not have been read yet, and its events matter as before.
+            self.read_session(id, now);
+            let status = self.sessions.get(&id).and_then(|it| it.pty.as_ref()).and_then(|it| it.status());
+            return self.session_ended(id, status);
+        }
+        let Some(id) = find(self, &|it| it.fd == fd) else {
+            return self.requests.push(Request::Watch(fd, false));
+        };
+        if !self.read_session(id, now) {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.ending = Some(now);
+            }
+            self.requests.push(Request::Watch(fd, false));
+        }
+        self.look_at_cursor(id);
+        self.shows_output(id);
+    }
+
+    /// Reads what a program has printed, and does what that asks for. Returns whether there may be more.
+    fn read_session(&mut self, id: u64, now: f64) -> bool {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        let goes_on = session.read(now);
+        let events = std::mem::take(&mut session.screen.events);
+        events.into_iter().for_each(|it| self.event(id, it));
+        goes_on
+    }
+
+    /// Something was printed: draws it, or marks the tab if nobody sees it.
+    pub fn shows_output(&mut self, id: u64) {
+        let now = self.now();
+        let Some(index) = self.window_of(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let wait = self.config.values.number("new_output_seconds", 0.0, 60.0);
+        if window.panes(window.active).iter().any(|pane| pane.0 == id) {
+            let is_held = self.sessions.get(&id).map_or(false, |it| it.screen.modes.is_held && now - it.held_since < 0.15);
+            if !is_held {
+                self.redraw(index);
+            }
+        } else if let Some(session) = self.sessions.get_mut(&id) {
+            if !session.has_news && session.resized.elapsed().as_secs_f64() > wait {
+                session.has_news = true;
+                window.is_bar_stale = true;
+                self.redraw(index);
+            }
+        }
+    }
+
+    pub fn window_of(&self, session: u64) -> Option<usize> {
+        self.windows.iter().position(|window| window.tabs.iter().any(|tab| panes_of(tab).contains(&session)))
+    }
+
+    /// Does what is due, and says when to come back.
+    pub fn tick(&mut self) {
+        let now = self.now();
+        self.hide_lost_windows(now);
+        if let Some(index) = self.blinking().filter(|_| now - self.blink_time >= 0.53) {
+            self.blink_time = now;
+            self.is_blinked = !self.is_blinked;
+            self.redraw(index);
+        }
+        let mut late = Vec::new();
+        for (id, session) in self.sessions.iter_mut() {
+            if let Some(pty) = &mut session.pty {
+                pty.flush();
+            }
+            if let Some(pipe) = &mut session.coprocess {
+                pipe.flush();
+            }
+            if session.screen.modes.is_held && now - session.held_since >= 0.15 {
+                session.screen.modes.is_held = false;
+                late.push(*id);
+            }
+            if session.flashed.map_or(false, |since| now - since >= FLASH) {
+                session.flashed = None;
+                late.push(*id);
+            }
+            // Some things over the text move, or go away by themselves.
+            if session.found_cursor.map_or(false, |since| now - since >= 1.2) {
+                session.found_cursor = None;
+                late.push(*id);
+            }
+            if session.fireworks.map_or(false, |since| now - since >= 4.0) {
+                session.fireworks = None;
+                late.push(*id);
+            }
+            if is_moving(session) || session.screen.move_images() {
+                late.push(*id);
+            }
+        }
+        for errand in self.errands.iter_mut() {
+            errand.pipe.flush();
+            let goes_on = matches!(errand.task, crate::errands::Task::Script(_) | crate::errands::Task::Keep);
+            if !errand.pipe.is_waiting() && !goes_on && errand.pipe.input >= 0 {
+                errand.pipe.end_input();
+            }
+        }
+        let mut ended = Vec::new();
+        for (id, session) in self.sessions.iter() {
+            if let (Some(since), Some(pty)) = (session.ending, &session.pty) {
+                let status = pty.status();
+                if status.is_some() || now - since > 0.5 {
+                    ended.push((*id, status));
+                }
+            }
+        }
+        for (id, status) in ended {
+            self.session_ended(id, status);
+        }
+        self.leaving.retain(|process| pty::status_of(*process).is_none());
+        self.paste_more(now);
+        self.forget_closed(now);
+        self.tidy_notices(now);
+        self.look_at_passwords();
+        self.look_at_chats();
+        self.look_at_server(now);
+        self.flush_server();
+        if now - self.looked >= LOOK {
+            self.looked = now;
+            self.look_around(now);
+        }
+        for id in late {
+            if let Some(index) = self.window_of(id) {
+                self.windows[index].is_stale |= self.sessions.get(&id).map_or(false, is_moving);
+                self.redraw(index);
+            }
+        }
+        for index in 0..self.windows.len() {
+            self.scroll_while_selecting(index);
+        }
+        self.wake = -1;
+    }
+
+    /// What is worth a look about once a second: jobs, silence, repositories and the computer.
+    fn look_around(&mut self, now: f64) {
+        let ids: Vec<u64> = self.sessions.keys().copied().collect();
+        for id in ids {
+            self.look_at_job(id);
+            self.look_at_time(id, now);
+        }
+        self.look_at_silence(now);
+        if self.watch.is_none() {
+            // The system has only so many watches for files, and other programs may have them all.
+            self.reload();
+        }
+        let shows_status = self.sessions.values().any(|it| it.profile.has_status_bar);
+        if shows_status {
+            if now - self.monitor.looked >= 2.0 {
+                self.monitor.look(now);
+            }
+            for index in 0..self.windows.len() {
+                self.windows[index].is_bar_stale = true;
+                self.redraw(index);
+            }
+        }
+        self.look_at_workgroups();
+        self.ask_shown_functions();
+        let wants_awake = self.sessions.values().any(|it| it.profile.values.is_on("stay_awake") && it.started.is_some());
+        if wants_awake != self.is_awake {
+            self.is_awake = wants_awake;
+            self.requests.push(Request::Awake(wants_awake));
+        }
+        if now - self.last_autosave > 20.0 {
+            self.last_autosave = now;
+            self.autosave(false);
+        }
+        // Their contents may be about time, like the jobs in the toolbelt.
+        self.is_fresh = false;
+    }
+
+    /// Tells about sessions that nobody sees when they print again or fall silent, keeps others from falling asleep, and
+    /// takes progress bars away that a program has forgotten.
+    fn look_at_silence(&mut self, now: f64) {
+        let (wait, forget) = (self.config.values.number("idle_seconds", 1.0, 1e6), self.config.values.number("progress_timeout", 0.0, 1e6));
+        let mut words: Vec<(u64, &str)> = Vec::new();
+        let mut idle = Vec::new();
+        let mut changed = Vec::new();
+        for (id, session) in self.sessions.iter_mut() {
+            let values = &session.profile.values;
+            let quiet = now - session.last_output;
+            if quiet < 2.0 && !session.is_busy {
+                session.is_busy = true;
+                if values.is_on("alert_output") {
+                    words.push((*id, "A session prints again"));
+                }
+            } else if session.is_busy && quiet >= wait {
+                session.is_busy = false;
+                idle.push(*id);
+                if values.is_on("alert_idle") {
+                    words.push((*id, "A session has fallen silent"));
+                }
+            }
+            let (code, every) = (values.get("idle_code"), values.number("idle_interval", 1.0, 1e6));
+            if let Some(code) = code.parse::<u8>().ok().filter(|_| now - session.last_key.max(session.last_output) >= every) {
+                session.last_key = now;
+                session.send(&[code]);
+            }
+            if forget > 0.0 && session.progress.map_or(false, |it| now - it.time > forget * 60.0) {
+                session.progress = None;
+                changed.push(*id);
+            }
+        }
+        words.into_iter().for_each(|(id, word)| self.tell(id, word, ""));
+        changed.into_iter().for_each(|it| self.session_changed(it));
+        idle.into_iter().for_each(|it| self.workgroup_idle(it));
+    }
+
+    /// The window with the keyboard, if the cursor blinks there.
+    pub fn blinking(&self) -> Option<usize> {
+        let index = self.windows.iter().position(|window| window.has_focus)?;
+        self.active_session(index).filter(|it| it.profile.blinks || it.profile.values.is_on("blink_text")).map(|_| index)
+    }
+
+    /// Asks for the next `tick`. It comes after everything else that the host calls.
+    pub fn plan(&mut self) {
+        let now = self.now();
+        self.flush_tmux();
+        if self.has_web {
+            self.place_pages();
+        }
+        if !self.is_fresh && self.has_boards && now - self.refreshed >= REFRESH {
+            self.is_fresh = true;
+            self.refreshed = now;
+            self.refresh_boards();
+        }
+        let mut next: Option<f64> = None;
+        let mut want = |time: f64| next = Some(next.map_or(time, |it: f64| it.min(time)));
+        if let Some(time) = self.plan_switch(now) {
+            want(time);
+        }
+        if self.blinking().is_some() {
+            want(self.blink_time + 0.53);
+        }
+        if let Some(since) = self.windows.iter().filter_map(|it| it.lost_at).reduce(f64::min) {
+            want(since + crate::hotkey::PATIENCE);
+        }
+        if !self.is_fresh && self.has_boards && !self.boards.all.is_empty() {
+            want(self.refreshed + REFRESH);
+        }
+        // Without windows, or in tests, nobody needs to know what goes on.
+        if !self.sessions.is_empty() && !self.is_quiet {
+            want(self.looked + LOOK);
+        }
+        for session in self.sessions.values() {
+            if session.pty.as_ref().map_or(false, |pty| pty.is_waiting()) || session.coprocess.as_ref().map_or(false, |it| it.is_waiting()) {
+                want(now + 0.01);
+            }
+            if session.screen.modes.is_held {
+                want(session.held_since + 0.15);
+            }
+            if session.ending.is_some() {
+                want(now + 0.005);
+            }
+            if let Some(since) = session.flashed {
+                want(since + FLASH);
+            }
+            if is_moving(session) {
+                want(now + 0.033);
+            }
+            if !session.pasting.is_empty() {
+                want(session.paste_next);
+            }
+            if let Some(due) = session.screen.image_due.filter(|_| self.window_of(session.id).is_some()) {
+                want(now + due.saturating_sub(crate::screen::milliseconds()) as f64 / 1000.0);
+            }
+        }
+        if !self.leaving.is_empty() {
+            want(now + 0.1);
+        }
+        if self.errands.iter().any(|it| it.pipe.is_waiting()) || self.flush_server() {
+            want(now + 0.01);
+        }
+        if self.is_waiting_for_thread() {
+            want(now + 0.05);
+        }
+        [self.closed.iter().map(|it| it.until).reduce(f64::min), self.notices.iter().map(|it| it.until).filter(|it| *it < f64::MAX).reduce(f64::min), self.next_chat_timer(), self.server_due()].into_iter().flatten().for_each(&mut want);
+        if self.windows.iter().any(|window| matches!(window.drag, Drag::Select(_)) && window.is_past_edge()) {
+            want(now + 0.04);
+        }
+        for index in 0..self.windows.len() {
+            let window = &self.windows[index];
+            if !window.is_stale && !window.is_bar_stale || window.tabs.is_empty() {
+                continue;
+            }
+            let ground = self.ground_of(index);
+            if window.ground != ground {
+                self.windows[index].ground = ground;
+                let id = self.windows[index].id;
+                self.requests.push(Request::Ground(id, ground));
+            }
+        }
+        if self.has_own_controls {
+            for index in 0..self.windows.len() {
+                let window = &self.windows[index];
+                if !window.is_stale && !window.is_bar_stale || window.tabs.is_empty() {
+                    continue;
+                }
+                let id = window.id;
+                let tabs = format!("{}\n{}", self.frame_text(id), self.tabs(id));
+                let window = &mut self.windows[index];
+                if window.told != tabs {
+                    window.told = tabs;
+                    self.requests.push(Request::Tabs(window.id));
+                }
+            }
+        }
+        let wake = next.map_or(-1, |time| ((time - now) * 1000.0).ceil().max(1.0) as i32);
+        if wake != self.wake && (wake >= 0 || self.wake >= 0) {
+            self.wake = wake;
+            self.requests.push(Request::Timer(wake));
+        }
+    }
+
+    /// The folder in which the front session is, for titles.
+    pub fn front_folder(&self) -> String {
+        self.front_session().and_then(|it| self.sessions.get(&it)).map_or(String::new(), folder_of)
+    }
+}
+
+/// Whether something over a session's text moves now.
+fn is_moving(session: &Session) -> bool {
+    session.fireworks.is_some() || session.found_cursor.is_some()
+}

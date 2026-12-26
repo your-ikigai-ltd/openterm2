@@ -1,0 +1,77 @@
+diff -ru a/src/apps.rt b/src/apps.rt
+--- a/src/apps.rt
++++ b/src/apps.rt
+@@ -60,7 +60,7 @@
+         return None;
+     }
+     if in_terminal {
+-        command = format!("kitty {}", command);
++        command = format!("{} -e {}", crate::menu::terminal(), command);
+     }
+     let mut folder = "Other";
+     for (label, category) in FOLDERS.iter() {
+diff -ru a/src/menu.rt b/src/menu.rt
+--- a/src/menu.rt
++++ b/src/menu.rt
+@@ -75,6 +75,11 @@
+     }
+ }
+ 
++/// The command of the terminal: `terminal` in the settings. It has to know `-e`, for apps that run in one.
++pub fn terminal() -> String {
++    crate::config::Config::load().text("terminal", "kitty")
++}
++
+ /// "org.gnome.TextEditor" is "Text Editor", and "kitty" is "Kitty".
+ pub fn app_name(id: &str) -> String {
+     let last = id.rsplit('.').next().unwrap_or(id);
+@@ -105,7 +110,7 @@
+         vec![
+             Item::new("System Settings…", "", Action::Open(String::from("cascabel-settings"))),
+             Item::separator(),
+-            Item::new("Terminal", "⌘⏎", Action::Launch(String::from("kitty"))),
++            Item::new("Terminal", "⌘⏎", Action::Launch(terminal())),
+             Item::new("Files", "", Action::Launch(String::from("nautilus --new-window"))),
+             apps.clone(),
+             Item::separator(),
+@@ -133,7 +138,7 @@
+     vec![Item::menu(
+         "File",
+         vec![
+-            Item::new("New Terminal Window", "⌘⏎", Action::Launch(String::from("kitty"))),
++            Item::new("New Terminal Window", "⌘⏎", Action::Launch(terminal())),
+             Item::new("New Files Window", "", Action::Launch(String::from("nautilus --new-window"))),
+         ],
+     )]
+diff -ru a/src/shell.rt b/src/shell.rt
+--- a/src/shell.rt
++++ b/src/shell.rt
+@@ -1543,7 +1543,7 @@
+             return true;
+         }
+         if sym == RETURN {
+-            self.choose(Action::Launch(String::from("kitty")));
++            self.choose(Action::Launch(menu::terminal()));
+             return true;
+         }
+         let Some(letter) = char::from_u32(sym).filter(|it| it.is_ascii_graphic()) else {
+@@ -1556,7 +1556,8 @@
+             ('q', 65) => self.choose(Action::LogOut),
+             ('q', 68) => self.choose(Action::Lock),
+             ('q', 64) => self.choose(Action::QuitApp),
+-            ('w', 64) => self.choose(Action::CloseWindow),
++            // An app with tabs or panes says itself what ⌘W closes.
++            ('w', 64) => self.choose(find_shortcut(&self.bar.items, "⌘W").unwrap_or(Action::CloseWindow)),
+             ('m', 64) => self.choose(Action::Minimize),
+             ('h', 64) => self.choose(Action::HideApp),
+             _ => {
+@@ -1895,7 +1896,7 @@
+ 
+     fn is_terminal(&self) -> bool {
+         match self.window(self.focused) {
+-            Some(window) => ["kitty", "foot", "Alacritty", "org.gnome.Ptyxis", "org.gnome.Console"].iter().any(|it| *it == window.app),
++            Some(window) => ["openterm2", "kitty", "foot", "Alacritty", "org.gnome.Ptyxis", "org.gnome.Console"].iter().any(|it| *it == window.app),
+             None => false,
+         }
+     }
+Only in b/src: shell.rt.orig

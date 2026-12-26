@@ -1,0 +1,88 @@
+//! Announcements: bars at the top of a session that say something, with buttons. And answers that are remembered.
+
+use crate::actions::Deed;
+use crate::app::{App, Notice};
+use crate::config;
+use crate::json::Json;
+
+/// What a remembered answer is about.
+pub fn label(name: &str) -> &str {
+    match name {
+        "background_image" => "Pictures behind the text that programs ask for",
+        "tmux_profile" => "Where tmux windows open",
+        "integration" => "Offers to install shell integration",
+        "tmux_pause" => "Paused tmux panes",
+        "control" => "Remote hosts that want to control openTerm2",
+        "short" => "Warnings about sessions that ended soon",
+        name => name,
+    }
+}
+
+impl App {
+    /// Says something at the top of a session until the user answers. With a key, the answer can be remembered.
+    pub fn announce(&mut self, id: u64, key: &str, text: &str, buttons: &[(&str, Deed)]) {
+        if let Some(answer) = self.remembered.get(key).filter(|_| !key.is_empty()).cloned() {
+            if let Some((_, deed)) = buttons.iter().find(|it| it.0 == answer) {
+                let deed = deed.clone();
+                self.run(id, &deed);
+            }
+            return;
+        }
+        if self.notices.iter().any(|it| it.session == id && it.text == text) {
+            return;
+        }
+        let buttons = buttons.iter().map(|it| (String::from(it.0), it.1.clone())).collect();
+        self.notices.push(Notice { session: id, text: String::from(text), buttons, key: String::from(key), until: f64::MAX });
+        self.stale_session(id);
+    }
+
+    /// Says something for a few seconds.
+    pub fn say(&mut self, id: u64, text: &str) {
+        let until = self.now() + 4.0;
+        self.notices.retain(|it| it.session != id || it.until == f64::MAX);
+        self.notices.push(Notice { session: id, text: String::from(text), buttons: Vec::new(), key: String::new(), until });
+        self.stale_session(id);
+    }
+
+    /// A button of an announcement was pressed: the first ones are its own, and then come "Never ask again" and the cross.
+    pub fn notice_pressed(&mut self, id: u64, button: usize) {
+        let Some(at) = self.notices.iter().position(|it| it.session == id) else {
+            return;
+        };
+        let notice = self.notices.remove(at);
+        self.stale_session(id);
+        if let Some((_, deed)) = notice.buttons.get(button) {
+            self.run(id, deed);
+        } else if button == notice.buttons.len() && !notice.key.is_empty() {
+            // The last button is the harmless one.
+            if let Some((label, _)) = notice.buttons.last() {
+                self.remembered.insert(notice.key.clone(), label.clone());
+                self.save_remembered();
+            }
+        }
+    }
+
+    pub fn close_notice(&mut self, id: u64) {
+        self.notices.retain(|it| it.session != id);
+        self.stale_session(id);
+    }
+
+    /// Takes away what has been said for long enough. Returns when the next one goes.
+    pub fn tidy_notices(&mut self, now: f64) -> Option<f64> {
+        let gone: Vec<u64> = self.notices.iter().filter(|it| it.until <= now).map(|it| it.session).collect();
+        self.notices.retain(|it| it.until > now);
+        gone.into_iter().for_each(|it| self.stale_session(it));
+        self.notices.iter().map(|it| it.until).filter(|it| *it < f64::MAX).reduce(f64::min)
+    }
+
+    pub fn save_remembered(&mut self) {
+        let json = Json::Map(self.remembered.iter().map(|(name, answer)| (name.clone(), Json::from(answer.as_str()))).collect());
+        config::write_private(&format!("{}/answers.json", config::state_folder()), &json.write());
+        self.is_fresh = false;
+    }
+
+    pub fn load_remembered(&mut self) {
+        let json = std::fs::read_to_string(format!("{}/answers.json", config::state_folder())).ok().and_then(|it| Json::read(&it)).unwrap_or_default();
+        self.remembered = json.pairs().iter().map(|(name, answer)| (name.clone(), answer.plain())).collect();
+    }
+}

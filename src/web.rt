@@ -1,0 +1,402 @@
+//! Pages of the web in a pane. The host has a browser of the system's own library for them, and shows it at the place that we
+//! say. Here is what an address is, what menus and keys do to a page, and which pages were visited.
+
+use crate::actions::{self, Action};
+use crate::app::{App, Request};
+use crate::boards::Kind;
+use crate::config;
+use crate::json::Json;
+use crate::keys::{ALT, CONTROL, LOGO};
+
+/// How many visited pages are kept.
+const MOST: usize = 1000;
+
+#[derive(Default)]
+pub struct Web {
+    pub address: String,
+    /// The place that the host was told, so that it is told only once.
+    place: String,
+    pub is_private: bool,
+    hides_toolbar: bool,
+    /// The host has nothing to show pages with.
+    is_missing: bool,
+}
+
+/// What was typed as an address: one that is complete, a name of a site, or words to search for.
+pub fn address_of(text: &str, search: &str) -> String {
+    let text = text.trim();
+    let is_known = ["http://", "https://", "file://", "about:", "data:"].iter().any(|it| text.to_lowercase().starts_with(it));
+    if is_known || text.is_empty() {
+        return String::from(text);
+    }
+    if text.starts_with('/') || text.starts_with("~/") {
+        return format!("file://{}", config::full_path(text));
+    }
+    let host = text.split(['/', '?', '#']).next().unwrap_or("");
+    let (name, port) = host.split_once(':').unwrap_or((host, ""));
+    let is_local = name == "localhost" || name.split('.').count() == 4 && name.split('.').all(|it| it.parse::<u8>().is_ok());
+    let is_site = is_local || name.contains('.') && !name.starts_with('.') && !name.ends_with('.');
+    if !text.contains(' ') && is_site && port.chars().all(|it| it.is_ascii_digit()) {
+        // Servers on this computer and in the house seldom have a certificate.
+        return format!("{}://{}", if is_local { "http" } else { "https" }, text);
+    }
+    search.replace("%s", &crate::vars::url_encode(text).replace('/', "%2F").replace('&', "%26").replace('+', "%2B").replace('?', "%3F").replace('#', "%23"))
+}
+
+/// Shows only what a page is about: the part with the most text in paragraphs, in letters that are easy to read.
+const READER: &str = r#"
+if (document.getElementById("ot-reader")) { location.reload(); return true; }
+let best = null, most = 0;
+for (const it of document.querySelectorAll("article, main, section, div, body")) {
+    let long = 0;
+    for (const part of it.children) if (["P", "PRE", "BLOCKQUOTE", "UL", "OL"].includes(part.tagName)) long += part.innerText.length;
+    if (long > most) { most = long; best = it; }
+}
+if (!best || most < 200) return false;
+const text = document.createElement("main");
+text.id = "ot-reader";
+const head = document.createElement("h1");
+head.textContent = document.title;
+text.append(head, ...[...best.children].map(it => it.cloneNode(true)));
+for (const it of text.querySelectorAll("script, style, iframe, form, nav, aside, button, input")) it.remove();
+for (const it of text.querySelectorAll("*")) { it.removeAttribute("style"); it.removeAttribute("class"); }
+const look = document.createElement("style");
+look.textContent = `:root { color-scheme: ${dark ? "dark" : "light"}; } body { margin: 0; background: Canvas; color: CanvasText; }
+#ot-reader { max-width: 38em; margin: 2em auto; padding: 0 1.5em; font: 1.1em/1.65 system-ui, sans-serif; }
+#ot-reader img { max-width: 100%; height: auto; } #ot-reader pre { overflow: auto; }`;
+const title = document.createElement("title");
+title.textContent = document.title;
+document.head.replaceChildren(title, look);
+document.body.replaceChildren(text);
+scrollTo(0, 0);
+return true;
+"#;
+
+/// Puts a name and a password into the form that asks for them, so that the page notices, and leaves sending it to the user.
+const FILL: &str = r#"
+const sees = it => it.offsetParent !== null && !it.disabled && !it.readOnly;
+const put = (it, value) => {
+    if (!it || !value) return;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(it, value);
+    for (const what of ["input", "change"]) it.dispatchEvent(new Event(what, { bubbles: true }));
+    it.focus();
+};
+const secret = [...document.querySelectorAll("input[type=password]")].find(sees);
+const names = [...((secret && secret.form) || document).querySelectorAll("input")].filter(it => sees(it) && ["text", "email", "tel"].includes(it.type));
+const before = secret ? names.filter(it => it.compareDocumentPosition(secret) & Node.DOCUMENT_POSITION_FOLLOWING) : names;
+put(before[before.length - 1], user);
+put(secret, password);
+return Boolean(secret || before.length);
+"#;
+
+/// The rules for the host's browser, which block what other sites load from these.
+pub fn block_rules(sites: &str) -> String {
+    let mut all: Vec<&str> = Vec::new();
+    for line in sites.lines().map(|it| it.trim()).filter(|it| !it.is_empty() && !it.starts_with('#')) {
+        match line.strip_prefix('-') {
+            Some(name) => all.retain(|it| *it != name.trim()),
+            None if line.chars().all(|it| it.is_ascii_alphanumeric() || matches!(it, '.' | '-')) => all.push(line),
+            None => {}
+        }
+    }
+    let rule = |it: &&str| format!("{{\"trigger\":{{\"url-filter\":\"^https?://([^/]+\\\\.)?{}[:/]\",\"load-type\":[\"third-party\"]}},\"action\":{{\"type\":\"block\"}}}}", it.replace('.', "\\\\."));
+    format!("[{}]", all.iter().map(rule).collect::<Vec<String>>().join(","))
+}
+
+fn read_pages(path: &str) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(path).unwrap_or(String::new());
+    text.lines().filter_map(|it| it.split_once('\t')).map(|it| (String::from(it.0), String::from(it.1))).take(MOST).collect()
+}
+
+fn write_pages(path: &str, all: &[(String, String)]) {
+    let text: String = all.iter().map(|it| format!("{}\t{}\n", it.0, it.1)).collect();
+    config::write_file(path, &text);
+}
+
+fn bookmarks_path() -> String {
+    format!("{}/bookmarks", config::folder())
+}
+
+fn path() -> String {
+    format!("{}/pages", config::state_folder())
+}
+
+impl App {
+    /// A session with a page in place of a shell.
+    pub fn start_web(&mut self, id: u64) {
+        let Some((address, is_private)) = self.sessions.get(&id).map(|it| (it.profile.values.text("url"), it.profile.values.is_on("web_private"))) else {
+            return;
+        };
+        let address = std::mem::take(&mut self.next_address).unwrap_or(address);
+        let address = address_of(if address.is_empty() { "about:blank" } else { &address }, self.config.values.get("web_search"));
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.web = Some(Web { address: address.clone(), is_private, is_missing: !self.has_web, ..Web::default() });
+            session.title = address.clone();
+        }
+        self.refresh_texts(id);
+        if self.has_web {
+            self.block_sites();
+            self.requests.push(Request::Web(0, id, String::from(if is_private { "open private" } else { "open" })));
+            self.requests.push(Request::Web(0, id, format!("go {}", address)));
+        } else {
+            self.open_outside(id, &address);
+        }
+    }
+
+    /// Gives the host the list of sites that pages don't load from, if that is new.
+    fn block_sites(&mut self) {
+        let sites = if self.config.is_on("web_block") {
+            let read = |path: String| std::fs::read_to_string(path).unwrap_or(String::new());
+            format!("{}\n{}", read(format!("{}/data/blocked-sites", crate::app::data_folder())), read(format!("{}/blocked-sites", config::folder())))
+        } else {
+            String::new()
+        };
+        if self.blocked.as_ref() != Some(&sites) {
+            self.requests.push(Request::Web(0, 0, format!("block {}", block_rules(&sites))));
+            self.blocked = Some(sites);
+        }
+    }
+
+    /// Puts an account into the form of a page.
+    pub fn fill_in_page(&mut self, id: u64, user: &str, password: &str) {
+        self.tell_web(id, &format!("script 0 const user = {}, password = {};{}", Json::from(user).write(), Json::from(password).write(), FILL));
+    }
+
+    /// Adds the page to the bookmarks, or takes it away again.
+    fn bookmark(&mut self, id: u64) {
+        let Some((address, title)) = self.sessions.get(&id).and_then(|it| Some((it.web.as_ref()?.address.clone(), it.title.clone()))) else {
+            return;
+        };
+        let was_there = self.bookmarks.iter().any(|it| it.0 == address);
+        self.bookmarks.retain(|it| it.0 != address);
+        if !was_there {
+            self.bookmarks.insert(0, (address, title));
+        }
+        write_pages(&bookmarks_path(), &self.bookmarks);
+        self.is_fresh = false;
+        self.menus_changed();
+    }
+
+    pub fn is_bookmarked(&self, id: u64) -> bool {
+        self.sessions.get(&id).and_then(|it| it.web.as_ref()).map_or(false, |web| self.bookmarks.iter().any(|it| it.0 == web.address))
+    }
+
+    /// Without a browser of ours, the page opens in that of the desktop, and the pane says so.
+    fn open_outside(&mut self, id: u64, address: &str) {
+        let now = self.now();
+        let safe: String = address.chars().filter(|it| !it.is_control()).collect();
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(web) = &mut session.web {
+                web.is_missing = true;
+            }
+            session.feed_aside(format!("\r\n  This page is open in your browser:\r\n  {}\r\n\r\n  To see pages here, install WebKitGTK and use openTerm2 for GTK 4 or GTK 3.\r\n\x1b[?25l", safe).as_bytes(), now);
+        }
+        if address.starts_with("http") {
+            self.requests.push(Request::Url(String::from(address)));
+        }
+        self.stale_session(id);
+    }
+
+    pub fn tell_web(&mut self, id: u64, what: &str) {
+        let Some(is_missing) = self.sessions.get(&id).and_then(|it| it.web.as_ref()).map(|it| it.is_missing) else {
+            return;
+        };
+        match what.strip_prefix("go ") {
+            Some(address) if is_missing => self.open_outside(id, &String::from(address)),
+            _ if is_missing => {}
+            _ => self.requests.push(Request::Web(0, id, String::from(what))),
+        }
+    }
+
+    /// Opens an address that was typed, or something that looks like one.
+    pub fn go_to(&mut self, id: u64, text: &str) {
+        let address = address_of(text, self.config.values.get("web_search"));
+        if !address.is_empty() {
+            self.tell_web(id, &format!("go {}", address));
+        }
+    }
+
+    /// A page in a new tab, or in a new pane beside or below a session.
+    pub fn open_page(&mut self, from: u64, address: &str, place: &str) {
+        let Some(index) = self.window_of(from) else {
+            return;
+        };
+        let own = self.sessions.get(&from).filter(|it| it.is_web()).map(|it| it.profile.clone());
+        let profile = own.or_else(|| self.config.profiles.iter().find(|it| it.start() == "web").cloned()).unwrap_or_else(|| {
+            // Nobody has made a profile for pages, so this is the usual one with a page in it.
+            let more: std::collections::BTreeMap<String, String> = [(String::from("start"), String::from("web"))].into_iter().collect();
+            self.config.with_own(&self.config.profiles[self.config.main], &more)
+        });
+        self.next_address = Some(String::from(address));
+        match place {
+            "beside" | "below" => self.split_with(index, from, &profile, place == "beside"),
+            _ => self.new_tab(index, Some(from), &profile),
+        }
+        self.next_address = None;
+    }
+
+    /// Tells the host where each page is now, if that has changed.
+    pub fn place_pages(&mut self) {
+        let ids: Vec<u64> = self.sessions.values().filter(|it| it.web.as_ref().map_or(false, |it| !it.is_missing)).map(|it| it.id).collect();
+        for id in ids {
+            let mut place = String::from("hide");
+            let mut own = 0;
+            if let Some(index) = self.window_of(id) {
+                let window = &self.windows[index];
+                own = window.id;
+                // Pages lie over the picture, and so over the list of tabs.
+                if let Some((_, area)) = window.panes(window.active).into_iter().find(|it| it.0 == id && !window.is_switched_over(&self.switching)) {
+                    let area = window.inner(id, area);
+                    let points = |it: i32| (it as f32 / window.scale).round() as i32;
+                    place = format!("place {} {} {} {}", points(area.x), points(area.y), points(area.width), points(area.height));
+                }
+            }
+            let told = format!("{} {}", own, place);
+            let Some(web) = self.sessions.get_mut(&id).and_then(|it| it.web.as_mut()).filter(|it| it.place != told) else {
+                continue;
+            };
+            web.place = told;
+            self.requests.push(Request::Web(own, id, place));
+        }
+    }
+
+    /// Something that the host's browser has to say about a page.
+    pub fn web_said(&mut self, id: u64, name: &str, value: &str) {
+        let Some(index) = self.window_of(id) else {
+            return;
+        };
+        match name {
+            "missing" => {
+                let address = self.sessions.get(&id).and_then(|it| it.web.as_ref()).map_or(String::new(), |it| it.address.clone());
+                self.has_web = false;
+                self.open_outside(id, &address);
+            }
+            "address" => {
+                if let Some(web) = self.sessions.get_mut(&id).and_then(|it| it.web.as_mut()) {
+                    web.address = String::from(value);
+                }
+            }
+            "title" => {
+                let Some((address, is_private)) = self.sessions.get(&id).and_then(|it| it.web.as_ref()).map(|it| (it.address.clone(), it.is_private)) else {
+                    return;
+                };
+                // Without a title it is called like its site.
+                let host = address.split("://").nth(1).and_then(|it| it.split('/').next()).unwrap_or("");
+                let title = if value.is_empty() { String::from(if host.is_empty() { "New Page" } else { host }) } else { crate::ui::clean(value) };
+                if address.starts_with("http") && !is_private {
+                    self.visited(&address, &title);
+                }
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.title = title;
+                }
+                self.refresh_texts(id);
+                self.windows[index].is_bar_stale = true;
+                self.redraw(index);
+            }
+            "focus" => {
+                if self.active_id(index) != Some(id) {
+                    self.focus_pane(index, id);
+                }
+                self.typed_sheet = None;
+            }
+            "typed" => self.go_to(id, value),
+            "tab" | "beside" | "below" => self.open_page(id, value, name),
+            "result" => {
+                let (call, json) = value.split_once(' ').unwrap_or((value, "null"));
+                let answer = match json.strip_prefix('!') {
+                    Some(why) => Err(String::from(why)),
+                    None => Ok(Json::read(json).unwrap_or(Json::Null)),
+                };
+                self.answer_page(call.parse().unwrap_or(0), answer);
+            }
+            _ => {}
+        }
+    }
+
+    /// A key that was pressed in a page. The page gets it, unless it is a shortcut of ours.
+    pub fn web_key(&mut self, id: u64, sym: u32, held: u32) -> bool {
+        if held & (CONTROL | ALT | LOGO) == 0 && !(0xffbe..=0xffc9).contains(&sym) {
+            return false;
+        }
+        let Some(index) = self.window_of(id) else {
+            return false;
+        };
+        let action = actions::for_key(sym, held, self.has_mac_keys, &self.config.keys);
+        // In a page these are what they are in every browser.
+        if matches!(action, None | Some(Action::Copy | Action::Paste | Action::SelectAll)) {
+            return false;
+        }
+        self.key(self.windows[index].id, sym, held, "")
+    }
+
+    /// What a menu's entry or a shortcut does if a page is in front. Returns false for what is the same everywhere.
+    pub fn act_in_page(&mut self, id: u64, action: Action) -> bool {
+        use Action::*;
+        if !self.sessions.get(&id).map_or(false, |it| it.is_web()) {
+            return false;
+        }
+        let what = match action {
+            WebBack => "back",
+            WebForward => "forward",
+            WebReload => "reload",
+            Bigger => "zoom +",
+            Smaller => "zoom -",
+            NormalSize => "zoom 0",
+            Copy => "copy",
+            Paste => "paste",
+            SelectAll => "select",
+            Print => "print",
+            WebLocation => "location",
+            WebHistory => {
+                self.open_board(Kind::Pages, id);
+                return true;
+            }
+            WebBookmark => {
+                self.bookmark(id);
+                return true;
+            }
+            WebPassword => {
+                self.open_board(Kind::Passwords, id);
+                return true;
+            }
+            WebReader => {
+                self.tell_web(id, &format!("script 0 const dark = {};{}", self.palette.is_dark, READER));
+                return true;
+            }
+            WebToolbar => {
+                let Some(web) = self.sessions.get_mut(&id).and_then(|it| it.web.as_mut()) else {
+                    return true;
+                };
+                web.hides_toolbar = !web.hides_toolbar;
+                if web.hides_toolbar { "toolbar no" } else { "toolbar yes" }
+            }
+            _ => return false,
+        };
+        self.tell_web(id, what);
+        true
+    }
+
+    // ---- Pages that were visited ----
+
+    pub fn load_pages(&mut self) {
+        self.pages = read_pages(&path());
+        self.bookmarks = read_pages(&bookmarks_path());
+    }
+
+    fn visited(&mut self, address: &str, title: &str) {
+        self.pages.retain(|it| it.0 != address);
+        self.pages.insert(0, (String::from(address), String::from(title)));
+        self.pages.truncate(MOST);
+        if self.config.is_on("save_history") {
+            write_pages(&path(), &self.pages);
+        }
+    }
+
+    pub fn forget_page(&mut self, address: &str) {
+        self.pages.retain(|it| it.0 != address);
+        self.bookmarks.retain(|it| it.0 != address);
+        write_pages(&path(), &self.pages);
+        write_pages(&bookmarks_path(), &self.bookmarks);
+        self.is_fresh = false;
+    }
+}

@@ -1,0 +1,1278 @@
+//! Doing things: what each entry of the menus does, and the deeds that keys, clicks, snippets and scripts have.
+
+use crate::actions::{self, Action, Deed};
+use crate::app::{App, Broadcast, Closing, Float, Request, folder_of, home, panes_of};
+use crate::boards::{Ask, Kind};
+use crate::errands::Task;
+use crate::json::Json;
+use crate::keys::LOGO;
+use crate::layout::{self, Node};
+use crate::paste::Plan;
+use crate::screen::{Mouse, Note};
+use crate::session::{Case, Selection};
+use crate::trigger;
+use crate::vars::About;
+
+impl App {
+    pub fn act(&mut self, index: usize, action: Action) {
+        use Action::*;
+        match action {
+            Settings => return self.requests.push(Request::ShowSettings),
+            About => return self.show_about(),
+            Quit => return self.quit(),
+            ToggleApp => return self.toggle_app(""),
+            Suppressed => return self.open_board(Kind::Suppressed, 0),
+            Tip => return self.open_board(Kind::Tip, 0),
+            Shortcuts => return self.open_board(Kind::Shortcuts, 0),
+            Manual => return self.requests.push(Request::Url(format!("file://{}/docs/iterm2.md", crate::app::data_folder()))),
+            OpenProfiles => return self.open_board(Kind::Profiles, 0),
+            Cockpit => return self.open_board(Kind::Cockpit, 0),
+            ScriptConsole => return self.open_board(Kind::Console, 0),
+            MakeDefault => return self.make_default(),
+            UndoClose => return self.undo_close(),
+            RestoreArchive => return self.ask_file(Ask::Archive, "<openTerm2 archive|*.ot2archive"),
+            LoadArrangement => return self.ask_file(Ask::Arrangement, "<Window arrangement|*.ot2windows"),
+            ScriptFolder => {
+                let folder = crate::scripts::folder();
+                let _ = std::fs::create_dir_all(&folder);
+                return self.requests.push(Request::Url(format!("file://{}", folder)));
+            }
+            _ => {}
+        }
+        // The menus belong to the window in front, and that may be the one with the settings.
+        if let Some(id) = self.panel.as_ref().filter(|it| it.has_focus).map(|it| it.id) {
+            match action {
+                ClosePane | CloseTab => self.close_panel(),
+                Paste => self.requests.push(Request::Paste(id, 0)),
+                SelectAll => drop(self.with_panel(id, |panel| panel.key(0x61, LOGO, ""))),
+                _ => {}
+            }
+            if !matches!(action, NewWindow | NewTab) {
+                return;
+            }
+        }
+        if self.act_in_sheet(action) {
+            return;
+        }
+        if self.windows.is_empty() || action == NewWindow {
+            self.open_window();
+            return;
+        }
+        let index = index.min(self.windows.len() - 1);
+        let Some(id) = self.active_id(index) else {
+            return;
+        };
+        if self.act_in_page(id, action) {
+            return;
+        }
+        let window_id = self.windows[index].id;
+        let is_locked = self.windows[index].is_locked;
+        if is_locked && matches!(action, NewTab | NewTabSame | NewFloating | SplitBeside | SplitBelow | SplitBesideDefault | SplitBelowDefault | ClosePane | CloseTab | MoveTabLeft | MoveTabRight | MoveToTab | MoveToWindow | MoveToPane | MoveToFloating | MoveTabToWindow | FloatDock | DuplicateTab) {
+            return self.say(id, "The window's layout is locked.");
+        }
+        match action {
+            NewTab => {
+                let profile = self.config.profiles[self.config.main].clone();
+                self.new_tab(index, Some(id), &profile);
+            }
+            CopyCommands | CopyOutput | CopyNoPrompts | PrintScreen | PrintSelection | PrintAll | DuplicateSession | DuplicateToWindow | DuplicateBeside | DuplicateBelow | DuplicateFloating | NewTabBeside => self.act_more(index, id, action),
+            Wider | Narrower | Taller | Shorter | RestoreSize | OpaqueActive | ClearFind => self.act_more(index, id, action),
+            NewTabSame | NewWindowSame => {
+                let Some(profile) = self.sessions.get(&id).map(|it| self.config.profile(&it.profile.name)) else {
+                    return;
+                };
+                if action == NewWindowSame { self.new_window_with(&profile, Some(id)) } else { self.new_tab(index, Some(id), &profile) }
+            }
+            NewFloating => {
+                let Some(profile) = self.sessions.get(&id).map(|it| self.config.profile(&it.profile.name)) else {
+                    return;
+                };
+                self.open_float(id, &profile, None);
+            }
+            DuplicateTab => self.duplicate_tab(index),
+            DuplicateWindow => {
+                let text = self.window_text(index);
+                self.restore_text(&text, false);
+            }
+            SplitBeside | SplitBelow | SplitBesideDefault | SplitBelowDefault => {
+                let is_beside = matches!(action, SplitBeside | SplitBesideDefault);
+                let own = self.sessions.get(&id).map(|it| self.config.profile(&it.profile.name));
+                let profile = if matches!(action, SplitBeside | SplitBelow) { own } else { None }.unwrap_or(self.config.profiles[self.config.main].clone());
+                self.split_with(index, id, &profile, is_beside);
+            }
+            SaveContents => self.ask_file(Ask::Contents(id), ">Terminal.txt"),
+            SaveSelection => self.ask_file(Ask::Selection(id), ">Selection.txt"),
+            ClosePane => self.ask_to_close(index, Closing::Pane(id)),
+            CloseWindow => self.ask_to_close(index, Closing::Window),
+            CloseTab => {
+                let window = &self.windows[index];
+                self.ask_to_close(index, Closing::Tab(window.tabs[window.active].id));
+            }
+            SaveArchive => self.ask_file(Ask::SaveArchive(id), ">Session.ot2archive"),
+            BufferInput => {
+                let holds = self.sessions.get(&id).map_or(false, |it| it.held_input.is_none());
+                self.hold_input(id, holds);
+            }
+            BroadcastOff => self.broadcast(index, crate::app::Broadcast::Off),
+            Broadcast => {
+                let tab = self.windows[index].tabs[self.windows[index].active].id;
+                let is_on = self.windows[index].broadcast.is_tab(tab);
+                self.broadcast(index, if is_on { crate::app::Broadcast::Off } else { crate::app::Broadcast::Tab(tab) });
+            }
+            BroadcastWindow => {
+                let is_on = self.windows[index].broadcast.is_window();
+                self.broadcast(index, if is_on { crate::app::Broadcast::Off } else { crate::app::Broadcast::Window });
+            }
+            BroadcastSession => {
+                let mut some = match &self.windows[index].broadcast {
+                    crate::app::Broadcast::Some(all) => all.clone(),
+                    _ => Default::default(),
+                };
+                if !some.remove(&id) {
+                    some.insert(id);
+                }
+                self.broadcast(index, if some.is_empty() { crate::app::Broadcast::Off } else { crate::app::Broadcast::Some(some) });
+            }
+            WarnLines | WarnAtPrompt | WarnTabs | WarnNewline | BroadcastStripes | TabsInFull | SizeToProfile | TriggersInApps => {
+                let name = match action {
+                    WarnLines => "warn_lines",
+                    WarnAtPrompt => "warn_lines_at_prompt",
+                    WarnTabs => "warn_tabs",
+                    WarnNewline => "warn_newline",
+                    BroadcastStripes => "broadcast_stripes",
+                    TabsInFull => "tabs_in_full",
+                    SizeToProfile => "size_to_profile",
+                    _ => "triggers_in_apps",
+                };
+                self.toggle_setting(name);
+            }
+            TmuxDetach | TmuxForce | TmuxWindow | TmuxTab | TmuxDashboard | TmuxCommand => self.tmux_action(id, action),
+            SshDisconnect => {
+                if let Some(session) = self.sessions.get(&id) {
+                    if let Some(ssh) = crate::procs::tree(session.pty.as_ref().map_or(0, |it| it.process)).iter().find(|it| it.1.name == "ssh") {
+                        crate::procs::send_signal(ssh.1.pid, 15);
+                    }
+                }
+            }
+            SshDownload => self.open_board(Kind::Remote, id),
+            SshAllow => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.may_control = !session.may_control;
+                }
+                self.menus_changed();
+            }
+            ExitWorkgroup => self.exit_workgroup(id, false),
+            Print => {
+                let text = self.sessions.get(&id).map_or(String::new(), |it| it.selected_text().filter(|it| !it.is_empty()).unwrap_or(it.text_between(it.top(), it.top() + it.screen.rows as u64)));
+                self.requests.push(Request::Print(window_id, text));
+            }
+            Copy => {
+                let chosen = self.sessions.get(&id).and_then(|it| it.selected_text().filter(|it| !it.is_empty()).or_else(|| it.chosen.map(|command| self.command_text(id, command))));
+                if let Some(text) = chosen {
+                    self.copy(0, text);
+                }
+            }
+            CopyStyled | CopyControls => self.copy_styled(id, action == CopyControls),
+            CopyMode => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    if session.copy_mode.take().is_none() {
+                        session.enter_copy_mode();
+                    }
+                }
+                self.menus_changed();
+            }
+            Paste => {
+                self.paste_plan = None;
+                self.requests.push(Request::Paste(window_id, 0));
+            }
+            AdvancedPaste => {
+                self.paste_plan = Some(Plan { opens_board: true, ..Plan::default() });
+                self.requests.push(Request::Paste(window_id, 0));
+            }
+            PasteSelection => {
+                let own = self.sessions.get(&id).and_then(|it| it.selected_text()).filter(|it| !it.is_empty()).or(self.copied.clone());
+                match own {
+                    Some(text) => self.paste_text(id, &text, &Plan::default()),
+                    None => self.requests.push(Request::Paste(window_id, 1)),
+                }
+            }
+            PasteSlowly | PasteEscaped | PasteFile => {
+                self.paste_plan = Some(Plan { is_slow: action == PasteSlowly, escapes: action == PasteEscaped, encodes: action == PasteFile, ..Plan::default() });
+                self.requests.push(Request::Paste(window_id, 0));
+            }
+            PasteFaster | PasteSlower => self.change_speed("paste_speed", action == PasteFaster),
+            PasteSlowlyFaster | PasteSlowlySlower => self.change_speed("paste_speed_slow", action == PasteSlowlyFaster),
+            RenderNatively | PrettyJson | Encode64 | Decode64 => self.replace_selection(id, action),
+            AskAi | ExplainAi => self.ask_ai(id, action == ExplainAi),
+            OpenSelection => {
+                if let Some(text) = self.sessions.get(&id).and_then(|it| it.selected_text()) {
+                    let place = self.sessions.get(&id).and_then(|it| it.selected()).map(|it| it.0);
+                    self.open_target(id, text.trim(), place);
+                }
+            }
+            Find => self.open_find(index, id, None),
+            FindSelection => {
+                let selected = self.sessions.get(&id).and_then(|it| it.selected_text()).filter(|it| !it.contains('\n'));
+                self.open_find(index, id, selected);
+            }
+            FindGlobally => self.open_board(Kind::FindGlobally, 0),
+            FindUrls | FindSmart => {
+                self.open_find(index, id, None);
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let regex = if action == FindUrls {
+                        String::from(r"(?:https?|ftp|file|ssh)://[^\s<>\x22'`{}|\\^]*[^\s<>\x22'`{}|\\^.,:;!?)\]]")
+                    } else {
+                        let rules: Vec<String> = session.profile.rules.iter().filter(|it| it.precision > 0).map(|it| format!("(?:{})", it.regex)).collect();
+                        rules.join("|")
+                    };
+                    session.search_with(&regex, Case::Match, true);
+                }
+                self.is_fresh = false;
+            }
+            PickResult => self.open_board(Kind::Pick, id),
+            Filter => {
+                let has_lens = self.sessions.get(&id).map_or(false, |it| it.lens.is_some());
+                if has_lens { self.end_filter(id) } else { self.open_board(Kind::Filter, id) }
+            }
+            SetMark => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let line = if session.view.is_some() { session.top() } else { session.screen.cursor_line() };
+                    session.screen.tag(line, 0, 0, Note::Mark(String::new()));
+                    session.screen.touch(line);
+                }
+            }
+            SetNamedMark => self.ask_text(Ask::NamedMark(id), "Name of the mark:", ""),
+            AnnotateCursor | AnnotateSelection => self.annotate(id, action == AnnotateSelection),
+            NextNote | NoteBefore => self.show_annotation(id, action == NextNote),
+            AlertNextMark => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.alerts_next = !session.alerts_next;
+                }
+                self.menus_changed();
+            }
+            ToolActions | ToolCaptured | ToolCodecierge | ToolCommands | ToolJobs | ToolMarks | ToolNotes | ToolPastes | ToolProfiles | ToolFolders | ToolStatus | ToolSnippets => self.toggle_tool(index, action),
+            Toolbelt => self.toggle_toolbelt(index),
+            ToolbeltWidth => self.keep_toolbelt_width(index),
+            Transparency => {
+                self.windows[index].is_opaque = !self.windows[index].is_opaque;
+                self.windows[index].is_stale = true;
+                self.menus_changed();
+            }
+            ZoomOut => self.end_filter(id),
+            FindCursor => {
+                let now = self.now();
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.found_cursor = Some(now);
+                }
+            }
+            Clippings => self.toggle_board(Kind::Clippings, id),
+            InlineChat => self.toggle_board(Kind::InlineChat, id),
+            SessionNote => self.toggle_board(Kind::Note, id),
+            Composer => self.toggle_board(Kind::Composer, id),
+            AutoComposer => {
+                let is_on = self.sessions.get(&id).map_or(false, |it| it.profile.values.is_on("auto_composer"));
+                self.set_own(id, "auto_composer", if is_on { "no" } else { "yes" });
+            }
+            OpenQuickly => self.open_board(Kind::Quickly, id),
+            Bigger | Smaller | NormalSize => {
+                let points = self.sessions.get(&id).map_or(13.0, |it| self.points_of(&it.profile));
+                if self.config.is_on("size_to_profile") {
+                    let to = match action {
+                        Bigger => points + 1.0,
+                        Smaller => points - 1.0,
+                        _ => 13.0,
+                    };
+                    let name = self.sessions.get(&id).map_or(String::new(), |it| it.profile.name.clone());
+                    self.set_in_profile(&name, "size", &format!("{}", to.max(5.0).min(96.0)));
+                    return;
+                }
+                let window = &mut self.windows[index];
+                window.zoom = match action {
+                    Bigger => (window.zoom + 1.0).min(96.0 - points),
+                    Smaller => (window.zoom - 1.0).max(5.0 - points),
+                    _ => 0.0,
+                };
+                let before = self.sessions.get(&id).map(|it| (it.screen.columns, it.screen.rows));
+                self.arrange(index);
+                if let Some((columns, rows)) = before.filter(|_| self.config.is_on("adjust_window")) {
+                    self.resize_to(index, id, columns, rows);
+                }
+            }
+            ZoomPane => {
+                let window = &mut self.windows[index];
+                let tab = &mut window.tabs[window.active];
+                let is_float = tab.floats.iter().any(|it| it.id == id);
+                tab.is_zoomed = !tab.is_zoomed && (panes_of(tab).len() > 1 || is_float);
+                self.window_changed(id);
+                self.tmux_zoomed(id);
+            }
+            EditSession => self.edit_session(id),
+            RunCoprocess => self.ask_text(Ask::Coprocess(id), "Run a coprocess. What the terminal shows goes to it, and what it prints is typed:", ""),
+            StopCoprocess => self.stop_coprocess(id),
+            RestartSession => self.restart(id),
+            Autocomplete => self.open_board(Kind::Complete, id),
+            CommandHistory => self.open_board(Kind::Commands, id),
+            RecentFolders => self.open_board(Kind::Folders, id),
+            PasteHistory => self.open_board(Kind::Pastes, id),
+            OpenChat => self.open_board(Kind::Chat, id),
+            AddTrigger => {
+                let selected = self.sessions.get(&id).and_then(|it| it.selected_text()).unwrap_or(String::new());
+                self.add_trigger(id, selected.lines().next().unwrap_or(""));
+            }
+            EditTriggers => self.open_board(Kind::Triggers, id),
+            EnableTriggers | DisableTriggers => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.triggers.iter_mut().for_each(|it| it.trigger.is_on = action == EnableTriggers);
+                }
+                self.menus_changed();
+            }
+            MoveToWindow => drop(self.session_to_window(id)),
+            MoveToTab => drop(self.session_to_tab(id)),
+            MoveToFloating => self.float_pane(id),
+            MoveToPane => {
+                self.windows.iter_mut().for_each(|it| it.is_picking = Some(id));
+                self.say(id, "Click the pane that the session should be beside. Escape stops that.");
+            }
+            Log => {
+                let is_on = self.sessions.get(&id).map_or(false, |it| it.log.is_some());
+                if is_on {
+                    self.sessions.get_mut(&id).map(|it| it.stop_log());
+                    self.menus_changed();
+                } else {
+                    self.ask_file(Ask::Log(id), ">Session.log");
+                }
+            }
+            ExportReplay => self.ask_file(Ask::ExportReplay(id), ">Session.cast"),
+            ImportReplay => self.ask_file(Ask::ImportReplay, "<Recording|*.cast"),
+            Screenshot => self.ask_file(Ask::Screenshot(id), ">Screenshot.png"),
+            Bury => self.bury(id),
+            SessionInfo => {
+                let command = self.sessions.get(&id).and_then(|it| it.chosen.or(it.commands().iter().rev().map(|it| it.1).find(|id| it.command(*id).map_or(false, |it| it.status.is_some()))));
+                if let Some(command) = command {
+                    self.open_board(Kind::Info(command), id);
+                }
+            }
+            NewScript => self.ask_text(Ask::NewScript, "Name of the new script:", ""),
+            ScriptRepl => self.run_in_window("python3 -i -c 'import iterm2; print(\"The iterm2 module of openTerm2 is ready.\")'", true),
+            ImportScript => self.ask_file(Ask::ImportScript, "<Python script|*.py"),
+            InstallShell => self.install_shell(id),
+            InstallClaude | RemoveClaude => self.open_board(if action == InstallClaude { Kind::Claude } else { Kind::ClaudeRemove }, 0),
+            WebLocation | WebBack | WebForward | WebReload | WebHistory | WebToolbar | WebBookmark | WebReader | WebPassword => {}
+            Minimize => self.requests.push(Request::Style(window_id, String::from("minimized"), true)),
+            SaveArrangement => self.ask_text(Ask::SaveArrangement, "Name of the arrangement:", ""),
+            SaveWindow => self.ask_text(Ask::SaveWindow(window_id), "Name for this window with its tabs and panes:", ""),
+            SaveArrangementFile => self.ask_file(Ask::SaveArrangementFile, ">Windows.ot2windows"),
+            WindowTitle => {
+                let old = self.windows[index].title_format.clone();
+                self.ask_text(Ask::WindowTitle(window_id), "Window title. It may have variables, like \\(currentTab.currentSession.hostname). Nothing is the tab's title:", &old);
+            }
+            TabTitle => {
+                let tab = &self.windows[index].tabs[self.windows[index].active];
+                let (tab, old) = (tab.id, tab.title.clone());
+                self.ask_text(Ask::TabTitle(tab), "Tab title. It may have variables, like \\(currentSession.jobName). Nothing is the session's title:", &old);
+            }
+            NextTab | TabBefore => {
+                let window = &self.windows[index];
+                let count = window.tabs.len();
+                let mut to = window.active;
+                // Those in collapsed groups aren't seen.
+                for _ in 0..count {
+                    to = (to + if action == NextTab { 1 } else { count - 1 }) % count;
+                    if !window.is_folded(to) {
+                        break;
+                    }
+                }
+                self.show_tab(index, to);
+            }
+            LastTab | LastTabBack => self.switch_tab(index, action == LastTabBack),
+            NextGroup | GroupBefore => self.next_group(index, action == NextGroup),
+            MoveTabLeft | MoveTabRight => self.shift_tab(index, action == MoveTabRight),
+            MoveTabToWindow => {
+                let tab = self.windows[index].tabs[self.windows[index].active].id;
+                self.tab_to_window(tab);
+            }
+            PinTab => {
+                let tab = self.windows[index].tabs[self.windows[index].active].id;
+                self.pin_tab(tab);
+            }
+            GroupTab | SubgroupTab => {
+                let tab = self.windows[index].tabs[self.windows[index].active].id;
+                let title = self.tab_title(index, self.windows[index].active);
+                self.ask_text(Ask::GroupTab(tab, action == SubgroupTab), "Name of the group:", &title);
+            }
+            UngroupTab => {
+                let tab = self.windows[index].tabs[self.windows[index].active].id;
+                self.ungroup_tab(tab);
+            }
+            ShowTab(tab) => self.show_tab(index, tab as usize),
+            NextPane | PaneBefore => {
+                let window = &self.windows[index];
+                let panes = panes_of(&window.tabs[window.active]);
+                let at = panes.iter().position(|it| *it == id).unwrap_or(0);
+                let count = panes.len();
+                self.focus_pane(index, panes[(at + if action == NextPane { 1 } else { count - 1 }) % count]);
+            }
+            PaneLeft | PaneRight | PaneAbove | PaneBelow => {
+                if let Some(to) = self.pane_beside(index, id, action) {
+                    self.focus_pane(index, to);
+                }
+            }
+            NextPeer | PeerBefore => self.next_peer(id, action == NextPeer),
+            DividerLeft | DividerRight | DividerUp | DividerDown => self.move_divider(index, id, action),
+            FloatFront | FloatBack => self.raise_float(id, action == FloatFront),
+            FloatNext => {
+                let window = &mut self.windows[index];
+                let tab = &mut window.tabs[window.active];
+                tab.hides_floats = false;
+                if let Some(next) = tab.floats.first().map(|it| it.id) {
+                    self.raise_float(next, true);
+                    self.focus_pane(index, next);
+                }
+            }
+            FloatDock => self.dock(id),
+            FloatHide => {
+                let window = &mut self.windows[index];
+                let tab = &mut window.tabs[window.active];
+                tab.hides_floats = !tab.hides_floats;
+                let first = tab.root.as_ref().map(|it| it.panes()[0]);
+                let is_float = tab.floats.iter().any(|it| it.id == id);
+                if let (true, true, Some(first)) = (tab.hides_floats, is_float, first) {
+                    self.focus_pane(index, first);
+                }
+                self.arrange(index);
+                self.menus_changed();
+            }
+            FloatUp | FloatDown | FloatLeft | FloatRight => self.nudge_float(index, id, action),
+            LockWidth => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.is_wide_locked = !session.is_wide_locked;
+                }
+                self.menus_changed();
+            }
+            SwapPane => {
+                let window = &self.windows[index];
+                let panes = panes_of(&window.tabs[window.active]);
+                let at = panes.iter().position(|it| *it == id).unwrap_or(0);
+                self.swap_panes(id, panes[(at + 1) % panes.len()]);
+            }
+            Passwords => self.open_passwords(id, ""),
+            LockSize => {
+                let window = &mut self.windows[index];
+                window.has_fixed_size = !window.has_fixed_size;
+                let is_fixed = window.has_fixed_size;
+                self.requests.push(Request::Style(window_id, String::from("fixed"), is_fixed));
+                self.menus_changed();
+            }
+            LockLayout => {
+                self.windows[index].is_locked = !is_locked;
+                self.menus_changed();
+            }
+            NotifyStatus => {
+                self.windows[index].watches_status = !self.windows[index].watches_status;
+                self.menus_changed();
+            }
+            MergeWindows => self.merge_windows(index),
+            EvenPanes => {
+                let window = &mut self.windows[index];
+                let active = window.active;
+                if let Some(root) = &mut window.tabs[active].root {
+                    root.even();
+                }
+                self.arrange(index);
+            }
+            PinHotkey => {
+                self.windows[index].is_pinned = !self.windows[index].is_pinned;
+                self.menus_changed();
+            }
+            FullScreen => self.requests.push(Request::FullScreen(window_id)),
+            Replay => {
+                let now = self.now();
+                self.windows[index].is_stale = true;
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.record(now);
+                    session.replay = match session.replay {
+                        None if !session.frames.is_empty() => Some(session.frames.len() - 1),
+                        _ => None,
+                    };
+                }
+                self.menus_changed();
+            }
+            _ => self.act_in(index, id, action),
+        }
+        self.is_fresh = false;
+        self.redraw(index.min(self.windows.len().saturating_sub(1)));
+    }
+
+    /// What only changes a session itself.
+    fn act_in(&mut self, index: usize, id: u64, action: Action) {
+        use Action::*;
+        let keeps_note = self.config.is_on("find_swapped");
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let page = session.screen.rows as i64 - 1;
+        match action {
+            SelectAll => session.select_all(),
+            SelectOutput => session.select_output(),
+            SelectCommand => session.select_command(),
+            JumpToSelection => {
+                if let Some((from, _)) = session.selected() {
+                    session.reveal(from.0);
+                }
+            }
+            FindNext => session.next_match(keeps_note),
+            FindBefore => session.next_match(!keeps_note),
+            SelectMatches => {
+                let matches = session.search.as_ref().map_or(Vec::new(), |it| it.matches.clone());
+                let mut all: Vec<Selection> = matches.into_iter().map(|(from, to)| Selection::new(crate::session::Grain::Letters, from, to)).collect();
+                session.selection = all.pop();
+                session.also = all;
+            }
+            JumpToMark => {
+                let last = session.screen.notes.iter().filter(|it| matches!(it.1, Note::Mark(_) | Note::Command(_))).map(|it| *it.0).max();
+                if let Some((line, _)) = last.and_then(|it| session.screen.find_tag(it)) {
+                    session.scroll_to(line);
+                }
+            }
+            PromptBefore | PromptAfter => session.jump(action == PromptAfter),
+            FoldSelection => {
+                if let Some((from, to)) = session.selected() {
+                    session.selection = None;
+                    session.screen.fold(from.0, to.0 + (to.1 > 0) as u64);
+                    session.printed += 1;
+                }
+            }
+            FoldAll => {
+                // From the last command on, since every fold moves what is below it.
+                for (_, command) in session.commands().into_iter().rev() {
+                    if let Some((from, to)) = session.output_lines(command) {
+                        if session.command(command).map_or(false, |it| it.status.is_some()) {
+                            session.screen.fold(from, to);
+                        }
+                    }
+                }
+                session.printed += 1;
+            }
+            UnfoldAll => {
+                let folds: Vec<u32> = session.screen.notes.iter().filter(|it| matches!(it.1, Note::Fold(_))).map(|it| *it.0).collect();
+                for id in folds.into_iter().rev() {
+                    session.screen.unfold(id);
+                }
+                session.printed += 1;
+            }
+            ClearBuffer => {
+                session.screen.clear_buffer();
+                (session.view, session.selection, session.lens, session.chosen) = (None, None, None, None);
+                session.also.clear();
+                session.printed += 1;
+            }
+            ClearScrollback => {
+                session.screen.clear_scrollback();
+                (session.view, session.selection) = (None, None);
+                session.printed += 1;
+            }
+            ClearReplay => {
+                session.frames.clear();
+                session.replay = None;
+            }
+            ClearSelection | ClearToMark => {
+                let end = session.screen.cursor_line();
+                let from = if action == ClearSelection {
+                    session.selected().map(|it| it.0.0)
+                } else {
+                    let commands = session.commands();
+                    // The mark of the prompt that is there now isn't the last one.
+                    commands.iter().rev().map(|it| it.0).find(|it| *it < end)
+                };
+                let to = session.commands().iter().map(|it| it.0).find(|it| from.map_or(false, |from| *it > from && *it <= end)).unwrap_or(end);
+                let to = if action == ClearSelection { end } else { to };
+                if let Some(from) = from.filter(|it| *it < to) {
+                    session.selection = None;
+                    session.screen.splice(from, to, Vec::new());
+                    session.printed += 1;
+                }
+            }
+            CursorGuide => session.guide = Some(!session.shows_guide()),
+            Timestamps => session.shows_times = !session.shows_times,
+            ShowNotes => session.shows_notes = !session.shows_notes,
+            ZoomSelection => session.zoom_selection(),
+            Reset => {
+                session.feed(b"\x1bc", 0.0);
+                session.parser.stop();
+                session.send(b"\x0c");
+            }
+            StateReset => {
+                session.screen.show_other(false);
+                session.screen.modes = crate::screen::MODES;
+                session.screen.keyboard = [Vec::new(), Vec::new()];
+            }
+            StateOther => {
+                let on = !session.screen.is_other;
+                session.screen.show_other(on);
+                session.printed += 1;
+            }
+            StateFocus => session.screen.modes.focus = !session.screen.modes.focus,
+            StateMouse => {
+                let modes = &mut session.screen.modes;
+                modes.mouse = if modes.mouse == Mouse::Off { Mouse::Drags } else { Mouse::Off };
+                modes.sgr_mouse = true;
+            }
+            StateBrackets => session.screen.modes.bracketed = !session.screen.modes.bracketed,
+            StateCursor => session.screen.modes.app_cursor = !session.screen.modes.app_cursor,
+            StateKeypad => session.screen.modes.app_keypad = !session.screen.modes.app_keypad,
+            StateLiteral => session.screen.modes.is_literal = !session.screen.modes.is_literal,
+            ScrollUp => session.scroll_by(-1),
+            ScrollDown => session.scroll_by(1),
+            ScrollPageUp => session.scroll_by(-page),
+            ScrollPageDown => session.scroll_by(page),
+            ScrollTop => session.scroll_by(i64::MIN / 2),
+            ScrollEnd => session.scroll_by(i64::MAX / 2),
+            SelectWordAfter => session.move_selection(false, "1 word"),
+            _ => {}
+        }
+        self.menus_changed();
+        self.windows[index].is_stale = true;
+    }
+
+    fn pane_beside(&self, index: usize, id: u64, action: Action) -> Option<u64> {
+        let (dx, dy) = match action {
+            Action::PaneLeft => (-1, 0),
+            Action::PaneRight => (1, 0),
+            Action::PaneAbove => (0, -1),
+            _ => (0, 1),
+        };
+        layout::neighbour(&self.windows[index].all_panes(), id, dx, dy)
+    }
+
+    // ---- Deeds ----
+
+    /// Does something in a session.
+    pub fn run(&mut self, id: u64, deed: &Deed) {
+        let index = self.window_of(id).or(self.front_index()).unwrap_or(0);
+        let with = deed.with.as_str();
+        let folder = self.sessions.get(&id).map_or(home(), folder_of);
+        match deed.what.as_str() {
+            "action" => {
+                if let Some(action) = actions::by_id(with) {
+                    self.act(index, action);
+                } else if let Some(entry) = actions::entries().find(|it| it.label.trim_end_matches('…') == with.trim_end_matches('…')) {
+                    self.act(index, entry.action);
+                }
+            }
+            "tmux_continue" => self.tmux_continue(id, with),
+            "send_text" => {
+                let text = self.fill_with(id, with, &[]);
+                self.send_to(id, &trigger::vim_text(&text));
+            }
+            "send_escape" => self.send_to(id, format!("\x1b{}", with).as_bytes()),
+            "send_hex" => {
+                let bytes: Vec<u8> = with.split_whitespace().filter_map(|it| u8::from_str_radix(it.trim_start_matches("0x"), 16).ok()).collect();
+                self.send_to(id, &bytes);
+            }
+            "snippet" => {
+                let found = self.config.snippets().into_iter().find(|it| it.0 == with).map(|it| it.1);
+                if let Some(snippet) = found {
+                    let text = snippet.text("text");
+                    let text = if snippet.text("escaping") == "none" { text } else { self.fill_with(id, &trigger::fill(&text, &[]), &[]) };
+                    self.paste_text(id, &text, &Plan { is_plain: true, ..Plan::default() });
+                }
+            }
+            "run_action" => {
+                let found = self.config.custom_actions().into_iter().find(|it| it.0 == with).map(|it| it.1);
+                if let Some(own) = found.filter(|it| it.what != "run_action") {
+                    self.run(id, &own);
+                }
+            }
+            "compose" => {
+                self.open_board(Kind::Composer, id);
+                self.set_in_board("composer", id, "text", with);
+            }
+            "copy_text" => {
+                let text = self.fill_with(id, with, &[]);
+                self.copy(0, text);
+            }
+            "copy" => self.copy(0, String::from(with)),
+            "new_window" | "new_tab" | "split_beside" | "split_below" | "new_floating" => {
+                let Some(profile) = Some(with).filter(|it| self.config.has_profile(it)).map(|it| self.config.profile(it)) else {
+                    return;
+                };
+                match deed.what.as_str() {
+                    _ if self.windows.is_empty() => self.new_window_with(&profile, None),
+                    "new_window" => self.new_window_with(&profile, Some(id)),
+                    "new_tab" => self.new_tab(index, Some(id), &profile),
+                    "new_floating" => drop(self.open_float(id, &profile, None)),
+                    kind => self.split_with(index, id, &profile, kind == "split_beside"),
+                }
+            }
+            "set_profile" => self.use_profile(id, with),
+            "preset" => self.change_color(id, "preset", with),
+            "set" => {
+                if let Some((name, value)) = with.split_once('=') {
+                    self.set_own(id, name.trim(), value.trim());
+                }
+            }
+            "toggle" => {
+                if crate::config::is_of_profile(with) {
+                    let is_on = self.sessions.get(&id).map_or(false, |it| it.profile.values.is_on(with));
+                    self.set_own(id, with, if is_on { "no" } else { "yes" });
+                } else {
+                    self.toggle_setting(with);
+                }
+            }
+            "restore" | "restore_tabs" => {
+                let text = std::fs::read_to_string(format!("{}/arrangements/{}", crate::config::folder(), with)).unwrap_or(String::new());
+                self.restore_text(&text, deed.what == "restore_tabs");
+            }
+            "archive" => self.restore_archive(with),
+            "run_command" => {
+                let text = self.fill_with(id, with, &[]);
+                self.run_errand(&text, &folder, Task::Log(text.clone()));
+            }
+            "run_window" | "run_tab" => {
+                let text = self.fill_with(id, with, &[]);
+                self.run_in_window(&text, deed.what == "run_window");
+            }
+            "coprocess" | "silent_coprocess" => self.start_coprocess(id, with, deed.what == "silent_coprocess"),
+            "function" => {
+                if let Err(why) = self.call(About::Session(id), with, Vec::new()) {
+                    self.log_problem(&format!("“{}” failed: {}", with, why));
+                    self.say(id, &why);
+                }
+            }
+            "open_url" => {
+                let text = self.fill_with(id, with, &[]);
+                self.open_address(id, &text);
+            }
+            "move_start" | "move_end" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.move_selection(deed.what == "move_start", with);
+                }
+            }
+            "scroll" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let (count, unit) = with.split_once(' ').unwrap_or((with, "line"));
+                    let count = count.parse::<i64>().unwrap_or(0);
+                    session.scroll_by(match unit.trim_end_matches('s') {
+                        "page" => count * (session.screen.rows as i64 - 1),
+                        "end" => count.signum() * (i64::MAX / 2),
+                        _ => count,
+                    });
+                }
+            }
+            "find_text" => {
+                self.open_find(index, id, None);
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.search_with(with, Case::Smart, true);
+                }
+            }
+            "swap" => {
+                let action = match with {
+                    "left" => Action::PaneLeft,
+                    "right" => Action::PaneRight,
+                    "above" => Action::PaneAbove,
+                    _ => Action::PaneBelow,
+                };
+                if let Some(other) = self.pane_beside(index, id, action) {
+                    self.swap_panes(id, other);
+                }
+            }
+            "sequence" => {
+                for part in with.split(";;").map(|it| it.trim()).filter(|it| !it.is_empty() && !it.starts_with("sequence")) {
+                    self.run(id, &Deed::read(part));
+                }
+            }
+            "workgroup" => {
+                let is_in = self.workgroup_of(id).map_or(false, |it| it == with);
+                if is_in { self.exit_workgroup(id, false) } else { self.enter_workgroup(id, with) }
+            }
+            "unbury" => self.unbury(with.parse().unwrap_or(0)),
+            "show_session" => self.reveal_session(with.parse().unwrap_or(0)),
+            "show_mark" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    if let Some((line, _)) = with.parse::<u32>().ok().and_then(|it| session.screen.find_tag(it)) {
+                        session.scroll_to(line);
+                    }
+                }
+            }
+            "trigger" => {
+                if let Some(armed) = self.sessions.get_mut(&id).and_then(|it| it.triggers.get_mut(with.parse::<usize>().unwrap_or(usize::MAX))) {
+                    armed.trigger.is_on = !armed.trigger.is_on;
+                }
+                self.menus_changed();
+            }
+            "script" => self.start_script(with),
+            "peer_tool" => self.peer_tool(id, with),
+            "remote" => self.allow_remote(id, with),
+            "peer" => self.show_peer_at(id, with.parse::<usize>().unwrap_or(1).max(1) - 1),
+            "tab_color" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.tab_color = crate::parser::parse_color(with);
+                }
+                self.session_changed(id);
+                self.menus_changed();
+            }
+            "style" => self.set_style(index, with),
+            "key_mode" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let stack = &mut session.screen.keyboard[session.screen.is_other as usize];
+                    let flags = stack.last().copied().unwrap_or(0);
+                    match with {
+                        "usual" => {
+                            stack.clear();
+                            session.screen.modes.other_keys = 0;
+                        }
+                        "other1" => session.screen.modes.other_keys = 1,
+                        "other2" => session.screen.modes.other_keys = 2,
+                        "raw" => stack.push(10),
+                        bit => {
+                            let bit = bit.parse::<u32>().unwrap_or(0);
+                            stack.pop();
+                            stack.push(flags ^ bit);
+                        }
+                    }
+                }
+                self.menus_changed();
+            }
+            "level" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.screen.level = with.parse().unwrap_or(400);
+                }
+                self.menus_changed();
+            }
+            "choose" => self.choose_inner(index, id, with),
+            _ => {}
+        }
+        self.is_fresh = false;
+        self.redraw(index);
+    }
+
+    /// Entries that only our own menus and panels have.
+    fn choose_inner(&mut self, index: usize, id: u64, with: &str) {
+        let (what, rest) = with.split_once(':').unwrap_or((with, ""));
+        match what {
+            "settings" => {
+                self.editor.go_to(rest);
+                self.requests.push(Request::ShowSettings);
+                self.requests.push(Request::Settings);
+            }
+            "window" => {
+                let window = rest.parse::<u64>().unwrap_or(0);
+                self.requests.push(Request::Raise(window));
+            }
+            "tab_color" => self.ask_text(Ask::TabColor(id), "Color of the tab, like #ff8800:", ""),
+            "clipboard" => {
+                if rest != "once" {
+                    self.set("clipboard_read", if rest == "always" { "yes" } else { "no" });
+                }
+                if rest != "never" {
+                    self.give_copied(id);
+                }
+            }
+            "status_item" => self.status_item(id, rest),
+            "status" => self.status_menu(id, rest),
+            "signal" => {
+                let (pid, signal) = rest.split_once(' ').unwrap_or((rest, "15"));
+                crate::procs::send_signal(pid.parse().unwrap_or(0), signal.parse().unwrap_or(15));
+            }
+            "tab" => self.tab_menu_chosen(rest),
+            "frame" => self.frame_menu_chosen(index, rest),
+            "group" => self.group_menu_chosen(rest),
+            "find" => self.find_option(index, id, rest),
+            "board" => self.board_menu_chosen(rest),
+            "command" => self.command_menu(id, rest),
+            "notice" => self.close_notice(rest.parse().unwrap_or(0)),
+            "web" => self.web_menu(id, rest),
+            "download" => self.download_remote(id, rest),
+            "smart" => self.run_smart(id, rest),
+            _ => {}
+        }
+    }
+
+    /// Something typed for a session, that goes where typing goes.
+    pub fn send_to(&mut self, id: u64, data: &[u8]) {
+        match self.window_of(id).filter(|index| self.active_id(*index) == Some(id)) {
+            Some(index) => self.type_in(index, data),
+            None => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.send(data);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_setting(&mut self, name: &str) {
+        let is_on = self.config.is_on(name);
+        self.set(name, if is_on { "no" } else { "yes" });
+        self.menus_changed();
+    }
+
+    fn change_speed(&mut self, name: &str, is_faster: bool) {
+        let speed = self.config.values.number(name, 1.0, 1e6);
+        self.set(name, &format!("{:.0}", (if is_faster { speed * 1.5 } else { speed / 1.5 }).max(1.0).min(1e6)));
+    }
+
+    pub fn broadcast(&mut self, index: usize, to: Broadcast) {
+        self.windows[index].broadcast = to;
+        self.windows[index].is_stale = true;
+        self.menus_changed();
+    }
+
+    /// Runs a line in a terminal of its own.
+    pub fn run_in_window(&mut self, line: &str, is_window: bool) {
+        let mut own = std::collections::BTreeMap::new();
+        own.insert(String::from("start"), String::from("command"));
+        own.insert(String::from("command"), String::from(line));
+        own.insert(String::from("after_end"), String::from("keep"));
+        let base = self.config.profiles[self.config.main].clone();
+        self.next_own = own.clone();
+        let profile = self.config.with_own(&base, &own);
+        match self.front_index().filter(|_| !is_window) {
+            Some(index) => {
+                let id = self.active_id(index);
+                self.new_tab(index, id, &profile);
+            }
+            None => {
+                let before = self.front_session();
+                self.new_window_with(&profile, before);
+            }
+        }
+        self.next_own.clear();
+    }
+
+    // ---- Floating panes ----
+
+    /// Opens a pane over the others of a session's tab.
+    pub fn open_float(&mut self, beside: u64, profile: &std::rc::Rc<crate::config::Profile>, place: Option<Float>) -> Option<u64> {
+        let index = self.window_of(beside).filter(|index| !self.windows[*index].is_locked)?;
+        let folder = self.folder_for(profile, Some(beside), "pane");
+        let id = self.start_session(index, &folder, profile);
+        let window = &mut self.windows[index];
+        let tab = window.tabs.iter_mut().find(|tab| panes_of(tab).contains(&beside))?;
+        tab.floats.push(place.map_or(Float { id, x: 0.1, y: 0.1, width: 0.8, height: 0.8 }, |it| Float { id, ..it }));
+        tab.hides_floats = false;
+        tab.active = id;
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.is_floating = true;
+        }
+        self.window_changed(id);
+        Some(id)
+    }
+
+    pub fn raise_float(&mut self, id: u64, to_front: bool) {
+        if let Some(index) = self.window_of(id) {
+            for tab in self.windows[index].tabs.iter_mut() {
+                if let Some(at) = tab.floats.iter().position(|it| it.id == id) {
+                    let float = tab.floats.remove(at);
+                    if to_front { tab.floats.push(float) } else { tab.floats.insert(0, float) }
+                }
+            }
+            self.windows[index].is_stale = true;
+            self.redraw(index);
+        }
+    }
+
+    /// Lifts a pane out of the split ones.
+    pub fn float_pane(&mut self, id: u64) {
+        let Some(index) = self.window_of(id) else {
+            return;
+        };
+        let Some(tab) = self.windows[index].tabs.iter_mut().find(|tab| panes_of(tab).contains(&id)) else {
+            return;
+        };
+        let can = tab.root.as_ref().map_or(false, |it| it.panes().len() > 1 && it.panes().contains(&id));
+        if can {
+            tab.root = tab.root.take().and_then(|it| it.without(id));
+            tab.floats.push(Float { id, x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
+            tab.active = id;
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.is_floating = true;
+            }
+            self.window_changed(id);
+        }
+    }
+
+    /// Puts a floating pane among the split ones.
+    pub fn dock(&mut self, id: u64) {
+        let Some(index) = self.window_of(id) else {
+            return;
+        };
+        let Some(tab) = self.windows[index].tabs.iter_mut().find(|tab| tab.floats.iter().any(|it| it.id == id)) else {
+            return;
+        };
+        tab.floats.retain(|it| it.id != id);
+        let split = tab.root.as_ref().map_or(Vec::new(), |it| it.panes());
+        let beside = tab.order.iter().copied().find(|it| split.contains(it)).or(split.first().copied());
+        match (&mut tab.root, beside) {
+            (Some(root), Some(beside)) => root.split(beside, id, true),
+            (root, _) => *root = Some(Node::Pane(id)),
+        }
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.is_floating = false;
+        }
+        self.window_changed(id);
+    }
+
+    /// `place` is in points, from the tab's top left corner.
+    pub fn place_float(&mut self, id: u64, place: (f32, f32, f32, f32)) {
+        let Some(index) = self.window_of(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let (width, height) = (window.width.max(1.0), (window.height - window.bar_height() as f32 / window.scale).max(1.0));
+        for float in window.tabs.iter_mut().flat_map(|it| it.floats.iter_mut()).filter(|it| it.id == id) {
+            float.width = (place.2 / width).max(0.1).min(1.0);
+            float.height = (place.3 / height).max(0.1).min(1.0);
+            float.x = (place.0 / width).max(0.0).min(1.0 - float.width);
+            float.y = (place.1 / height).max(0.0).min(1.0 - float.height);
+        }
+        self.arrange(index);
+    }
+
+    fn nudge_float(&mut self, index: usize, id: u64, action: Action) {
+        let cell = self.sessions.get(&id).map_or((8, 16), |it| it.screen.cell);
+        let window = &mut self.windows[index];
+        let (dx, dy) = match action {
+            Action::FloatLeft => (-1.0, 0.0),
+            Action::FloatRight => (1.0, 0.0),
+            Action::FloatUp => (0.0, -1.0),
+            _ => (0.0, 1.0),
+        };
+        let (wide, tall) = (cell.0 as f32 / (window.width * window.scale), cell.1 as f32 / (window.height * window.scale));
+        let active = window.active;
+        for float in window.tabs[active].floats.iter_mut().filter(|it| it.id == id) {
+            float.x = (float.x + dx * wide).max(0.0).min(1.0 - float.width);
+            float.y = (float.y + dy * tall).max(0.0).min(1.0 - float.height);
+        }
+        self.arrange(index);
+    }
+
+    /// Makes a pane larger or smaller by a cell.
+    fn move_divider(&mut self, index: usize, id: u64, action: Action) {
+        let cell = self.sessions.get(&id).map_or((8, 16), |it| it.screen.cell);
+        let is_beside = matches!(action, Action::DividerLeft | Action::DividerRight);
+        let sign = if matches!(action, Action::DividerLeft | Action::DividerUp) { -1.0 } else { 1.0 };
+        let window = &mut self.windows[index];
+        let active = window.active;
+        let size = (window.width * window.scale, window.height * window.scale);
+        if let Some(float) = window.tabs[active].floats.iter_mut().find(|it| it.id == id) {
+            if is_beside {
+                float.width = (float.width + sign * cell.0 as f32 / size.0).max(0.1).min(1.0 - float.x);
+            } else {
+                float.height = (float.height + sign * cell.1 as f32 / size.1).max(0.1).min(1.0 - float.y);
+            }
+        } else {
+            // The divider that is nearest to the pane, and first of all one after it.
+            let places = window.places(active);
+            let own = places.panes.iter().find(|it| it.0 == id).map(|it| it.1);
+            let Some(area) = own else {
+                return;
+            };
+            let edge = |it: &layout::Divider| {
+                let (at, end, start) = if is_beside { (it.area.x, area.x + area.width, area.x) } else { (it.area.y, area.y + area.height, area.y) };
+                (at - end).abs().min((at - start).abs() + 100_000)
+            };
+            let Some(divider) = places.dividers.iter().filter(|it| it.is_beside == is_beside).min_by_key(|it| edge(it)).cloned() else {
+                return;
+            };
+            let (at, from, whole) = if is_beside { (divider.area.x as f32, divider.whole.x as f32, divider.whole.width as f32) } else { (divider.area.y as f32, divider.whole.y as f32, divider.whole.height as f32) };
+            let step = sign * if is_beside { cell.0 as f32 } else { cell.1 as f32 };
+            if let Some(root) = &mut window.tabs[active].root {
+                root.set_share(&divider.path, (at + step - from) / whole);
+            }
+        }
+        self.arrange(index);
+        self.tmux_resized(id);
+    }
+
+    // ---- Commands and what is in them ----
+
+    /// The text of a command and its output.
+    pub fn command_text(&self, id: u64, command: u32) -> String {
+        self.sessions.get(&id).and_then(|it| Some((it, it.command_lines(command)?))).map_or(String::new(), |(session, (from, to))| session.text_between(from, to))
+    }
+
+    pub fn restart(&mut self, id: u64) {
+        let Some(mut session) = self.sessions.remove(&id) else {
+            return;
+        };
+        if let Some(mut pty) = session.pty.take() {
+            self.requests.push(Request::Watch(pty.fd, false));
+            self.requests.push(Request::Watch(pty.end, false));
+            pty.close();
+            self.leaving.push(pty.process);
+        }
+        let now = self.now();
+        session.ended = None;
+        session.feed(b"\x1b[!p\x1b[?1049l\r\n", now);
+        let folder = folder_of(&session);
+        self.sessions.insert(id, session);
+        self.start_in(id, &folder);
+        self.session_changed(id);
+    }
+
+    pub fn start_coprocess(&mut self, id: u64, line: &str, is_silent: bool) {
+        let more = self.session_environment(id);
+        let folder = self.sessions.get(&id).map_or(home(), folder_of);
+        let Some(session) = self.sessions.get_mut(&id).filter(|it| it.coprocess.is_none()) else {
+            return;
+        };
+        match crate::pty::Pipe::shell(line, &more, &folder, false) {
+            Some(mut pipe) => {
+                pipe.is_silent = is_silent;
+                self.requests.push(Request::Watch(pipe.output, true));
+                session.coprocess = Some(pipe);
+            }
+            None => self.say(id, "The coprocess can't be started."),
+        }
+        self.session_changed(id);
+        self.menus_changed();
+    }
+
+    pub fn stop_coprocess(&mut self, id: u64) {
+        if let Some(mut pipe) = self.sessions.get_mut(&id).and_then(|it| it.coprocess.take()) {
+            self.requests.push(Request::Watch(pipe.output, false));
+            pipe.close();
+            self.leaving.push(pipe.process);
+        }
+        self.session_changed(id);
+        self.menus_changed();
+    }
+
+    pub fn hold_input(&mut self, id: u64, on: bool) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        match (on, session.held_input.take()) {
+            (true, held) => session.held_input = Some(held.unwrap_or(Vec::new())),
+            (false, Some(held)) => session.send(&held),
+            _ => {}
+        }
+        self.session_changed(id);
+        self.menus_changed();
+    }
+
+    // ---- Annotations ----
+
+    fn annotate(&mut self, id: u64, is_selection: bool) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let range = if is_selection { session.selected() } else { Some(session.word_at((session.screen.cursor_line(), session.screen.cursor.x.min(session.screen.columns - 1)))) };
+        if let Some((from, to)) = range {
+            let length = ((to.0 - from.0) as usize * session.screen.columns + to.1).saturating_sub(from.1).max(1);
+            let tag = session.screen.tag(from.0, from.1, length, Note::Annotation { text: String::new(), is_open: true });
+            session.screen.touch(from.0);
+            session.selection = None;
+            self.open_board(Kind::Annotation(tag), id);
+        }
+    }
+
+    fn show_annotation(&mut self, id: u64, forward: bool) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let top = session.top();
+        let mut lines: Vec<(u64, u32)> = session.screen.notes.iter().filter(|it| matches!(it.1, Note::Annotation { .. })).map(|it| *it.0).filter_map(|it| Some((session.screen.find_tag(it)?.0, it))).collect();
+        lines.sort();
+        let found = if forward { lines.iter().find(|it| it.0 > top) } else { lines.iter().rev().find(|it| it.0 < top) }.or(if forward { lines.first() } else { lines.last() }).copied();
+        if let Some((line, tag)) = found {
+            session.scroll_to(line);
+            if let Some(Note::Annotation { is_open, .. }) = session.screen.notes.get_mut(&tag) {
+                *is_open = true;
+            }
+        }
+    }
+
+    // ---- Selections that become something else ----
+
+    fn replace_selection(&mut self, id: u64, action: Action) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let (Some(text), Some((from, to))) = (session.selected_text(), session.selected()) else {
+            return;
+        };
+        let new = match action {
+            Action::PrettyJson => Json::read(text.trim()).map(|it| it.write_pretty()),
+            Action::Encode64 => Some(crate::image::to_base64(text.trim_end_matches('\n').as_bytes())),
+            Action::Decode64 => String::from_utf8(crate::image::from_base64(text.as_bytes())).ok(),
+            _ => {
+                session.selection = None;
+                let rows = crate::markdown::rows(session, "md", &text);
+                session.screen.splice(from.0, to.0 + 1, rows);
+                session.printed += 1;
+                return;
+            }
+        };
+        match new {
+            Some(new) => {
+                session.selection = None;
+                let rows = session.screen.rows_of(&new, crate::screen::EMPTY);
+                session.screen.splice(from.0, to.0 + 1, rows);
+                session.printed += 1;
+            }
+            None => self.say(id, if action == Action::PrettyJson { "The selection isn't JSON." } else { "The selection isn't base 64." }),
+        }
+    }
+
+    fn copy_styled(&mut self, id: u64, has_controls: bool) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let range = session.selected().map(|(from, to)| (from.0, to.0 + 1)).or(session.chosen.and_then(|it| session.command_lines(it)));
+        let Some((from, to)) = range else {
+            return;
+        };
+        let plain = session.selected_text().filter(|it| !it.is_empty()).unwrap_or(session.text_between(from, to));
+        let (mut html, mut controls) = (String::new(), String::new());
+        for line in from..to {
+            let Some(row) = session.screen.line(line) else {
+                continue;
+            };
+            let mut part = (**row).clone();
+            if let Some((start, end)) = session.selected_in(line).first().copied() {
+                part.cells.truncate(end.min(part.cells.len()));
+                part.cells.drain(..start.min(part.cells.len()));
+            }
+            html.push_str(&crate::session::row_html(&part, &session.parser.colors));
+            controls.push_str(&crate::view::row_controls(&part));
+            if line + 1 < to {
+                html.push('\n');
+                controls.push_str("\r\n");
+            }
+        }
+        if has_controls {
+            self.copy(0, controls + "\x1b[0m");
+            return;
+        }
+        let colors = &session.parser.colors;
+        let family = if session.profile.font.is_empty() { self.font.0.clone() } else { session.profile.font.clone() };
+        let html = format!("<pre style=\"font-family:'{}',monospace;background:#{:06x};color:#{:06x}\">{}</pre>", family.replace('\'', ""), colors.back & 0xffffff, colors.text & 0xffffff, html);
+        self.requests.push(Request::CopyStyled(html, plain));
+    }
+
+    /// Whether a tab is hidden, since its group is collapsed.
+    pub fn quit(&mut self) {
+        let sessions: Vec<u64> = self.windows.iter().flat_map(|it| it.tabs.iter()).flat_map(panes_of).collect();
+        let jobs = self.jobs(&sessions);
+        if self.config.is_on("confirm_quit") && !jobs.is_empty() {
+            if let Some(index) = self.front_index() {
+                self.ask_to_close(index, Closing::App);
+                return;
+            }
+        }
+        self.close_all();
+    }
+
+    pub fn close_all(&mut self) {
+        self.autosave(true);
+        crate::pty::end_keeper(!self.config.is_on("quit_kills_jobs"));
+        let windows: Vec<u64> = self.windows.iter().map(|it| it.id).collect();
+        for id in windows {
+            if let Some(index) = self.window(id) {
+                self.close(index, Closing::Window);
+            }
+        }
+        self.requests.push(Request::Quit);
+    }
+}

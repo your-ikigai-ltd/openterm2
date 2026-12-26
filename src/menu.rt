@@ -1,0 +1,198 @@
+//! The bus: the menus for desktops with a global menu bar, as `com.canonical.dbusmenu`, and notifications.
+
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+
+use crate::actions;
+use crate::dbus::{Bus, Message, Value};
+use crate::menus::MenuItem;
+
+pub const PATH: &str = "/openterm2/menu";
+const INTERFACE: &str = "com.canonical.dbusmenu";
+
+pub struct Menu {
+    pub bus: Option<Bus>,
+    pub name: String,
+    revision: i64,
+    /// The last movement that a program was told about, so that it isn't told twice.
+    pub last_mouse: (u64, usize, usize, u32),
+}
+
+fn text(text: &str) -> Value {
+    Value::text(text)
+}
+
+fn number(number: i64) -> Value {
+    Value::Number('i', number)
+}
+
+fn entry(name: &str, value: Value) -> Value {
+    Value::Entry(Box::new(text(name)), Box::new(Value::Variant(Box::new(value))))
+}
+
+fn dictionary(entries: Vec<Value>) -> Value {
+    Value::Array(String::from("{sv}"), entries)
+}
+
+fn node(id: i64, about: Vec<Value>, children: Vec<Value>) -> Value {
+    let children = children.into_iter().map(|child| Value::Variant(Box::new(child))).collect();
+    Value::Struct(vec![number(id), dictionary(about), Value::Array(String::from("v"), children)])
+}
+
+fn about(item: &MenuItem) -> Vec<Value> {
+    let mut about = vec![entry("label", text(&item.label.replace('_', "__"))), entry("enabled", Value::Bool(item.is_on))];
+    if item.checked == Some(true) {
+        about.push(entry("toggle-type", text("checkmark")));
+        about.push(entry("toggle-state", number(1)));
+    }
+    let keys = actions::dbus_keys(item.keys);
+    if !keys.is_empty() {
+        let keys = Value::Array(String::from("s"), keys.iter().map(|key| text(key)).collect());
+        about.push(entry("shortcut", Value::Array(String::from("as"), vec![keys])));
+    }
+    about
+}
+
+/// Menus and the lines between groups have numbers above all entries.
+const OTHERS: i64 = 1_000_000;
+
+fn branch(items: &[MenuItem], at: &mut usize, depth: usize) -> Vec<Value> {
+    let mut nodes = Vec::new();
+    while let Some(item) = items.get(*at).filter(|it| it.depth >= depth) {
+        let place = OTHERS + *at as i64;
+        *at += 1;
+        if item.label == "-" {
+            nodes.push(node(place, vec![entry("type", text("separator"))], Vec::new()));
+        } else if item.number != 0 || items.get(*at).map_or(true, |next| next.depth <= item.depth) {
+            nodes.push(node(if item.number == 0 { place } else { item.number as i64 }, about(item), Vec::new()));
+        } else {
+            let children = branch(items, at, item.depth + 1);
+            nodes.push(node(place, vec![entry("label", text(&item.label)), entry("children-display", text("submenu"))], children));
+        }
+    }
+    nodes
+}
+
+fn layout(items: &[MenuItem]) -> Value {
+    node(0, vec![entry("children-display", text("submenu"))], branch(items, &mut 0, 0))
+}
+
+/// The part of a layout with this number.
+fn part(of: &Value, id: i64) -> Option<Value> {
+    let fields = of.items();
+    if fields.first()?.as_number() == Some(id) {
+        return Some(of.inner().clone());
+    }
+    fields.get(2)?.items().iter().find_map(|child| part(child, id))
+}
+
+impl Menu {
+    pub fn new() -> Menu {
+        Menu { bus: None, name: String::new(), revision: 1, last_mouse: (0, 0, 0, 0) }
+    }
+
+    pub fn connect(&mut self) -> Option<i32> {
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
+        let user = std::fs::metadata("/proc/self").ok()?.uid();
+        self.bus = Bus::connect(&address, user);
+        self.fd()
+    }
+
+    pub fn fd(&self) -> Option<i32> {
+        self.bus.as_ref().map(|bus| bus.stream().as_raw_fd())
+    }
+
+    pub fn changed(&mut self) {
+        self.revision += 1;
+        if let Some(bus) = &mut self.bus {
+            bus.signal(PATH, INTERFACE, "LayoutUpdated", &[Value::Number('u', self.revision), number(0)]);
+        }
+    }
+
+    pub fn notify(&mut self, title: &str, body: &str) -> u32 {
+        if let Some(bus) = &mut self.bus {
+            let name = "org.freedesktop.Notifications";
+            // The body may have marks in it, and what a program sends is only text.
+            let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let arguments = [
+                text("openTerm2"),
+                Value::Number('u', 0),
+                text("openterm2"),
+                text(title),
+                text(&body),
+                Value::Array(String::from("s"), vec![text("default"), text("Reveal")]),
+                dictionary(vec![entry("desktop-entry", text("openterm2"))]),
+                number(-1),
+            ];
+            return bus.call(name, "/org/freedesktop/Notifications", name, "Notify", &arguments);
+        }
+        0
+    }
+
+    /// Reads what came. Returns our name on the bus when it is new, and adds the numbers of the entries that were chosen, and
+    /// messages that aren't about the menus.
+    pub fn read(&mut self, items: &[MenuItem], chosen: &mut Vec<usize>, others: &mut Vec<Message>) -> Option<String> {
+        let messages = self.bus.as_mut()?.receive();
+        let mut name = None;
+        for message in messages {
+            // The answer to "Hello", which was the first call.
+            if message.kind == 2 && message.answers == 1 && self.name.is_empty() {
+                self.name = String::from(message.body.first().and_then(|it| it.as_text()).unwrap_or(""));
+                name = Some(self.name.clone());
+            }
+            if message.kind == 1 && message.path == PATH {
+                self.answer(&message, items, chosen);
+            } else {
+                others.push(message);
+            }
+        }
+        name
+    }
+
+    fn answer(&mut self, call: &Message, items: &[MenuItem], chosen: &mut Vec<usize>) {
+        let Some(bus) = &mut self.bus else {
+            return;
+        };
+        let first = call.body.first().and_then(|it| it.as_number()).unwrap_or(0);
+        let mut choose = |id: i64, kind: Option<&str>| {
+            if kind == Some("clicked") && id > 0 && id < OTHERS {
+                chosen.push(id as usize);
+            }
+        };
+        match call.member.as_str() {
+            "GetLayout" => match part(&layout(items), first) {
+                Some(part) => bus.reply(call, &[Value::Number('u', self.revision), part]),
+                None => bus.answer(call, false),
+            },
+            "GetGroupProperties" => {
+                let ids: Vec<i64> = call.body.first().map_or(&[][..], |it| it.items()).iter().filter_map(|it| it.as_number()).collect();
+                let all = layout(items);
+                let found = ids.iter().filter_map(|id| {
+                    let part = part(&all, *id)?;
+                    Some(Value::Struct(vec![number(*id), part.items().get(1)?.clone()]))
+                });
+                bus.reply(call, &[Value::Array(String::from("(ia{sv})"), found.collect())]);
+            }
+            "Event" => {
+                choose(first, call.body.get(1).and_then(|it| it.as_text()));
+                bus.answer(call, true);
+            }
+            "EventGroup" => {
+                for event in call.body.first().map_or(&[][..], |it| it.items()).iter() {
+                    let fields = event.items();
+                    if let Some(id) = fields.first().and_then(|it| it.as_number()) {
+                        choose(id, fields.get(1).and_then(|it| it.as_text()));
+                    }
+                }
+                bus.reply(call, &[Value::Array(String::from("i"), Vec::new())]);
+            }
+            "AboutToShow" => bus.reply(call, &[Value::Bool(false)]),
+            "GetAll" => bus.reply(call, &[dictionary(vec![
+                entry("Version", Value::Number('u', 3)),
+                entry("Status", text("normal")),
+                entry("TextDirection", text("ltr")),
+            ])]),
+            _ => bus.answer(call, false),
+        }
+    }
+}

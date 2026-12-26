@@ -1,0 +1,455 @@
+//! Shows files with formats and colours: Markdown as a document, JSON in order, and code with its words in colours.
+
+use std::rc::Rc;
+
+use crate::json::Json;
+use crate::screen::*;
+use crate::session::Session;
+
+/// Text with one look.
+#[derive(Clone, Default)]
+struct Span {
+    text: String,
+    flags: u16,
+    fg: u32,
+    bg: u32,
+    link: String,
+}
+
+fn span(text: &str, flags: u16, fg: u32) -> Span {
+    Span { text: String::from(text), flags, fg, ..Span::default() }
+}
+
+/// Some spans, with what stands before the first line and before the others.
+struct Block {
+    spans: Vec<Span>,
+    first: Vec<Span>,
+    rest: Vec<Span>,
+    /// Keeps its spaces, and is cut and not wrapped between words.
+    is_code: bool,
+}
+
+const GRAY: u32 = INDEXED | 8;
+const RED: u32 = INDEXED | 1;
+const GREEN: u32 = INDEXED | 2;
+const YELLOW: u32 = INDEXED | 3;
+const BLUE: u32 = INDEXED | 4;
+const PURPLE: u32 = INDEXED | 5;
+const CYAN: u32 = INDEXED | 6;
+
+/// Writes a file into a terminal at its cursor.
+pub fn show(session: &mut Session, kind: &str, _is_wide: bool, text: &str) {
+    let rows = rows(session, kind, text);
+    if session.screen.cursor.x > 0 {
+        session.screen.carriage_return();
+        session.screen.line_feed();
+    }
+    for row in rows {
+        session.screen.put_row(row);
+    }
+    session.printed += 1;
+}
+
+/// The file as lines in the width of a terminal.
+pub fn rows(session: &mut Session, kind: &str, text: &str) -> Vec<Rc<Row>> {
+    let kind = kind.rsplit('/').next().unwrap_or(kind).trim_start_matches("x-").to_lowercase();
+    let is_markdown = matches!(kind.as_str(), "md" | "markdown" | "mdown") || kind.is_empty() && text.lines().take(40).any(|it| it.starts_with("# ") || it.starts_with("## "));
+    let blocks = if is_markdown {
+        document(text)
+    } else {
+        let text = if kind == "json" || kind.is_empty() && text.trim_start().starts_with(['{', '[']) { Json::read(text).map_or(String::from(text), |it| it.write_pretty()) } else { String::from(text) };
+        code(&text, &kind)
+    };
+    let columns = session.screen.columns;
+    let mut rows = Vec::new();
+    for block in blocks {
+        lay(&mut session.screen, &block, columns, &mut rows);
+    }
+    rows
+}
+
+/// Breaks a block into rows.
+fn lay(screen: &mut Screen, block: &Block, columns: usize, rows: &mut Vec<Rc<Row>>) {
+    let clock = screen.clock;
+    let mut cells: Vec<Vec<Cell>> = Vec::new();
+    let mut cells_of = |span: &Span| -> Vec<Cell> {
+        let link = if span.link.is_empty() { 0 } else { screen.extra(Extra { address: span.link.clone(), ..Extra::default() }) };
+        let mut own = Vec::new();
+        for letter in span.text.chars() {
+            let letter = if letter == '\t' { ' ' } else { letter };
+            let cell = Cell { letter, flags: span.flags, fg: span.fg, bg: span.bg, link, accent: '\0' };
+            match width_of(letter) {
+                0 => {}
+                2 => {
+                    own.push(Cell { flags: span.flags | WIDE, ..cell });
+                    own.push(Cell { letter: ' ', flags: span.flags | TAIL, ..cell });
+                }
+                _ => own.push(cell),
+            }
+        }
+        own
+    };
+    let first: Vec<Cell> = block.first.iter().flat_map(|it| cells_of(it)).collect();
+    let rest: Vec<Cell> = block.rest.iter().flat_map(|it| cells_of(it)).collect();
+    let all: Vec<Cell> = block.spans.iter().flat_map(|it| cells_of(it)).collect();
+    let mut from = 0;
+    loop {
+        let head = if cells.is_empty() { &first } else { &rest };
+        let room = columns.saturating_sub(head.len()).max(4);
+        let mut to = (from + room).min(all.len());
+        if to < all.len() && !block.is_code {
+            // Between words, if there is a place for that.
+            if let Some(space) = all[from..=to].iter().rposition(|it| it.letter == ' ').filter(|it| *it > 0) {
+                to = from + space;
+            }
+        }
+        if to < all.len() && all[to].flags & TAIL != 0 && to > from + 1 {
+            to -= 1;
+        }
+        let mut line = head.clone();
+        line.extend_from_slice(&all[from..to]);
+        line.truncate(columns);
+        cells.push(line);
+        from = to;
+        while !block.is_code && from < all.len() && all[from].letter == ' ' {
+            from += 1;
+        }
+        if from >= all.len() {
+            break;
+        }
+    }
+    for line in cells {
+        let mut row = Row::new(columns, EMPTY);
+        row.time = clock;
+        row.cells[..line.len()].copy_from_slice(&line);
+        rows.push(Rc::new(row));
+    }
+}
+
+fn plain(spans: Vec<Span>) -> Block {
+    Block { spans, first: Vec::new(), rest: Vec::new(), is_code: false }
+}
+
+fn blank() -> Block {
+    plain(Vec::new())
+}
+
+/// The parts of a line of Markdown: bold, italic, code, links.
+fn inline(text: &str, flags: u16, fg: u32) -> Vec<Span> {
+    let letters: Vec<char> = text.chars().collect();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut own = String::new();
+    let mut at = 0;
+    let find = |from: usize, word: &str| -> Option<usize> {
+        let word: Vec<char> = word.chars().collect();
+        (from..letters.len().saturating_sub(word.len() - 1)).find(|it| letters[*it..*it + word.len()] == word[..])
+    };
+    let take = |from: usize, to: usize| -> String { letters[from..to].iter().collect() };
+    let flush = |own: &mut String, spans: &mut Vec<Span>| {
+        if !own.is_empty() {
+            spans.push(span(&unescape(own), flags, fg));
+            own.clear();
+        }
+    };
+    while at < letters.len() {
+        let rest = &letters[at..];
+        let starts = |word: &str| rest.iter().take(word.chars().count()).copied().eq(word.chars());
+        if letters[at] == '\\' && at + 1 < letters.len() && letters[at + 1].is_ascii_punctuation() {
+            own.push(letters[at + 1]);
+            at += 2;
+            continue;
+        }
+        if letters[at] == '`' {
+            let ticks: String = "`".repeat(rest.iter().take_while(|it| **it == '`').count());
+            if let Some(end) = find(at + ticks.len(), &ticks) {
+                flush(&mut own, &mut spans);
+                spans.push(Span { bg: INDEXED | 236, ..span(take(at + ticks.len(), end).trim(), flags, YELLOW) });
+                at = end + ticks.len();
+                continue;
+            }
+        }
+        let mut has_found = false;
+        for (word, flag) in [("***", BOLD | ITALIC), ("**", BOLD), ("__", BOLD), ("~~", STRIKE), ("*", ITALIC), ("_", ITALIC)] {
+            // Inside of a word, an underscore is only that.
+            let is_word = word.starts_with('_') && at > 0 && letters[at - 1].is_alphanumeric();
+            if starts(word) && !is_word && letters.get(at + word.len()).map_or(false, |it| !it.is_whitespace()) {
+                if let Some(end) = find(at + word.len(), word).filter(|end| *end > at + word.len() && !letters[end - 1].is_whitespace()) {
+                    flush(&mut own, &mut spans);
+                    spans.extend(inline(&take(at + word.len(), end), flags | flag, fg));
+                    at = end + word.len();
+                    has_found = true;
+                    break;
+                }
+            }
+        }
+        if has_found {
+            continue;
+        }
+        let is_image = starts("![");
+        if letters[at] == '[' || is_image {
+            let start = at + if is_image { 2 } else { 1 };
+            if let Some(middle) = find(start, "](") {
+                if let Some(end) = find(middle + 2, ")") {
+                    flush(&mut own, &mut spans);
+                    let address = take(middle + 2, end);
+                    let label = take(start, middle);
+                    let label = if is_image { format!("[Image: {}]", if label.is_empty() { &address } else { &label }) } else { label };
+                    spans.push(Span { link: String::from(address.split(' ').next().unwrap_or("")), ..span(&label, flags | UNDERLINE, BLUE) });
+                    at = end + 1;
+                    continue;
+                }
+            }
+        }
+        if starts("https://") || starts("http://") {
+            let end = rest.iter().position(|it| it.is_whitespace() || "<>)\"".contains(*it)).map_or(letters.len(), |it| at + it);
+            let address = String::from(take(at, end).trim_end_matches(['.', ',', ':', ';']));
+            flush(&mut own, &mut spans);
+            at += address.chars().count();
+            spans.push(Span { link: address.clone(), ..span(&address, flags | UNDERLINE, BLUE) });
+            continue;
+        }
+        own.push(letters[at]);
+        at += 1;
+    }
+    flush(&mut own, &mut spans);
+    spans
+}
+
+fn unescape(text: &str) -> String {
+    if !text.contains('&') {
+        return String::from(text);
+    }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&nbsp;", " ").replace("&mdash;", "—").replace("&ndash;", "–").replace("&hellip;", "…").replace("&copy;", "©").replace("&amp;", "&")
+}
+
+/// Whether a line starts an item of a list: how far it is indented, its sign, and its text.
+fn item(line: &str) -> Option<(usize, String, &str)> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = line.trim_start();
+    if let Some(text) = ["- ", "* ", "+ "].iter().find_map(|it| rest.strip_prefix(it)) {
+        for (box_text, sign) in [("[ ] ", "☐ "), ("[x] ", "☑ "), ("[X] ", "☑ ")] {
+            if let Some(text) = text.strip_prefix(box_text) {
+                return Some((indent, String::from(sign), text));
+            }
+        }
+        return Some((indent, String::from("• "), text));
+    }
+    let digits = rest.bytes().take_while(|it| it.is_ascii_digit()).count();
+    if digits > 0 && digits < 10 {
+        let text = rest[digits..].strip_prefix(". ").or(rest[digits..].strip_prefix(") "))?;
+        return Some((indent, format!("{}. ", &rest[..digits]), text));
+    }
+    None
+}
+
+fn document(text: &str) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut at = 0;
+    let mut paragraph = String::new();
+    let flush = |paragraph: &mut String, blocks: &mut Vec<Block>| {
+        if !paragraph.is_empty() {
+            blocks.push(plain(inline(paragraph.trim(), 0, 0)));
+            blocks.push(blank());
+            paragraph.clear();
+        }
+    };
+    while at < lines.len() {
+        let line = lines[at];
+        let trimmed = line.trim();
+        at += 1;
+        if trimmed.is_empty() {
+            flush(&mut paragraph, &mut blocks);
+            continue;
+        }
+        if let Some(fence) = ["```", "~~~"].iter().find(|it| trimmed.starts_with(**it)) {
+            flush(&mut paragraph, &mut blocks);
+            let kind = trimmed.trim_start_matches(['`', '~']).trim();
+            let mut body = Vec::new();
+            while at < lines.len() && !lines[at].trim().starts_with(fence) {
+                body.push(lines[at]);
+                at += 1;
+            }
+            at += 1;
+            let mut inner = code(&body.join("\n"), kind);
+            for block in inner.iter_mut() {
+                block.first = vec![Span { bg: INDEXED | 236, ..span("  ", 0, 0) }];
+                block.rest = block.first.clone();
+                block.spans.iter_mut().for_each(|it| it.bg = INDEXED | 236);
+            }
+            blocks.extend(inner);
+            blocks.push(blank());
+            continue;
+        }
+        let level = trimmed.bytes().take_while(|it| *it == b'#').count();
+        if (1..=6).contains(&level) && trimmed.as_bytes().get(level) == Some(&b' ') {
+            flush(&mut paragraph, &mut blocks);
+            let title = trimmed[level..].trim().trim_end_matches('#').trim();
+            blocks.push(plain(inline(title, BOLD | if level == 1 { UNDERLINE } else { 0 }, [PURPLE, BLUE, CYAN, GREEN, 0, 0][level - 1])));
+            blocks.push(blank());
+            continue;
+        }
+        if trimmed.len() >= 3 && ["-", "*", "_"].iter().any(|it| trimmed.replace(' ', "").chars().all(|own| it.starts_with(own))) {
+            flush(&mut paragraph, &mut blocks);
+            blocks.push(Block { is_code: true, ..plain(vec![span(&"─".repeat(60), FAINT, 0)]) });
+            blocks.push(blank());
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            flush(&mut paragraph, &mut blocks);
+            let depth = trimmed.chars().take_while(|it| matches!(it, '>' | ' ')).filter(|it| *it == '>').count();
+            let bar = vec![span(&"▌ ".repeat(depth), 0, GRAY)];
+            blocks.push(Block { spans: inline(trimmed.trim_start_matches(['>', ' ']), ITALIC, 0), first: bar.clone(), rest: bar, is_code: false });
+            if lines.get(at).map_or(true, |it| !it.trim().starts_with('>')) {
+                blocks.push(blank());
+            }
+            continue;
+        }
+        if let Some((indent, sign, text)) = item(line) {
+            flush(&mut paragraph, &mut blocks);
+            let mut text = String::from(text);
+            // Lines that go on without a sign belong to the item.
+            while at < lines.len() && !lines[at].trim().is_empty() && item(lines[at]).is_none() && lines[at].starts_with(' ') {
+                text.push(' ');
+                text.push_str(lines[at].trim());
+                at += 1;
+            }
+            let pad = " ".repeat(2 + indent.min(24));
+            let width = sign.chars().count();
+            blocks.push(Block { spans: inline(&text, 0, 0), first: vec![span(&pad, 0, 0), span(&sign, 0, CYAN)], rest: vec![span(&" ".repeat(pad.len() + width), 0, 0)], is_code: false });
+            if lines.get(at).map_or(true, |it| it.trim().is_empty() && lines.get(at + 1).map_or(true, |it| item(it).is_none())) {
+                blocks.push(blank());
+            }
+            continue;
+        }
+        if trimmed.starts_with('|') && lines.get(at).map_or(false, |it| it.contains("---")) {
+            flush(&mut paragraph, &mut blocks);
+            let cells = |line: &str| -> Vec<String> { line.trim().trim_matches('|').split('|').map(|it| String::from(it.trim())).collect() };
+            let mut table = vec![cells(line)];
+            at += 1;
+            while at < lines.len() && lines[at].trim().starts_with('|') {
+                table.push(cells(lines[at]));
+                at += 1;
+            }
+            let count = table.iter().map(|it| it.len()).max().unwrap_or(0);
+            let shown = |text: &str| inline(text, 0, 0).iter().map(|it| it.text.chars().map(width_of).sum::<usize>()).sum::<usize>();
+            let widths: Vec<usize> = (0..count).map(|column| table.iter().filter_map(|it| it.get(column)).map(|it| shown(it)).max().unwrap_or(0)).collect();
+            for (index, row) in table.iter().enumerate() {
+                let mut spans = Vec::new();
+                for (column, width) in widths.iter().enumerate() {
+                    let text = row.get(column).map_or("", |it| it.as_str());
+                    if column > 0 {
+                        spans.push(span(" │ ", FAINT, 0));
+                    }
+                    spans.extend(inline(text, if index == 0 { BOLD } else { 0 }, 0));
+                    spans.push(span(&" ".repeat(width - shown(text)), 0, 0));
+                }
+                blocks.push(Block { is_code: true, ..plain(spans) });
+                if index == 0 {
+                    let line: Vec<String> = widths.iter().map(|it| "─".repeat(*it)).collect();
+                    blocks.push(Block { is_code: true, ..plain(vec![span(&line.join("─┼─"), FAINT, 0)]) });
+                }
+            }
+            blocks.push(blank());
+            continue;
+        }
+        if !paragraph.is_empty() {
+            paragraph.push(' ');
+        }
+        paragraph.push_str(trimmed);
+    }
+    flush(&mut paragraph, &mut blocks);
+    while blocks.last().map_or(false, |it| it.spans.is_empty()) {
+        blocks.pop();
+    }
+    blocks
+}
+
+/// Words that mean something in most languages.
+const WORDS: [&str; 78] = [
+    "abstract", "and", "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "def", "default", "defer", "del", "do", "done", "elif", "else", "end",
+    "enum", "esac", "except", "export", "extends", "extern", "fi", "finally", "fn", "for", "from", "func", "function", "global", "go", "goto", "if", "impl", "implements",
+    "import", "in", "include", "interface", "is", "lambda", "let", "local", "loop", "match", "mod", "module", "mut", "namespace", "new", "not", "or", "package", "pass",
+    "private", "protected", "pub", "public", "raise", "ref", "return", "select", "self", "static", "struct", "super", "switch", "then", "this", "throw", "trait", "try",
+    "type", "use",
+];
+const MORE_WORDS: [&str; 12] = ["using", "var", "void", "where", "while", "with", "yield", "unsafe", "volatile", "union", "typedef", "sizeof"];
+const VALUES: [&str; 12] = ["true", "false", "null", "nil", "None", "True", "False", "undefined", "NULL", "nullptr", "Some", "Ok"];
+
+/// Code with its words, texts, numbers and comments in colours.
+fn code(text: &str, kind: &str) -> Vec<Block> {
+    let has_hash = matches!(kind, "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "rb" | "ruby" | "yaml" | "yml" | "toml" | "ini" | "conf" | "pl" | "r" | "make" | "makefile" | "dockerfile" | "fish");
+    let is_plain = matches!(kind, "txt" | "text" | "plain" | "log" | "csv" | "");
+    let is_diff = matches!(kind, "diff" | "patch");
+    let mut blocks = Vec::new();
+    let mut in_comment = false;
+    for line in text.lines() {
+        let line = line.replace('\t', "    ");
+        if is_plain {
+            blocks.push(Block { is_code: true, ..plain(vec![span(&line, 0, 0)]) });
+            continue;
+        }
+        if is_diff {
+            let fg = if line.starts_with("@@") { CYAN } else if line.starts_with('+') { GREEN } else if line.starts_with('-') { RED } else { 0 };
+            blocks.push(Block { is_code: true, ..plain(vec![span(&line, if line.starts_with("diff ") { BOLD } else { 0 }, fg)]) });
+            continue;
+        }
+        let letters: Vec<char> = line.chars().collect();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut at = 0;
+        let take = |from: usize, to: usize| -> String { letters[from..to].iter().collect() };
+        while at < letters.len() {
+            let starts = |word: &str| letters[at..].iter().take(word.len()).copied().eq(word.chars());
+            let start = at;
+            if in_comment || starts("/*") || starts("<!--") {
+                let close = if starts("<!--") || matches!(kind, "html" | "xml") { "-->" } else { "*/" };
+                let from = if in_comment { at } else { at + 2 };
+                let end = (from..letters.len()).find(|it| letters[*it..].iter().take(close.len()).copied().eq(close.chars()));
+                in_comment = end.is_none();
+                at = end.map_or(letters.len(), |it| it + close.len());
+                spans.push(span(&take(start, at), ITALIC, GRAY));
+                continue;
+            }
+            let is_space_before = at == 0 || letters[at - 1].is_whitespace();
+            if starts("//") && !has_hash && !(at > 0 && letters[at - 1] == ':') || letters[at] == '#' && has_hash && is_space_before || starts("-- ") && matches!(kind, "sql" | "lua" | "hs") {
+                spans.push(span(&take(at, letters.len()), ITALIC, GRAY));
+                break;
+            }
+            let letter = letters[at];
+            if letter == '"' || letter == '`' || letter == '\'' && (kind != "rs" && kind != "rust" && kind != "rt" || letters.get(at + 2) == Some(&'\'') || letters.get(at + 1) == Some(&'\\')) {
+                at += 1;
+                while at < letters.len() && letters[at] != letter {
+                    at += if letters[at] == '\\' { 2 } else { 1 };
+                }
+                at = (at + 1).min(letters.len());
+                // A name before a colon, as in JSON.
+                let is_name = kind == "json" && letters[at..].iter().find(|it| !it.is_whitespace()) == Some(&':');
+                spans.push(span(&take(start, at), 0, if is_name { BLUE } else { GREEN }));
+                continue;
+            }
+            if letter.is_ascii_digit() && (at == 0 || !(letters[at - 1].is_alphanumeric() || letters[at - 1] == '_')) {
+                while at < letters.len() && (letters[at].is_alphanumeric() || letters[at] == '.' || letters[at] == '_') {
+                    at += 1;
+                }
+                spans.push(span(&take(start, at), 0, YELLOW));
+                continue;
+            }
+            if letter.is_alphabetic() || letter == '_' || letter == '$' || letter == '@' {
+                at += 1;
+                while at < letters.len() && (letters[at].is_alphanumeric() || letters[at] == '_' || letters[at] == '-' && matches!(kind, "yaml" | "yml" | "css" | "toml")) {
+                    at += 1;
+                }
+                let word = take(start, at);
+                let is_call = letters.get(at) == Some(&'(');
+                let is_key = matches!(kind, "yaml" | "yml" | "toml" | "ini" | "css") && letters[at..].iter().find(|it| !it.is_whitespace()).map_or(false, |it| *it == ':' || *it == '=');
+                let fg = if WORDS.contains(&word.as_str()) || MORE_WORDS.contains(&word.as_str()) { PURPLE } else if VALUES.contains(&word.as_str()) { YELLOW } else if letter == '$' || letter == '@' { CYAN } else if is_key || is_call { BLUE } else { 0 };
+                spans.push(span(&word, 0, fg));
+                continue;
+            }
+            at += 1;
+            spans.push(span(&take(start, at), 0, 0));
+        }
+        blocks.push(Block { is_code: true, ..plain(spans) });
+    }
+    blocks
+}

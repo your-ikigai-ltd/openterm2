@@ -1,0 +1,461 @@
+//! iTerm2's variables, and the functions that expressions can call. Each is about a session, its tab, its window or the
+//! whole app, and scripts may add their own functions.
+
+use crate::actions::Deed;
+use crate::app::{App, Request, folder_of, panes_of};
+use crate::expr::{self, Context, Missing, Template};
+use crate::json::{Json, map};
+use crate::screen::Mouse;
+use crate::session::Session;
+
+/// What an expression is about.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum About {
+    Session(u64),
+    Tab(u64),
+    Window(u64),
+    App,
+}
+
+pub struct Scope<'a> {
+    pub app: &'a mut App,
+    pub about: About,
+    /// Values only for now, such as `matches` in a trigger.
+    pub extra: Vec<(String, Json)>,
+    /// Whether functions may do something. Titles and badges only show.
+    pub may_act: bool,
+}
+
+fn spell_color(color: u32) -> Json {
+    Json::from(format!("#{:06x}", color & 0xffffff))
+}
+
+impl Session {
+    /// The name of the session: what it was called, what the program calls it, or its profile's.
+    pub fn own_name(&self) -> String {
+        [&self.name, &self.titles.icon].into_iter().find(|it| !it.is_empty()).cloned().unwrap_or(self.profile.name.clone())
+    }
+
+    pub fn status_text(&self) -> String {
+        self.shown_status().map_or(String::new(), |it| it.text)
+    }
+}
+
+impl App {
+    /// Text with variables in it, for a session. What doesn't exist becomes nothing.
+    pub fn fill(&mut self, session: u64, text: &str) -> String {
+        if !text.contains('\\') {
+            return String::from(text);
+        }
+        self.fill_template(About::Session(session), &Template::new(text))
+    }
+
+    pub fn fill_template(&mut self, about: About, template: &Template) -> String {
+        if template.is_plain() {
+            return template.text(&mut Nothing, Missing::Empty);
+        }
+        template.text(&mut Scope { app: self, about, extra: Vec::new(), may_act: false }, Missing::Empty)
+    }
+
+    /// The same with groups of a match as `matches`, and with functions that may do something.
+    pub fn fill_with(&mut self, session: u64, text: &str, matches: &[String]) -> String {
+        let extra = vec![(String::from("matches"), Json::List(matches.iter().map(|it| Json::from(it.as_str())).collect()))];
+        Template::new(text).text(&mut Scope { app: self, about: About::Session(session), extra, may_act: true }, Missing::Empty)
+    }
+
+    /// Calls functions of an expression.
+    pub fn call(&mut self, about: About, expression: &str, extra: Vec<(String, Json)>) -> Result<Json, String> {
+        expr::evaluate(expression, &mut Scope { app: self, about, extra, may_act: true })
+    }
+
+    pub fn variable(&self, about: About, path: &str) -> Option<Json> {
+        let (first, rest) = path.split_once('.').unwrap_or((path, ""));
+        if first == "iterm2" || first == "openterm2" {
+            return self.global_variable(rest);
+        }
+        match about {
+            About::Session(id) => {
+                let window = self.window_of(id);
+                match first {
+                    "session" => self.variable(about, rest),
+                    "tab" => {
+                        let (_, tab) = (window?, self.tab_id_of(id)?);
+                        self.variable(About::Tab(tab), rest)
+                    }
+                    "window" => self.variable(About::Window(self.windows[window?].id), rest),
+                    "user" => self.sessions.get(&id)?.vars.get(rest).cloned(),
+                    "colors" => self.color_variable(id, rest),
+                    _ => self.session_variable(id, path),
+                }
+            }
+            About::Tab(id) => {
+                let (index, at) = self.tab_place(id)?;
+                let tab = &self.windows[index].tabs[at];
+                match first {
+                    "currentSession" | "session" => self.variable(About::Session(tab.active), rest),
+                    "window" => self.variable(About::Window(self.windows[index].id), rest),
+                    "tab" => self.variable(about, rest),
+                    "user" => tab.vars.get(rest).cloned(),
+                    "id" => Some(Json::from(tab.id as usize)),
+                    "title" => Some(Json::from(self.sessions.get(&tab.active).map_or(String::new(), |it| it.shown_title.clone()))),
+                    "titleOverrideFormat" | "titleOverride" => Some(tab.title.as_str()).filter(|it| !it.is_empty()).map(Json::from),
+                    "tmuxWindow" => tab.tmux.map(|it| Json::from(it.1 as usize)),
+                    "tmuxWindowName" | "tmuxWindowTitle" => tab.tmux.and_then(|it| self.tmux_window_name(it.0, it.1)).map(Json::from),
+                    // A session's variables are what people mean by a tab's too.
+                    _ => self.variable(About::Session(tab.active), path),
+                }
+            }
+            About::Window(id) => {
+                let index = self.window(id)?;
+                let window = &self.windows[index];
+                match first {
+                    "currentTab" | "tab" => self.variable(About::Tab(window.tabs.get(window.active)?.id), rest),
+                    "currentSession" | "session" => self.variable(About::Session(self.active_id(index)?), rest),
+                    "window" => self.variable(about, rest),
+                    "user" => window.vars.get(rest).cloned(),
+                    "id" => Some(Json::from(window.id as usize)),
+                    "number" => Some(Json::from(index + 1)),
+                    "title" => Some(Json::from(window.title.as_str())),
+                    "titleOverrideFormat" | "titleOverride" => Some(window.title_format.as_str()).filter(|it| !it.is_empty()).map(Json::from),
+                    "style" => Some(Json::from(window.style.as_str())),
+                    "isHotkeyWindow" => Some(Json::from(window.is_hotkey)),
+                    "frame" => Some(Json::List(vec![0.0.into(), 0.0.into(), (window.width as f64).into(), (window.height as f64).into()])),
+                    _ => None,
+                }
+            }
+            About::App => self.global_variable(path),
+        }
+    }
+
+    fn global_variable(&self, path: &str) -> Option<Json> {
+        let count = |wanted: &[&str]| Json::from(self.sessions.values().filter(|it| wanted.contains(&it.status_text().to_lowercase().as_str())).count());
+        Some(match path {
+            "effectiveTheme" => Json::from(format!("{}{}", if self.palette.is_dark { "dark" } else { "light" }, if self.config.values.get("title_bar") == "minimal" { " minimal" } else { "" })),
+            "localhostName" => Json::from(host_name()),
+            "pid" => Json::from(std::process::id() as usize),
+            "appBundlePath" => Json::from(crate::app::data_folder()),
+            "workingSessionCount" => count(&["working", "background"]),
+            "waitingSessionCount" => count(&["waiting"]),
+            _ => return self.vars.get(path.strip_prefix("user.").unwrap_or(path)).cloned(),
+        })
+    }
+
+    fn color_variable(&self, id: u64, name: &str) -> Option<Json> {
+        let colors = &self.sessions.get(&id)?.parser.colors;
+        const ANSI: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+        if let Some(name) = name.strip_prefix("ansi.") {
+            let plain = name.strip_prefix("bright").map(|it| it.to_lowercase());
+            let index = ANSI.iter().position(|it| *it == plain.as_deref().unwrap_or(name))?;
+            return Some(spell_color(colors.table[index + 8 * plain.is_some() as usize]));
+        }
+        Some(match name {
+            "foreground" => spell_color(colors.text),
+            "background" => spell_color(colors.back),
+            "bold" => spell_color(if colors.bold == 0 { colors.text } else { colors.bold }),
+            "link" => spell_color(if colors.link == 0 { colors.text } else { colors.link }),
+            "match" => spell_color(colors.found),
+            "selectionBackground" => spell_color(colors.selection),
+            "selectionText" => spell_color(if colors.selected_text == 0 { colors.text } else { colors.selected_text }),
+            "cursor" => spell_color(colors.cursor),
+            "cursorText" => spell_color(if colors.cursor_text == 0 { colors.back } else { colors.cursor_text }),
+            "underline" => spell_color(if colors.underline == 0 { colors.text } else { colors.underline }),
+            "indexed" => Json::List(colors.table.iter().map(|it| spell_color(*it)).collect()),
+            _ => return None,
+        })
+    }
+
+    fn session_variable(&self, id: u64, name: &str) -> Option<Json> {
+        let session = self.sessions.get(&id)?;
+        let text = |text: &str| if text.is_empty() { None } else { Some(Json::from(text)) };
+        let own_host = host_name();
+        let modes = &session.screen.modes;
+        let command = |id: Option<u32>| id.and_then(|id| session.command(id)).map(|it| it.text.clone());
+        Some(match name {
+            "id" => Json::from(session.uuid.as_str()),
+            "termid" => Json::from(session.term_id.as_str()),
+            "name" | "autoName" | "autoNameFormat" => Json::from(session.own_name()),
+            "presentationName" | "title" => Json::from(session.shown_title.as_str()),
+            "profileName" => Json::from(session.profile.name.as_str()),
+            "terminalIconName" => return text(&session.titles.icon),
+            "terminalWindowName" => return text(&session.title),
+            "triggerName" => return text(&session.name),
+            "columns" => Json::from(session.screen.columns),
+            "rows" => Json::from(session.screen.rows),
+            "jobName" => return text(&session.job),
+            "deepestJob" => return text(&session.job),
+            "commandLine" => return text(&session.job_line),
+            "jobPid" => Json::from(session.job_id),
+            "foregroundJobAncestors" => Json::from(session.ancestors.join("\n")),
+            "pid" | "effective_root_pid" => return session.pty.as_ref().map(|it| Json::from(it.process)),
+            "processTitle" => return text(&session.job_line),
+            "tty" => return session.pty.as_ref().map(|it| Json::from(crate::procs::terminal(it.process))),
+            "path" => Json::from(folder_of(session)),
+            "hostname" => Json::from(if session.host.is_empty() { own_host.as_str() } else { session.host.as_str() }),
+            "username" => Json::from(if session.user.is_empty() { std::env::var("USER").unwrap_or(String::new()) } else { session.user.clone() }),
+            "isLocalhost" => Json::from(session.host.is_empty()),
+            "homeDirectory" => Json::from(crate::app::home()),
+            "shell" => return text(if session.shell.is_empty() { &session.job } else { &session.shell }),
+            "uname" => Json::from(std::fs::read_to_string("/proc/version").unwrap_or(String::new()).trim()),
+            "sshIntegrationLevel" => Json::from(if session.ssh.is_none() { 0 } else if session.has_integration { 2 } else { 1 }),
+            "lastCommand" => return session.commands().iter().rev().find_map(|it| command(Some(it.1)).filter(|it| !it.is_empty())).map(Json::from),
+            "selection" => return session.selected_text().map(Json::from),
+            "selectionLength" => Json::from(session.selected_text().map_or(0, |it| it.len())),
+            "bellCount" => Json::from(session.bells as usize),
+            "mouseReportingMode" => Json::from(match modes.mouse {
+                Mouse::Off => -1,
+                Mouse::Clicks => 0,
+                Mouse::Drags => 2,
+                Mouse::Everything => 3,
+            }),
+            "applicationKeypad" => Json::from(modes.app_keypad),
+            "showingAlternateScreen" => Json::from(session.screen.is_other),
+            "isFloating" => Json::from(session.is_floating),
+            "isBroadcastSource" => Json::from(self.window_of(id).map_or(false, |index| self.windows[index].broadcast.is_on())),
+            "badge" => return text(&session.badge),
+            "status" => return text(&session.status_text()),
+            "logFilename" => return session.log.as_ref().map(|_| Json::from(session.log_path.as_str())),
+            "creationTimeString" => Json::from(crate::app::spell_date(session.created, "%Y%m%d_%H%M%S")),
+            "autoLogId" => Json::from(session.uuid.get(..8).unwrap_or("0")),
+            "tmuxRole" => return if session.is_gateway { Some(Json::from("gateway")) } else { session.tmux.map(|_| Json::from("client")) },
+            "tmuxWindowPane" => return session.tmux.map(|it| Json::from(it.1 as usize)),
+            "tmuxClientName" => return session.tmux.and_then(|it| self.tmux_name(it.0)).map(Json::from),
+            "tmuxPaneTitle" => return session.tmux.map(|_| Json::from(session.title.as_str())),
+            _ => return None,
+        })
+    }
+
+    /// Changes a variable that users may change.
+    pub fn set_variable(&mut self, about: About, path: &str, value: Json) {
+        let name = String::from(path.strip_prefix("session.").unwrap_or(path).trim_start_matches("user."));
+        let vars = match about {
+            About::Session(id) => self.sessions.get_mut(&id).map(|it| &mut it.vars),
+            About::Tab(id) => self.tab_place(id).map(|(index, at)| &mut self.windows[index].tabs[at].vars),
+            About::Window(id) => self.window(id).map(|index| &mut self.windows[index].vars),
+            About::App => Some(&mut self.vars),
+        };
+        let Some(vars) = vars else {
+            return;
+        };
+        let old = vars.insert(name.clone(), value.clone());
+        if old.as_ref() != Some(&value) {
+            if let About::Session(id) = about {
+                self.variable_changed(id, &format!("user.{}", name), &value);
+                self.refresh_texts(id);
+            }
+            self.is_fresh = false;
+        }
+    }
+
+    /// iTerm2's own functions.
+    fn own_function(&mut self, about: About, name: &str, arguments: &[(String, Json)]) -> Result<Json, String> {
+        let get = |name: &str| arguments.iter().find(|it| it.0 == name).map(|it| it.1.clone());
+        let text = |name: &str| get(name).map_or(String::new(), |it| it.plain());
+        let own = match about {
+            About::Session(id) => id,
+            About::Tab(id) => self.tab_place(id).map_or(0, |(index, at)| self.windows[index].tabs[at].active),
+            About::Window(id) => self.window(id).and_then(|index| self.active_id(index)).unwrap_or(0),
+            About::App => self.front_session().unwrap_or(0),
+        };
+        let session = match text("session_id").as_str() {
+            "" => match text("session").as_str() {
+                "" | "active" => own,
+                named => self.session_by_name(named).ok_or(format!("there is no session “{}”", named))?,
+            },
+            "active" => self.front_session().unwrap_or(own),
+            named => self.session_by_name(named).ok_or(format!("there is no session “{}”", named))?,
+        };
+        let index = self.window_of(session);
+        match name {
+            "count" => Ok(Json::from(get("array").map_or(0, |it| it.items().len()))),
+            "interpolate" => Ok(Json::from(self.fill_template(about, &Template::new(&text("string"))))),
+            "urlEncode" => Ok(Json::from(url_encode(&text("string")))),
+            "with_alpha" => {
+                let alpha = (get("alpha").and_then(|it| it.as_number()).unwrap_or(1.0).max(0.0).min(1.0) * 255.0).round() as u32;
+                Ok(Json::from(format!("{}{:02x}", text("color"), alpha)))
+            }
+            "get_profile_property" => {
+                let value = self.sessions.get(&session).map(|it| if text("key") == "Name" { it.profile.name.clone() } else { it.profile.values.text(&text("key")) });
+                Ok(value.filter(|it| !it.is_empty()).map_or(Json::Null, Json::from))
+            }
+            "alert" => {
+                self.show_alert(&text("title"), &text("subtitle"), get("buttons").map_or(Vec::new(), |it| it.items().iter().map(|it| it.plain()).collect()));
+                let board = self.boards.all.last().map_or(0, |it| it.id);
+                self.ask_for_script(board);
+                Ok(Json::from(1000))
+            }
+            "get_string" => {
+                self.ask_text_for_script(&format!("{} {}", text("title"), text("subtitle")), &text("defaultValue"));
+                Ok(Json::Null)
+            }
+            "focus" => {
+                self.reveal_session(session);
+                Ok(Json::Null)
+            }
+            "paste" => {
+                if let Some(index) = index {
+                    self.requests.push(Request::Paste(self.windows[index].id, 0));
+                }
+                Ok(Json::Null)
+            }
+            "move_tab_to_window" => {
+                let tab = self.tab_id_of(session).ok_or("the session has no tab")?;
+                Ok(self.tab_to_window(tab).map_or(Json::Null, |it| Json::from(it as usize)))
+            }
+            "move_session_beside" | "move_session" => {
+                let to = self.session_by_name(&text("destination")).ok_or("there is no such destination")?;
+                let side = if name == "move_session_beside" {
+                    text("side")
+                } else {
+                    let (is_beside, is_first) = (get("vertical").and_then(|it| it.as_bool()).unwrap_or(true), get("before").and_then(|it| it.as_bool()).unwrap_or(false));
+                    String::from(if is_beside { if is_first { "left" } else { "right" } } else if is_first { "below" } else { "above" })
+                };
+                self.move_session_beside(session, to, &side);
+                Ok(Json::Null)
+            }
+            "move_session_to_new_tab" => Ok(self.session_to_tab(session).map_or(Json::Null, |it| Json::from(it as usize))),
+            "move_session_to_new_window" => Ok(self.session_to_window(session).map_or(Json::Null, |it| Json::from(it as usize))),
+            "create_floating_pane" => {
+                let profile = self.config.profile(&text("profile"));
+                Ok(self.open_float(session, &profile, None).map_or(Json::Null, |id| self.name_of_session(id)))
+            }
+            "dock_floating_pane" => {
+                self.dock(session);
+                Ok(Json::Null)
+            }
+            "raise_floating_pane" => {
+                self.raise_float(session, get("to_front").and_then(|it| it.as_bool()).unwrap_or(true));
+                Ok(Json::Null)
+            }
+            "set_floating_pane_frame" => {
+                let number = |name: &str| get(name).and_then(|it| it.as_number()).unwrap_or(0.0) as f32;
+                self.place_float(session, (number("x"), number("y"), number("width"), number("height")));
+                Ok(Json::Null)
+            }
+            "set_tab_group_name" | "set_tab_group_color" | "set_tab_group_collapsed" | "set_tab_group_parent" => {
+                let id = get("group_id").and_then(|it| it.plain().parse::<u64>().ok()).unwrap_or(0);
+                let value = ["name", "color", "collapsed", "parent_group_id"].iter().find_map(|it| get(it)).unwrap_or(Json::Null);
+                self.change_group(id, name.rsplit('_').next().unwrap_or(""), &value.plain());
+                Ok(value)
+            }
+            "set_status" | "set_session_status" => self.set_status_fields(session, arguments),
+            "get_session_status" => Ok(self.status_json(session)),
+            "get_background_task_count" => Ok(Json::from(self.sessions.get(&session).and_then(|it| it.status.as_ref()).map_or(0, |it| it.tasks as usize))),
+            "add_clipping" => Ok(Json::from(self.add_clipping(session, &text("type"), &text("title"), &text("detail")))),
+            "delete_clipping" => {
+                self.delete_clipping(session, &text("id"));
+                Ok(Json::Null)
+            }
+            "archive_clippings" => {
+                self.archive_clippings(session);
+                Ok(Json::Null)
+            }
+            "tmux_format" => {
+                self.follow_tmux_format(session, &text("format"), text("backing_var").trim_start_matches('&'));
+                Ok(Json::from(""))
+            }
+            "session_id_for_tmux_pane" => {
+                let pane = get("pane").and_then(|it| it.as_number()).unwrap_or(-1.0) as u32;
+                let found = self.sessions.values().find(|it| it.tmux.map_or(false, |it| it.1 == pane)).map(|it| it.uuid.clone());
+                Ok(Json::from(found.unwrap_or(String::new())))
+            }
+            "set_name" => {
+                if let Some(session) = self.sessions.get_mut(&session) {
+                    session.name = text("name");
+                }
+                self.refresh_texts(session);
+                Ok(Json::Null)
+            }
+            "run" => {
+                self.run(session, &Deed::new(&text("what"), &text("with")));
+                Ok(Json::Null)
+            }
+            _ => Err(format!("there is no function “iterm2.{}”", name)),
+        }
+    }
+
+    /// A session by its name for scripts, with or without what stands before the colon.
+    pub fn session_by_name(&self, name: &str) -> Option<u64> {
+        let uuid = name.rsplit(':').next().unwrap_or(name);
+        self.sessions.values().find(|it| it.uuid.eq_ignore_ascii_case(uuid)).map(|it| it.id)
+    }
+
+    pub fn name_of_session(&self, id: u64) -> Json {
+        self.sessions.get(&id).map_or(Json::Null, |it| Json::from(it.uuid.as_str()))
+    }
+
+    pub fn status_json(&self, id: u64) -> Json {
+        let status = self.sessions.get(&id).and_then(|it| it.shown_status()).unwrap_or_default();
+        let or_null = |text: &str| if text.is_empty() { Json::Null } else { Json::from(text) };
+        let color = |color: u32| if color == 0 { Json::Null } else { spell_color(color) };
+        map([
+            ("status", or_null(&status.text)),
+            ("text_color", color(status.color)),
+            ("dot_color", color(status.dot)),
+            ("detail", or_null(&status.detail)),
+            ("background_tasks", Json::from(status.tasks as usize)),
+            ("turn_open", status.is_turn_open.map_or(Json::Null, Json::from)),
+        ])
+    }
+
+    pub fn tab_id_of(&self, session: u64) -> Option<u64> {
+        self.windows.iter().flat_map(|it| it.tabs.iter()).find(|tab| panes_of(tab).contains(&session)).map(|it| it.id)
+    }
+}
+
+/// Functions that only read, and so may be in a title too.
+const HARMLESS: [&str; 7] = ["count", "interpolate", "urlEncode", "with_alpha", "get_profile_property", "get_session_status", "get_background_task_count"];
+
+impl<'a> Context for Scope<'a> {
+    fn variable(&self, path: &str) -> Option<Json> {
+        self.extra.iter().find(|it| it.0 == path).map(|it| it.1.clone()).or_else(|| self.app.variable(self.about, path))
+    }
+
+    fn call(&mut self, name: &str, arguments: &[(String, Json)]) -> Result<Json, String> {
+        match name.strip_prefix("iterm2.").or(name.strip_prefix("openterm2.")) {
+            Some(name) if !self.may_act && !HARMLESS.contains(&name) => Ok(Json::from(format!("[{}]", name))),
+            Some(name) => self.app.own_function(self.about, name, arguments),
+            None => self.app.call_script(self.about, name, arguments),
+        }
+    }
+}
+
+/// For text without variables.
+pub struct Nothing;
+
+impl Context for Nothing {
+    fn variable(&self, _path: &str) -> Option<Json> {
+        None
+    }
+
+    fn call(&mut self, _name: &str, _arguments: &[(String, Json)]) -> Result<Json, String> {
+        Err(String::new())
+    }
+}
+
+pub fn host_name() -> String {
+    String::from(std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or(String::new()).trim())
+}
+
+pub fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~&=?/:@+,;!$'()*".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+pub fn url_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let code = bytes.get(at + 1..at + 3).filter(|_| bytes[at] == b'%').and_then(|it| u8::from_str_radix(std::str::from_utf8(it).ok()?, 16).ok());
+        out.push(code.unwrap_or(bytes[at]));
+        at += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}

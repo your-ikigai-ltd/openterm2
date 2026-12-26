@@ -1,0 +1,177 @@
+#!/bin/sh
+# Prints a tip about openTerm2, another one each time, and nothing once you have seen all of them. In .bashrc or .zshrc it is a
+# tip for each new terminal.
+# Usage: it2tip [-w]
+#   -w  begin again after the last one
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+again=
+case ${1-} in '') ;; -w) again=1 ;; -h|--help) usage 0 ;; *) usage 2 >&2 ;; esac
+place=${XDG_DATA_HOME:-$HOME}/.it2totd
+last=$(cat "$place" 2>/dev/null); case $last in ''|*[!0-9]*) last=0 ;; esac
+
+# A tip is a title and a text, with an empty line after it.
+tips() { cat <<'END'
+Split a pane
+Ctrl+Shift+D puts a new terminal beside this one, and Ctrl+Shift+E below it. Both start in the folder where you are.
+
+Go from pane to pane
+Alt+Shift and an arrow key goes to the pane in that direction. Ctrl+Shift+] and [ take them in turn.
+
+One pane for a while
+Ctrl+Shift+Return makes a pane as large as the tab, and brings the others back when you press it again.
+
+Type into every pane
+Ctrl+Shift+I sends what you type to all panes of the tab, which is handy for a few servers at once. Press it again to stop.
+
+Tabs by their number
+Alt+1 to Alt+9 show the first nine tabs. Settings > Keys > Navigation Shortcuts can make that Ctrl and a number.
+
+A tab of its own window
+Drag a tab out of the bar to give it a window of its own, or into the bar of another window to move it there.
+
+Look back in time
+Ctrl+Shift+B shows what was on the screen before, also if a program has drawn over it. The arrow keys go back and forth, and Esc ends it.
+
+More to look back at
+Settings > General > Magic says how much memory instant replay may use for each terminal.
+
+From prompt to prompt
+Ctrl+Shift+Up and Down go to the previous and the next prompt, past everything that a command has printed.
+
+What did it print?
+Ctrl+Shift+O selects the output of the last command, however long it is. Then copy it, or drag it somewhere.
+
+A tidy screen
+Ctrl+Shift+K clears everything but the prompt, with what has scrolled away.
+
+Red marks
+The mark beside a prompt is red if the command failed. Its right-click menu tells the exit status, and how long it took.
+
+Find it
+Ctrl+Shift+F searches in everything that the terminal has shown. Ctrl+Shift+G and H go to the next and the previous match.
+
+Search with patterns
+The find bar knows regular expressions too: choose them in the menu of its magnifying glass.
+
+Open what you see
+Hold Ctrl and click an address or the name of a file to open it. The pointer turns into a hand where that works.
+
+Select a block
+Hold Alt and drag to select a rectangle, such as one column of a table.
+
+The mouse is taken
+If a program has the mouse, as vim or htop do, hold Shift to select text as usual.
+
+Words as you like them
+A double click selects a word. Settings > General > Selection has the letters that belong to one, so that a whole path can be a word.
+
+Copy without a key
+Settings > General > Selection can copy text as soon as you select it. The middle button pastes the selection in any case.
+
+Every key can be another
+Settings > Keys lists all shortcuts. Click one, and press the keys that you want.
+
+A profile for each job
+A profile has its own colours, font, folder and command. Make one in Settings > Profiles, and open it from the Profiles menu.
+
+Your usual profile
+The profile with the star is the one of new windows. Choose it in Settings > Profiles > Other Actions.
+
+Colours from iTerm2
+Settings > Profiles > Colors reads .itermcolors files, of which there are hundreds, and has a list of well-known ones too.
+
+Light by day, dark by night
+A profile can have separate colours for light and dark mode, and changes between them as your desktop does.
+
+See through it
+Settings > Profiles > Window makes the window transparent, and can leave the colours of programs as they are.
+
+Save your windows
+Window > Save Window Arrangement keeps the open windows, tabs and panes by a name. Settings > General can open them at each start.
+
+A picture in the terminal
+imgcat photo.jpg shows an image right here, also from another computer over SSH.
+
+A folder with pictures
+imgls lists files with a small picture beside each image.
+
+A file from far away
+it2dl FILE sends a file from the computer that you are logged in to, to the one in front of you. it2ul goes the other way.
+
+The clipboard, from anywhere
+make 2>&1 | it2copy puts text on your clipboard, even if make runs on a server.
+
+Markdown as it should be
+it2cat README.md shows headings, tables and code as a document instead of plain text.
+
+Shell integration on a server
+it2ssh HOST is ssh that takes the shell integration along, so marks, folders and downloads work there as well. It installs nothing for others.
+
+Drive the terminal from a script
+it2 split, it2 run "make test" and it2 session list control windows, tabs and panes from the command line. it2 --help has the rest.
+
+What is it doing?
+it2 session set-status --status working puts a note onto the tab. A script can end with --status done, so you see it from another tab.
+
+Tell me when it's done
+A notification comes when a long command ends while you look at something else. Settings > Profiles > Terminal says how long is long.
+
+A badge
+A badge is large text behind the terminal's own, such as the name of the server. Settings > Profiles > General has it.
+
+Variables in a badge
+A badge of \(username)@\(hostname) always tells where you are. \(path) and \(jobName) work too, also in titles.
+
+Your own variables
+Write a function iterm2_print_user_vars in .bashrc that calls iterm2_set_user_var branch "$(git branch --show-current)". Then \(user.branch) is in reach of badges and titles.
+
+Another look for each server
+Settings > Profiles > Advanced changes the profile by itself when you log in to a computer, or become another user. A red ground for root is a good start.
+
+Triggers
+A trigger does something when a line matches a pattern: colour it, send a notification, or answer a question. They are in Settings > Profiles > Advanced.
+
+tmux without its keys
+tmux -CC turns the windows and panes of tmux into real tabs and panes. If the connection breaks, tmux -CC attach brings all of them back.
+
+Commands that you have typed
+The command history knows what you ran on each computer. Session > Open Command History has a list to search.
+
+Folders that you go to often
+Session > Open Recent Directories lists your folders, the ones that you use most first. Choose one to type its path.
+
+A terminal at the press of a key
+A hotkey window slides in over everything else and goes away again. Settings > Keys > Hotkey has it.
+
+Copy without the mouse
+Copy mode moves through the text and selects it with the keys of vi. Look for it in the Edit menu.
+
+Paste with care
+Edit > Paste Special can change text before it is pasted: slowly, line by line, with quotes, or in base64.
+
+A status bar
+Settings > Profiles > Session turns on a bar with the folder, the git branch, the load of the computer or what your own script says.
+
+Scripts in Python
+The Python package that comes with openTerm2 can watch and change everything here. Scripts for iTerm2 mostly run as they are.
+
+Your settings are a text file
+Everything in the settings window is a line in ~/.config/openterm2/config. Notes that you write there stay.
+
+One setting, one time
+openterm2 --set=size=18 starts with another setting, and doesn't save it. Settings > Advanced has all names.
+
+A line across
+divider draws a line as wide as the terminal, for a script with much to say.
+END
+}
+
+tips | awk -v last="$last" -v again="$again" -v place="$place" '
+  BEGIN { RS = ""; FS = "\n" }
+  { title[NR] = $1; text[NR] = $2 }
+  END {
+    now = last + 1
+    if (now > NR) { if (!again) exit; now = 1 }
+    printf "openTerm2 tip %d of %d: \033[1m%s\033[m\n%s\n", now, NR, title[now], text[now]
+    print now > place
+  }'

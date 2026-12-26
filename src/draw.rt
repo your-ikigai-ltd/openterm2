@@ -1,0 +1,822 @@
+//! Draws terminals and the few controls around them, on premultiplied ARGB pixels.
+
+use crate::app::Hit;
+use crate::font::Font;
+use crate::config::Style;
+use crate::glyphs::{self, Glyphs};
+use crate::layout::Area;
+use crate::paint::Picture;
+use crate::parser::Colors;
+use crate::raster;
+use crate::screen::*;
+use crate::shape;
+use crate::theme::{self, Palette};
+
+/// The font of tabs and other controls. The host names it, and it is San Francisco or Inter otherwise.
+pub struct Label {
+    font: Option<Font>,
+}
+
+impl Label {
+    pub fn load(family: &str) -> Label {
+        Label::open(family, ["Regular", "Regular", ""])
+    }
+
+    /// For headings.
+    pub fn load_bold(family: &str) -> Label {
+        let family = if family.is_empty() { String::new() } else { format!("{}:bold", family) };
+        Label::open(&family, ["Semibold", "SemiBold", "-Bold"])
+    }
+
+    fn open(family: &str, weights: [&str; 3]) -> Label {
+        let home = std::env::var("HOME").unwrap_or(String::new());
+        let mut files = Vec::new();
+        if !family.is_empty() {
+            let output = std::process::Command::new("fc-match").args(["-f", "%{file}", family]).output();
+            files.extend(output.ok().and_then(|it| String::from_utf8(it.stdout).ok()));
+        }
+        files.push(format!("{}/.local/share/fonts/apple/Library/Fonts/SF-Pro-Text-{}.otf", home, weights[0]));
+        files.push(format!("/usr/share/fonts/opentype/inter/Inter-{}.otf", weights[1]));
+        files.push(format!("/usr/share/fonts/truetype/dejavu/DejaVuSans{}.ttf", weights[2]));
+        Label { font: files.iter().find_map(|file| Font::parse(std::fs::read(file).ok()?)) }
+    }
+
+    pub fn width(&self, text: &str, size: f32) -> f32 {
+        self.font.as_ref().map_or(0.0, |font| raster::layout(font, text, size, theme::tracking(size)).1)
+    }
+
+    /// `x` and the baseline `y` are in points.
+    pub fn draw(&self, on: &mut Picture, text: &str, size: f32, scale: f32, x: f32, y: f32, color: u32) {
+        if let Some(font) = &self.font {
+            let look = theme::look(color, scale);
+            on.text(font, text, size * scale, theme::tracking(size) * scale, look, x * scale, y * scale, color);
+        }
+    }
+
+    pub fn shorten(&self, text: &str, size: f32, room: f32) -> String {
+        if self.width(text, size) <= room {
+            return String::from(text);
+        }
+        let mut letters: Vec<char> = text.chars().take(200).collect();
+        while letters.pop().is_some() {
+            let short: String = letters.iter().chain(['…'].iter()).collect();
+            if self.width(&short, size) <= room {
+                return short;
+            }
+        }
+        String::new()
+    }
+}
+
+pub fn premultiplied(color: u32, opacity: f32) -> u32 {
+    let alpha = ((color >> 24) as f32 * opacity).round() as u32;
+    let part = |shift: u32| ((color >> shift & 255) * alpha + 127) / 255 << shift;
+    alpha << 24 | part(16) | part(8) | part(0)
+}
+
+/// Mixes two opaque colours.
+pub fn mix(from: u32, to: u32, share: f32) -> u32 {
+    let part = |shift: u32| {
+        let (a, b) = ((from >> shift & 255) as f32, (to >> shift & 255) as f32);
+        ((a + (b - a) * share).round() as u32) << shift
+    };
+    0xff000000 | part(16) | part(8) | part(0)
+}
+
+/// `share` is from 0 to 255. The colour is opaque.
+fn blend(below: u32, color: u32, share: u32) -> u32 {
+    if share == 255 {
+        return color;
+    }
+    // Two channels at a time, with room for the products between them.
+    let keep = 255 - share;
+    let even = (color & 0xff00ff) * share + (below & 0xff00ff) * keep + 0x800080;
+    let odd = (color >> 8 & 0xff00ff) * share + (below >> 8 & 0xff00ff) * keep + 0x800080;
+    let even = (even + (even >> 8 & 0xff00ff)) >> 8 & 0xff00ff;
+    let odd = (odd + (odd >> 8 & 0xff00ff)) & 0xff00ff00;
+    even | odd
+}
+
+/// Writes a colour, whatever was there. The area is cut to the picture.
+pub fn paint(on: &mut Picture, area: Area, color: u32, opacity: f32) {
+    let color = premultiplied(color, opacity);
+    let left = area.x.max(0).min(on.width as i32) as usize;
+    let right = (area.x + area.width).max(0).min(on.width as i32) as usize;
+    if left >= right {
+        return;
+    }
+    for y in area.y.max(0)..(area.y + area.height).min(on.height as i32) {
+        let start = y as usize * on.width;
+        on.pixels[start + left..start + right].fill(color);
+    }
+}
+
+/// Puts a picture over another.
+pub fn put(on: &mut Picture, top: &Picture, x: i32, y: i32) {
+    for row in 0..top.height {
+        let to = row as i32 + y;
+        if to < 0 || to >= on.height as i32 {
+            continue;
+        }
+        for column in 0..top.width {
+            let at = column as i32 + x;
+            let pixel = top.pixels[row * top.width + column];
+            if at < 0 || at >= on.width as i32 || pixel >> 24 == 0 {
+                continue;
+            }
+            let place = to as usize * on.width + at as usize;
+            on.pixels[place] = over(on.pixels[place], pixel);
+        }
+    }
+}
+
+fn over(below: u32, pixel: u32) -> u32 {
+    let keep = 255 - (pixel >> 24);
+    if keep == 0 {
+        return pixel;
+    }
+    let part = |shift: u32| ((pixel >> shift & 255) + ((below >> shift & 255) * keep + 127) / 255).min(255) << shift;
+    part(24) | part(16) | part(8) | part(0)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pointer {
+    Block,
+    /// A block's outline, for a window that isn't in front.
+    Hollow,
+    Under,
+    Bar,
+    /// An arrow above the letter, for copy mode.
+    Arrow,
+}
+
+/// What is drawn over a row besides its letters. A row whose cells and extras are the same needn't be drawn again.
+#[derive(Clone, PartialEq, Default)]
+pub struct Extras {
+    pub selected: Vec<(usize, usize)>,
+    /// Matches of a search, with whether each is the current one.
+    pub found: Vec<(usize, usize, bool)>,
+    pub cursor: Option<(usize, Pointer)>,
+    /// A link under the pointer.
+    pub link: Option<(usize, usize)>,
+    /// Another pane has the keyboard.
+    pub is_dim: bool,
+    /// The cursor's line, if that has a colour of its own.
+    pub is_guide: bool,
+    /// The bell, for those who don't want to hear it.
+    pub is_flash: bool,
+    /// Text with a note about it.
+    pub notes: Vec<(usize, usize)>,
+    /// Edges of the command that was chosen: 1 is above, 2 below, and 4 at the sides. Other lines are duller.
+    pub edges: u8,
+    pub is_outside: bool,
+    /// When the line was changed, at its end.
+    pub time: String,
+    /// Blinking text is dark at the moment.
+    pub hides_blinking: bool,
+    /// How well the cursor is seen, from 0 to 255, while it blinks smoothly.
+    pub cursor_share: u8,
+    /// Everything that gets what is typed may have stripes.
+    pub has_stripes: bool,
+}
+
+pub struct Canvas<'a> {
+    pub on: &'a mut Picture,
+    pub glyphs: &'a mut Glyphs,
+    pub colors: &'a Colors,
+    pub images: &'a [std::rc::Rc<Image>],
+    pub extras: &'a [Extra],
+    pub style: &'a Style,
+    /// What is behind the text instead of a plain colour, and the place of its top left corner.
+    pub under: Option<(&'a Picture, i32, i32)>,
+    pub label: &'a Label,
+}
+
+/// Moves a letter's colour away from its ground's, until their brightness differs enough.
+fn contrasted(color: u32, ground: u32, least: f32) -> u32 {
+    let bright = |color: u32| ((color >> 16 & 255) as f32 * 0.3 + (color >> 8 & 255) as f32 * 0.59 + (color & 255) as f32 * 0.11) / 255.0;
+    let (own, below) = (bright(color), bright(ground));
+    if (own - below).abs() >= least {
+        return color;
+    }
+    // On the side where it already is, if there is room.
+    let is_up = if own >= below { below + least <= 1.0 } else { below - least < 0.0 };
+    if is_up {
+        mix(color, 0xffffffff, ((below + least).min(1.0) - own) / (1.0 - own).max(0.001))
+    } else {
+        mix(color, 0xff000000, (own - (below - least).max(0.0)) / own.max(0.001))
+    }
+}
+
+impl<'a> Canvas<'a> {
+    /// Puts the ground into an area: a colour, or a part of the picture that is behind the text.
+    pub fn ground(&mut self, area: Area, color: Option<u32>) {
+        let Some((under, x, y)) = self.under.filter(|_| color.is_none()) else {
+            return paint(self.on, area, color.unwrap_or(self.colors.back), self.style.opacity);
+        };
+        let left = area.x.max(0).max(x);
+        let right = (area.x + area.width).min(self.on.width as i32).min(x + under.width as i32);
+        if left >= right {
+            return;
+        }
+        for row in area.y.max(0).max(y)..(area.y + area.height).min(self.on.height as i32).min(y + under.height as i32) {
+            let (to, from) = (row as usize * self.on.width, (row - y) as usize * under.width);
+            self.on.pixels[to + left as usize..to + right as usize].copy_from_slice(&under.pixels[from + (left - x) as usize..from + (right - x) as usize]);
+        }
+    }
+
+    pub fn cell_colors(&self, cell: &Cell, index: usize, extras: &Extras) -> (u32, Option<u32>) {
+        let (colors, style) = (self.colors, self.style);
+        let is_bold = cell.flags & BOLD != 0;
+        let is_dull = cell.fg & RGB == 0 && cell.fg & INDEXED != 0 && cell.fg & 255 < 8;
+        let own = if is_bold && style.is_bold_bright && is_dull { cell.fg + 8 } else { cell.fg };
+        let mut fg = colors.of(own, if is_bold && colors.bold != 0 { colors.bold } else { colors.text });
+        let has_link = cell.link != 0 && self.extras.get(cell.link as usize - 1).map_or(false, |it| !it.address.is_empty());
+        if has_link && colors.link != 0 && cell.fg == 0 {
+            fg = colors.link;
+        }
+        let mut bg = if cell.bg == 0 { None } else { Some(colors.of(cell.bg, colors.back)) };
+        if cell.flags & IMAGE != 0 {
+            (fg, bg) = (colors.text, None);
+        }
+        if cell.flags & INVERSE != 0 {
+            (fg, bg) = (bg.unwrap_or(colors.back), Some(fg));
+        }
+        if cell.flags & FAINT != 0 {
+            fg = mix(fg, bg.unwrap_or(colors.back), 1.0 - style.faint);
+        }
+        if style.contrast > 0.0 {
+            fg = contrasted(fg, bg.unwrap_or(colors.back), style.contrast);
+        }
+        if cell.flags & HIDDEN != 0 {
+            fg = bg.unwrap_or(colors.back);
+        }
+        let within = |range: &(usize, usize)| index >= range.0 && index < range.1;
+        if extras.selected.iter().any(within) {
+            bg = Some(colors.selection);
+            if colors.selected_text != 0 {
+                fg = colors.selected_text;
+            }
+        }
+        if let Some(found) = extras.found.iter().find(|it| within(&(it.0, it.1))) {
+            (fg, bg) = (0xff000000, Some(if found.2 { 0xffff9f0a } else { colors.found }));
+        }
+        if let Some((at, Pointer::Block)) = extras.cursor {
+            if at == index || cell.flags & TAIL != 0 && at + 1 == index {
+                let (own_fg, own_bg) = (fg, bg.unwrap_or(colors.back));
+                let (text, back) = if style.is_smart_cursor { (own_bg, own_fg) } else { (if colors.cursor_text == 0 { colors.back } else { colors.cursor_text }, colors.cursor) };
+                (fg, bg) = (text, Some(back));
+                if extras.cursor_share < 255 {
+                    // It comes and goes slowly.
+                    let share = extras.cursor_share as f32 / 255.0;
+                    (fg, bg) = (mix(own_fg, text, share), Some(mix(own_bg, back, share)));
+                }
+            }
+        }
+        (fg, bg)
+    }
+
+    /// Draws a row of a terminal with its top left corner at `x`, `y`.
+    pub fn row(&mut self, x: i32, y: i32, row: &Row, extras: &Extras) {
+        let (wide, tall) = (self.glyphs.wide as i32, self.glyphs.tall as i32);
+        let columns = row.cells.len();
+        let whole = Area { x, y, width: columns as i32 * wide, height: tall };
+        let ground = if extras.is_guide { mix(self.colors.back, self.colors.guide | 0xff000000, (self.colors.guide >> 24) as f32 / 255.0) } else { self.colors.back };
+        self.ground(whole, if extras.is_guide { Some(ground) } else { None });
+        if extras.has_stripes {
+            self.stripes(whole);
+        }
+
+        // Text from right to left has its cells in another order, and some cells aren't drawn one letter at a time.
+        let order = if self.style.is_rtl { shape::order_of(row) } else { None };
+        let shaped = self.shaped(row, order.as_ref(), extras);
+        let place = |index: usize| order.as_ref().and_then(|it| it.visual.get(index)).copied().unwrap_or(index);
+        let is_backwards = |index: usize| order.as_ref().and_then(|it| it.levels.get(index)).map_or(false, |level| level & 1 == 1);
+
+        // Backgrounds come first, since letters may reach into the next cell.
+        let mut start = 0;
+        let mut before: Option<u32> = None;
+        for index in 0..=columns {
+            let at = order.as_ref().and_then(|it| it.logical.get(index)).copied().unwrap_or(index);
+            let bg = if index < columns { self.cell_colors(&row.cells[at], at, extras).1 } else { None };
+            if index == columns || bg != before {
+                if let Some(color) = before {
+                    let area = Area { x: x + start as i32 * wide, y, width: (index - start) as i32 * wide, height: tall };
+                    paint(self.on, area, color, if self.style.keeps_opaque { 1.0 } else { self.style.opacity });
+                }
+                (start, before) = (index, bg);
+            }
+        }
+
+        for (index, cell) in row.cells.iter().enumerate() {
+            let left = x + place(index) as i32 * wide;
+            if cell.flags & IMAGE != 0 {
+                self.image(left, y, cell);
+                continue;
+            }
+            let is_linked = extras.link.map_or(false, |it| index >= it.0 && index < it.1);
+            if cell.letter == ' ' && cell.accent == '\0' && cell.flags & (LINES | STRIKE | OVERLINE) == 0 && !is_linked || cell.flags & TAIL != 0 {
+                continue;
+            }
+            if cell.letter == crate::kitty::PLACEHOLDER {
+                self.piece(left, y, row, index);
+                continue;
+            }
+            if extras.hides_blinking && cell.flags & BLINK != 0 {
+                continue;
+            }
+            let (fg, bg) = self.cell_colors(cell, index, extras);
+            let bright = |color: u32| (color >> 16 & 255) * 3 + (color >> 8 & 255) * 6 + (color & 255);
+            let mut flags = cell.flags & (if self.style.has_bold { BOLD } else { 0 } | if self.style.has_italic { ITALIC } else { 0 });
+            if bright(fg) > bright(bg.unwrap_or(self.colors.back)) {
+                flags |= glyphs::LIGHT;
+            }
+            // An emoji that was made from a narrow sign has one cell, and may use an empty one after it.
+            let is_large = cell.accent != '\0' && !is_backwards(index) && shape::is_large(cell.letter, cell.accent) && row.cells.get(index + 1).map_or(false, |next| next.letter == ' ' && next.flags & TAIL == 0);
+            let is_pair = cell.flags & WIDE != 0;
+            if is_pair || is_large {
+                flags |= glyphs::PAIR;
+            }
+            let glyph = match shaped.as_ref().map_or(0, |it| it[index]) {
+                0 => self.glyphs.glyph(if is_backwards(index) { shape::mirror(cell.letter) } else { cell.letter }, cell.accent, flags),
+                look => self.glyphs.look(look, flags),
+            };
+            self.glyph(&glyph, left, y, fg);
+            let width = if is_pair { 2 * wide } else { wide };
+            let own = if cell.link == 0 { 0 } else { self.extras.get(cell.link as usize - 1).map_or(0, |it| it.line) };
+            let line = if own != 0 { self.colors.of(own, fg) } else if self.colors.underline != 0 { self.colors.underline } else { fg };
+            self.lines(left, y, width, if is_linked { cell.flags | UNDERLINE } else { cell.flags }, (fg, line));
+        }
+        for (from, to) in extras.notes.iter() {
+            let thick = (self.glyphs.scale * 1.5).round().max(1.0) as i32;
+            paint(self.on, Area { x: x + *from as i32 * wide, y: y + tall - thick, width: (to - from) as i32 * wide, height: thick }, 0xffffcc00, 1.0);
+        }
+
+        if let Some((at, pointer)) = extras.cursor {
+            let left = x + place(at) as i32 * wide;
+            let width = if row.cells.get(at).map_or(false, |cell| cell.flags & WIDE != 0) { 2 * wide } else { wide };
+            let thick = (self.glyphs.scale * 1.5).round().max(1.0) as i32;
+            let color = self.colors.cursor;
+            let mut line = |x: i32, y: i32, width: i32, height: i32| paint(self.on, Area { x, y, width, height }, color, 1.0);
+            match pointer {
+                Pointer::Block => {}
+                // The next letter goes before this one, which is on its right if the text goes to the left.
+                Pointer::Bar => line(if is_backwards(at) { left + width - thick } else { left }, y, thick, tall),
+                Pointer::Under => line(left, y + tall - thick, width, thick),
+                Pointer::Arrow => {
+                    let size = (wide / 2).max(3);
+                    for row in 0..size {
+                        line(left + wide / 2 - (size - row), y + row, 2 * (size - row), 1);
+                    }
+                }
+                Pointer::Hollow => {
+                    let thin = (self.glyphs.scale.round() as i32).max(1);
+                    line(left, y, width, thin);
+                    line(left, y + tall - thin, width, thin);
+                    line(left, y, thin, tall);
+                    line(left + width - thin, y, thin, tall);
+                }
+            }
+        }
+        if extras.is_dim {
+            self.veil(whole, if self.style.dims_text_only { ground } else { 0xff000000 }, self.style.dim);
+        }
+        if extras.is_flash {
+            self.veil(whole, self.colors.text, 0.3);
+        }
+        if extras.is_outside {
+            self.veil(whole, self.colors.back, 0.5);
+        }
+        if extras.edges != 0 {
+            let line = (self.glyphs.scale * 1.5).round().max(1.0) as i32;
+            let mut edge = |x: i32, y: i32, width: i32, height: i32| paint(self.on, Area { x, y, width, height }, 0xff3d9bff, 1.0);
+            if extras.edges & 1 != 0 {
+                edge(whole.x - line, whole.y, whole.width + 2 * line, line);
+            }
+            if extras.edges & 2 != 0 {
+                edge(whole.x - line, whole.y + tall - line, whole.width + 2 * line, line);
+            }
+            edge(whole.x - line, whole.y, line, tall);
+            edge(whole.x + whole.width, whole.y, line, tall);
+        }
+        if !extras.time.is_empty() {
+            let scale = self.glyphs.scale;
+            let size = (tall as f32 / scale * 0.62).max(8.0).min(12.0);
+            let width = self.label.width(&extras.time, size) + 12.0;
+            let left = (whole.x + whole.width) as f32 / scale - width;
+            let mut plate = Picture::new((width * scale).ceil() as usize, tall as usize);
+            let back = mix(self.colors.back, self.colors.text, 0.08);
+            plate.fill(0, 0, plate.width as i32, tall, back & 0xffffff | 0xd0000000);
+            self.label.draw(&mut plate, &extras.time, size, scale, 6.0, tall as f32 / scale / 2.0 + size * 0.36, mix(self.colors.back, self.colors.text, 0.7));
+            put(self.on, &plate, (left * scale) as i32, y);
+        }
+    }
+
+    /// Thin red stripes across, for those who get what is typed elsewhere.
+    fn stripes(&mut self, area: Area) {
+        let step = (24.0 * self.glyphs.scale) as i32;
+        let color = premultiplied(0xffff2020, 0.16);
+        for y in area.y.max(0)..(area.y + area.height).min(self.on.height as i32) {
+            for x in area.x.max(0)..(area.x + area.width).min(self.on.width as i32) {
+                if (x + y).rem_euclid(step) < step / 3 {
+                    let at = y as usize * self.on.width + x as usize;
+                    self.on.pixels[at] = over(self.on.pixels[at], color);
+                }
+            }
+        }
+    }
+
+    /// A letter that stands for a piece of an image of kitty's.
+    fn piece(&mut self, x: i32, y: i32, row: &Row, index: usize) {
+        let mut left: Option<crate::kitty::Piece> = None;
+        let first = row.cells[..index].iter().rposition(|it| it.letter != crate::kitty::PLACEHOLDER).map_or(0, |it| it + 1);
+        for cell in row.cells[first..=index].iter() {
+            let color = if cell.fg & RGB != 0 { cell.fg & 0xffffff } else { cell.fg & 255 };
+            let line = if cell.link == 0 { 0 } else { self.extras.get(cell.link as usize - 1).map_or(0, |it| it.line & 0xffffff) };
+            let mut marks = String::new();
+            shape::push_accents(&mut marks, cell.accent);
+            left = Some(crate::kitty::piece(color, line, &marks.chars().collect::<Vec<char>>(), left));
+        }
+        let Some(piece) = left else {
+            return;
+        };
+        let found = self.images.iter().rposition(|it| it.is_virtual && it.names.0 == piece.image && (piece.placement == 0 || it.names.1 == piece.placement));
+        if let Some(at) = found {
+            self.image(x, y, &Cell { fg: at as u32, bg: piece.row << 16 | piece.column, flags: IMAGE, ..EMPTY });
+        }
+    }
+
+    fn veil(&mut self, area: Area, color: u32, share: f32) {
+        let shade = premultiplied(color, share);
+        let right = (area.x + area.width).min(self.on.width as i32);
+        for y in area.y.max(0)..(area.y + area.height).min(self.on.height as i32) {
+            for x in area.x.max(0)..right {
+                let at = y as usize * self.on.width + x as usize;
+                // The ground keeps how much shows through it.
+                let below = self.on.pixels[at];
+                let alpha = below & 0xff000000;
+                self.on.pixels[at] = if alpha == 0xff000000 { over(below, shade) } else { below };
+            }
+        }
+    }
+
+    fn glyph(&mut self, glyph: &glyphs::Glyph, x: i32, y: i32, color: u32) {
+        let (left, top) = (x + glyph.left, y + glyph.top);
+        // Nothing goes outside of the row, since the rows around it aren't drawn again.
+        let first = (y - top).max(-top).max(0);
+        let last = (y + self.glyphs.tall as i32 - top).min(self.on.height as i32 - top).min(glyph.height as i32);
+        let from = (-left).max(0);
+        let to = (self.on.width as i32 - left).min(glyph.width as i32);
+        if from >= to {
+            return;
+        }
+        for row in first..last {
+            let start = (top + row) as usize * self.on.width + (left + from) as usize;
+            let line = &mut self.on.pixels[start..start + (to - from) as usize];
+            let source = row as usize * glyph.width + from as usize;
+            if glyph.pixels.is_empty() {
+                for (pixel, share) in line.iter_mut().zip(glyph.alpha[source..].iter()) {
+                    if *share != 0 {
+                        *pixel = blend(*pixel, color, *share as u32);
+                    }
+                }
+            } else {
+                for (pixel, top) in line.iter_mut().zip(glyph.pixels[source..].iter()) {
+                    *pixel = over(*pixel, *top);
+                }
+            }
+        }
+    }
+
+    /// `colors` are those of the letters, and of lines under them.
+    fn lines(&mut self, x: i32, y: i32, width: i32, flags: u16, colors: (u32, u32)) {
+        if flags & (LINES | STRIKE | OVERLINE) == 0 {
+            return;
+        }
+        let color = colors.1;
+        let scale = self.glyphs.scale;
+        let thick = (scale.round() as i32).max(1);
+        let tall = self.glyphs.tall as i32;
+        let base = self.glyphs.baseline as i32;
+        let under = (base + (scale * 2.0).round() as i32).min(tall - thick);
+        let mut line = |y: i32, x: i32, width: i32| paint(self.on, Area { x, y, width, height: thick }, color, 1.0);
+        if flags & (UNDERLINE | DOUBLE) != 0 {
+            line(y + under, x, width);
+        }
+        if flags & DOUBLE != 0 {
+            line(y + (under - 2 * thick).max(0), x, width);
+        }
+        if flags & DOTTED != 0 {
+            for at in (0..width).step_by(2 * thick as usize) {
+                line(y + under, x + at, thick.min(width - at));
+            }
+        }
+        if flags & CURLY != 0 {
+            let reach = (scale * 1.4).max(1.0);
+            for at in 0..width {
+                let turn = (x + at) as f32 / self.glyphs.wide as f32 * std::f32::consts::TAU;
+                let to = (under as f32 - reach / 2.0 + turn.sin() * reach).round() as i32;
+                line(y + to.min(tall - thick), x + at, 1);
+            }
+        }
+        if flags & STRIKE != 0 {
+            let height = y + base - (self.glyphs.size * 0.28).round() as i32;
+            paint(self.on, Area { x, y: height, width, height: thick }, colors.0, 1.0);
+        }
+        if flags & OVERLINE != 0 {
+            paint(self.on, Area { x, y, width, height: thick }, colors.0, 1.0);
+        }
+    }
+
+    fn image(&mut self, x: i32, y: i32, cell: &Cell) {
+        let Some(image) = self.images.get(cell.fg as usize) else {
+            return;
+        };
+        let (wide, tall) = (self.glyphs.wide, self.glyphs.tall);
+        let (part_x, part_y) = ((cell.bg & 0xffff) as usize * wide, (cell.bg >> 16) as usize * tall);
+        for row in 0..tall {
+            for column in 0..wide {
+                let (to_x, to_y) = (x as usize + column, y as usize + row);
+                // The picture may start inside of its first cell.
+                let (Some(from_x), Some(from_y)) = ((part_x + column).checked_sub(image.x), (part_y + row).checked_sub(image.y)) else {
+                    continue;
+                };
+                if to_x < self.on.width && to_y < self.on.height && from_x < image.width && from_y < image.height {
+                    let at = to_y * self.on.width + to_x;
+                    self.on.pixels[at] = over(self.on.pixels[at], image.pixels.get(from_y * image.width + from_x).copied().unwrap_or(0));
+                }
+            }
+        }
+    }
+
+    /// The triangle beside a prompt: blue, or red if its command failed. Marks of the user are yellow.
+    pub fn mark(&mut self, x: i32, y: i32, status: i32, is_users: bool) {
+        let side = (7.0 * self.glyphs.scale).round();
+        let table = &self.colors.table;
+        let (blue, red, yellow) = if self.style.has_own_marks { (table[4], table[1], table[3]) } else { (0xff3d9bff, 0xffff453a, 0xffffcc00) };
+        let color = if is_users { yellow } else if status > 0 { red } else { blue };
+        let mut picture = Picture::new(side as usize + 1, side as usize + 1);
+        for row in 0..picture.height {
+            let away = (row as f32 + 0.5 - side / 2.0).abs();
+            for column in 0..picture.width {
+                let share = (side * 0.85 * (1.0 - 2.0 * away / side) - column as f32).max(0.0).min(1.0);
+                picture.pixels[row * picture.width + column] = premultiplied(color, share);
+            }
+        }
+        put(self.on, &picture, x, y + (self.glyphs.tall as i32 - side as i32) / 2);
+    }
+}
+
+// ---- Controls ----
+
+#[derive(Clone, Default)]
+pub struct Tab {
+    /// Its place in the window, and its number.
+    pub at: usize,
+    pub id: u64,
+    /// The number of a group, whose name this is then, and how many tabs it hides.
+    pub group: u64,
+    pub count: usize,
+    pub label: String,
+    pub subtitle: String,
+    pub is_active: bool,
+    pub has_news: bool,
+    pub has_bell: bool,
+    pub has_ended: bool,
+    pub is_pinned: bool,
+    /// A name for the key that shows it, or nothing.
+    pub key: String,
+    pub color: Option<u32>,
+    pub group_color: Option<u32>,
+    pub dot: u32,
+    /// How much of 100 is done, or more than that if nobody knows.
+    pub progress: Option<u32>,
+}
+
+pub const TAB_BAR: f32 = 30.0;
+
+/// The bar with the tabs, in points: the room for them in it, and whether it has the terminal's colours.
+pub struct Bar {
+    pub width: f32,
+    pub height: f32,
+    pub from: f32,
+    pub to: f32,
+    pub is_plain: bool,
+    pub opacity: f32,
+}
+
+/// The room for the button at the end of the tab bar.
+pub const PLUS: f32 = 32.0;
+
+/// What is where in the tab bar: from and to, in pixels.
+pub type Places = Vec<(i32, i32, Hit)>;
+
+/// Where the pointer is in the tab bar: a tab by its place in the window, and whether it is on its cross.
+pub type Hovered = Option<(usize, bool)>;
+
+/// The bar with the tabs, and where each thing in it is.
+pub fn tab_bar(label: &Label, palette: &Palette, tabs: &[Tab], hovered: Hovered, bar: &Bar, scale: f32) -> (Picture, Places) {
+    let mut picture = Picture::new((bar.width * scale).round() as usize, (bar.height * scale).round() as usize);
+    let (full, tall) = (picture.width as i32, picture.height as i32);
+    let line = (scale.round() as i32).max(1);
+    let shade = if palette.is_dark { 0x33000000 } else { 0x14000000 };
+    let mut places = Vec::new();
+    paint(&mut picture, Area { x: 0, y: 0, width: full, height: tall }, palette.title_bar | 0xff000000, bar.opacity);
+    // Without tabs it is only a title bar.
+    if !tabs.is_empty() {
+        picture.fill(0, 0, full, tall, shade);
+    }
+    // Names of groups and pinned tabs are as wide as they need, and the others share the rest.
+    let chip = |tab: &Tab| label.width(&label.shorten(&tab.label, 11.5, 140.0), 11.5) + if tab.count > 0 { 40.0 } else { 22.0 };
+    let fixed: f32 = tabs.iter().map(|it| if it.group != 0 { chip(it) } else if it.is_pinned { 40.0 } else { 0.0 }).sum();
+    let count = tabs.iter().filter(|it| it.group == 0 && !it.is_pinned).count();
+    let each = ((bar.to - bar.from - PLUS - fixed) / count.max(1) as f32).max(24.0);
+    let middle = bar.height / 2.0;
+    let mut x = bar.from;
+    if x > 0.0 && !tabs.is_empty() {
+        picture.fill((x * scale).round() as i32 - line, 0, line, tall, palette.line);
+    }
+    for tab in tabs.iter() {
+        let wide = if tab.group != 0 { chip(tab) } else if tab.is_pinned { 40.0 } else { each };
+        let (left, right) = ((x * scale).round() as i32, ((x + wide) * scale).round() as i32);
+        if tab.group != 0 {
+            let color = tab.color.unwrap_or(palette.accent);
+            picture.round((x + 5.0) * scale, 6.0 * scale, (wide - 10.0) * scale, (bar.height - 12.0) * scale, [6.0 * scale; 4], color);
+            let bright = (color >> 16 & 255) * 3 + (color >> 8 & 255) * 6 + (color & 255);
+            let text = if bright > 1500 { 0xff000000 } else { 0xffffffff };
+            let name = label.shorten(&tab.label, 11.5, 140.0);
+            label.draw(&mut picture, &name, 11.5, scale, x + 11.0, middle + 4.0, text);
+            if tab.count > 0 {
+                label.draw(&mut picture, &tab.count.to_string(), 11.0, scale, x + wide - 24.0, middle + 4.0, text);
+            }
+            places.push((left, right, Hit::Group(tab.group)));
+            x += wide;
+            continue;
+        }
+        let own = hovered.filter(|it| it.0 == tab.at);
+        if tab.is_active {
+            paint(&mut picture, Area { x: left, y: 0, width: right - left, height: tall }, palette.title_bar | 0xff000000, bar.opacity);
+        } else if own.is_some() {
+            picture.fill(left, 0, right - left, tall, palette.line);
+        }
+        if let Some(color) = tab.color {
+            picture.fill(left, 0, right - left, tall, color & 0xffffff | if tab.is_active { 0x66000000 } else { 0x40000000 });
+        }
+        if tab.is_active && !bar.is_plain {
+            picture.fill(left, 0, right - left, 2 * line, tab.color.unwrap_or(palette.accent));
+        }
+        if let Some(color) = tab.group_color {
+            picture.fill(left, tall - 3 * line, right - left, 2 * line, color);
+        }
+        picture.fill(right - line, 0, line, tall, palette.line);
+        if let Some(share) = tab.progress {
+            let done = if share > 100 { right - left } else { (right - left) * share as i32 / 100 };
+            picture.fill(left, tall - 3 * line, done, 2 * line, if share > 100 { palette.accent & 0xffffff | 0x80000000 } else { palette.accent });
+        }
+        places.push((left, right, Hit::Tab(tab.id)));
+        let color = if tab.is_active { palette.text } else { palette.faint_text };
+        if own.is_some() && !tab.is_pinned {
+            if own.map_or(false, |it| it.1) {
+                let (size, radius) = (16.0 * scale, 4.0 * scale);
+                picture.round((x + 7.0) * scale, (middle - 8.0) * scale, size, size, [radius; 4], palette.control_line);
+            }
+            let (arm, cx, cy) = (3.5, x + 15.0, middle);
+            for way in [-1.0, 1.0] {
+                let (from, to) = ((cx - arm, cy - arm * way), (cx + arm, cy + arm * way));
+                picture.stroke((from.0 * scale, from.1 * scale), (to.0 * scale, to.1 * scale), 1.3 * scale, color);
+            }
+            places.push((left, left + (26.0 * scale) as i32, Hit::TabClose(tab.id)));
+        } else if tab.dot != 0 || tab.has_news {
+            let size = if tab.dot != 0 { 7.0 } else { 6.0 } * scale;
+            let at = if tab.is_pinned { x + 5.0 } else { x + 12.0 };
+            picture.round(at * scale, middle * scale - size / 2.0, size, size, [size / 2.0; 4], if tab.dot != 0 { tab.dot } else { palette.accent });
+        }
+        let mark = if tab.has_ended { "⊘ " } else if tab.has_bell { "🔔 " } else { "" };
+        if tab.is_pinned {
+            let first: String = tab.label.trim_start_matches(['~', '/']).chars().take(2).collect();
+            label.draw(&mut picture, &first, 12.0, scale, x + (wide - label.width(&first, 12.0)) / 2.0, middle + 4.3, color);
+            x += wide;
+            continue;
+        }
+        let text = label.shorten(&format!("{}{}", mark, tab.label), 12.0, wide - 64.0);
+        let place = x + (wide - label.width(&text, 12.0)) / 2.0;
+        // A subtitle makes both lines smaller.
+        let has_two = !tab.subtitle.is_empty();
+        label.draw(&mut picture, &text, if has_two { 11.0 } else { 12.0 }, scale, place, middle + if has_two { -1.0 } else { 4.3 }, color);
+        if has_two {
+            let text = label.shorten(&tab.subtitle, 9.0, wide - 64.0);
+            label.draw(&mut picture, &text, 9.0, scale, x + (wide - label.width(&text, 9.0)) / 2.0, middle + 10.0, palette.faint_text);
+        }
+        if wide > 110.0 && !tab.key.is_empty() {
+            let place = x + wide - 10.0 - label.width(&tab.key, 11.0);
+            label.draw(&mut picture, &tab.key, 11.0, scale, place, middle + 4.0, palette.faint_text);
+        }
+        x += wide;
+    }
+    let (cx, cy, arm) = ((bar.to - PLUS / 2.0) * scale, middle * scale, 5.0 * scale);
+    picture.stroke((cx - arm, cy), (cx + arm, cy), 1.4 * scale, palette.faint_text);
+    picture.stroke((cx, cy - arm), (cx, cy + arm), 1.4 * scale, palette.faint_text);
+    if !bar.is_plain {
+        picture.fill(0, tall - line, full, line, palette.line);
+    }
+    places.push((((bar.to - PLUS) * scale) as i32, (bar.to * scale) as i32, Hit::NewTab));
+    (picture, places)
+}
+
+pub fn panel(palette: &Palette, width: f32, height: f32, scale: f32) -> Picture {
+    let mut picture = Picture::new((width * scale).round() as usize, (height * scale).round() as usize);
+    let (wide, tall, radius) = (picture.width as f32, picture.height as f32, 9.0 * scale);
+    picture.round(0.0, 0.0, wide, tall, [radius; 4], palette.menu | 0xff000000);
+    picture.round_line(0.0, 0.0, wide, tall, [radius; 4], scale.max(1.0), palette.control_line);
+    picture
+}
+
+pub const FIND: (f32, f32) = (320.0, 34.0);
+
+/// The search field: a text, how many matches there are, two arrows and a cross.
+pub fn find_bar(label: &Label, palette: &Palette, query: &str, current: usize, count: usize, scale: f32) -> Picture {
+    let mut picture = panel(palette, FIND.0, FIND.1, scale);
+    let middle = FIND.1 / 2.0;
+    let status = if query.is_empty() {
+        String::new()
+    } else if count == 0 {
+        String::from("none")
+    } else {
+        format!("{} of {}", current + 1, count)
+    };
+    let edge = FIND.0 - 86.0 - label.width(&status, 11.0);
+    // The end of a long query matters more than its start.
+    let mut shown: Vec<char> = query.chars().collect();
+    let mut text: String = shown.iter().collect();
+    while label.width(&text, 13.0) > edge - 26.0 && !shown.is_empty() {
+        shown.remove(0);
+        text = shown.iter().collect();
+    }
+    if query.is_empty() {
+        label.draw(&mut picture, "Find", 13.0, scale, 15.0, middle + 4.6, palette.faint_text);
+    }
+    label.draw(&mut picture, &text, 13.0, scale, 14.0, middle + 4.6, palette.text);
+    let end = (14.0 + label.width(&text, 13.0) + 1.0) * scale;
+    picture.fill(end as i32, ((middle - 8.0) * scale) as i32, (1.5 * scale) as i32, (16.0 * scale) as i32, palette.accent);
+    label.draw(&mut picture, &status, 11.0, scale, edge, middle + 4.0, palette.faint_text);
+    let mut stroke = |from: (f32, f32), to: (f32, f32)| {
+        let place = |at: (f32, f32)| (at.0 * scale, (middle + at.1) * scale);
+        picture.stroke(place(from), place(to), 1.4 * scale, palette.text);
+    };
+    for (x, way) in [(FIND.0 - 64.0, 1.0), (FIND.0 - 40.0, -1.0)] {
+        stroke((x - 4.0, 2.0 * way), (x, -2.0 * way));
+        stroke((x, -2.0 * way), (x + 4.0, 2.0 * way));
+    }
+    let x = FIND.0 - 16.0;
+    stroke((x - 3.5, -3.5), (x + 3.5, 3.5));
+    stroke((x - 3.5, 3.5), (x + 3.5, -3.5));
+    picture
+}
+
+pub const REPLAY: f32 = 40.0;
+
+/// The line of time for instant replay. `at` is from 0, the start, to 1, now.
+pub fn replay_bar(label: &Label, palette: &Palette, at: f32, ago: &str, width: f32, scale: f32) -> Picture {
+    let mut picture = panel(palette, width, REPLAY, scale);
+    let middle = REPLAY / 2.0;
+    label.draw(&mut picture, "Instant Replay", 12.0, scale, 14.0, middle + 4.3, palette.text);
+    let place = width - 14.0 - label.width(ago, 12.0);
+    label.draw(&mut picture, ago, 12.0, scale, place, middle + 4.3, palette.faint_text);
+    let (from, to) = replay_track(width);
+    let line = |picture: &mut Picture, end: f32, color: u32| {
+        picture.stroke((from * scale, middle * scale), (end * scale, middle * scale), 4.0 * scale, color);
+    };
+    line(&mut picture, to, palette.control_line);
+    let knob = from + (to - from) * at;
+    line(&mut picture, knob, palette.accent);
+    let size = 14.0 * scale;
+    picture.round(knob * scale - size / 2.0, middle * scale - size / 2.0, size, size, [size / 2.0; 4], 0xffffffff);
+    picture.round_line(knob * scale - size / 2.0, middle * scale - size / 2.0, size, size, [size / 2.0; 4], scale, 0x40000000);
+    picture
+}
+
+/// Where that line starts and ends, in points.
+pub fn replay_track(width: f32) -> (f32, f32) {
+    // The time is at its right, as in "12:34:56 · 12 min 30 s ago".
+    (116.0, (width - 190.0).max(130.0))
+}
+
+pub const QUESTION: (f32, f32) = (380.0, 116.0);
+/// The two buttons of a question, in points: their left edges, their top, and their size.
+pub const BUTTONS: (f32, f32, f32, (f32, f32)) = (176.0, 274.0, 74.0, (90.0, 28.0));
+
+pub fn question(label: &Label, palette: &Palette, title: &str, about: &str, scale: f32) -> Picture {
+    let mut picture = panel(palette, QUESTION.0, QUESTION.1, scale);
+    label.draw(&mut picture, &label.shorten(title, 14.0, QUESTION.0 - 36.0), 14.0, scale, 18.0, 30.0, palette.text);
+    label.draw(&mut picture, &label.shorten(about, 12.0, QUESTION.0 - 36.0), 12.0, scale, 18.0, 52.0, palette.faint_text);
+    let (cancel, close, top, (wide, tall)) = BUTTONS;
+    for (x, text, is_main) in [(cancel, "Cancel", false), (close, "Close", true)] {
+        let color = if is_main { palette.accent } else { palette.control };
+        let radius = 7.0 * scale;
+        picture.round(x * scale, top * scale, wide * scale, tall * scale, [radius; 4], color);
+        picture.round_line(x * scale, top * scale, wide * scale, tall * scale, [radius; 4], scale, palette.control_line);
+        let color = if is_main { 0xffffffff } else { palette.text };
+        label.draw(&mut picture, text, 13.0, scale, x + (wide - label.width(text, 13.0)) / 2.0, top + 18.6, color);
+    }
+    picture
+}

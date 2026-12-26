@@ -1,0 +1,634 @@
+//! Files and addresses: opening what was clicked on, downloads and uploads, and links that openTerm2 itself understands.
+
+use crate::actions::{self, Deed};
+use crate::app::{App, Request, folder_of, home, spell_date};
+use crate::boards::{Ask, Board, Kind};
+use crate::config;
+use crate::errands::Task;
+use crate::menus::{MenuItem, line};
+use crate::paste::shell_word;
+use crate::screen::Note;
+use crate::session::{Place, clock};
+use crate::trigger;
+use crate::ui::{Page, Row};
+use crate::vars::{url_decode, url_encode};
+
+/// A name of a file, with the line and the column that stand after it.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Target {
+    pub path: String,
+    pub line: String,
+    pub column: String,
+}
+
+/// Looks for a file that a text names, from a folder: "src/main.c:12:3", "'a b.txt'", "~/x", "a/src/x.c" of a diff.
+pub fn find_file(text: &str, folder: &str) -> Option<Target> {
+    let clean = text.trim().trim_matches(|it| "\"'`()[]{}<>,;".contains(it));
+    if clean.is_empty() || clean.len() > 4096 {
+        return None;
+    }
+    let full = |name: &str| {
+        let name = config::full_path(name);
+        if name.starts_with('/') { name } else { format!("{}/{}", folder, name) }
+    };
+    let is_there = |name: &str| !name.is_empty() && std::path::Path::new(&full(name)).exists();
+    let unescaped = clean.replace("\\ ", " ");
+    let mut names = vec![(String::from(clean), String::new(), String::new()), (unescaped.clone(), String::new(), String::new())];
+    // "x.c:12:3", "x.c:12", "x.c(12)" and "x.c, line 12"
+    let parts: Vec<&str> = unescaped.split(':').collect();
+    let is_number = |it: &&str| !it.is_empty() && it.chars().all(|it| it.is_ascii_digit());
+    if parts.len() > 1 && parts.get(1).map_or(false, |it| is_number(it)) {
+        names.push((String::from(parts[0]), String::from(parts[1]), String::from(parts.get(2).filter(|it| is_number(it)).copied().unwrap_or(""))));
+    }
+    if let Some((name, rest)) = unescaped.split_once('(') {
+        let line: String = rest.chars().take_while(|it| it.is_ascii_digit()).collect();
+        names.push((String::from(name), line, String::new()));
+    }
+    names.push((String::from(clean.trim_end_matches(['.', ':'])), String::new(), String::new()));
+    for (name, line, column) in names {
+        // git shows files as a/… and b/…
+        let bare = name.strip_prefix("a/").or(name.strip_prefix("b/")).map(String::from);
+        for name in [Some(name), bare].into_iter().flatten() {
+            if is_there(&name) {
+                let path = std::fs::canonicalize(full(&name)).ok().and_then(|it| it.to_str().map(String::from)).unwrap_or(full(&name));
+                return Some(Target { path, line, column });
+            }
+        }
+    }
+    None
+}
+
+/// Kinds of links that open something, and don't run it.
+fn is_safe(address: &str) -> bool {
+    ["http://", "https://", "file://", "mailto:", "ftp://", "ssh://", "iterm2:", "openterm2:", "news:", "magnet:"].iter().any(|it| address.starts_with(it))
+}
+
+impl App {
+    // ---- Opening ----
+
+    /// Opens an address, or a file that a text names.
+    pub fn open_target(&mut self, id: u64, text: &str, place: Option<Place>) {
+        if text.contains("://") && is_safe(text) || text.starts_with("mailto:") || text.starts_with("iterm2:") {
+            return self.open_address(id, text);
+        }
+        let Some((folder, is_remote, profile)) = self.sessions.get(&id).map(|it| {
+            // The folder where that line was printed may be another one by now.
+            let own = place.and_then(|at| it.command_at(at.0)).and_then(|at| it.command(at.1)).map(|it| it.folder.clone()).filter(|it| !it.is_empty());
+            (own.unwrap_or(folder_of(it)), it.is_remote(), it.profile.clone())
+        }) else {
+            return;
+        };
+        let (kind, with) = (profile.values.text("semantic"), profile.values.text("semantic_with"));
+        let target = if is_remote { None } else { find_file(text, &folder) };
+        if target.is_none() && kind != "always" {
+            if text.starts_with("www.") {
+                self.requests.push(Request::Url(format!("https://{}", text)));
+            } else if is_remote {
+                self.say(id, "The file is on another computer.");
+            } else {
+                self.say(id, &format!("There is no file “{}”.", text.chars().take(80).collect::<String>()));
+            }
+            return;
+        }
+        let target = target.unwrap_or(Target { path: String::from(text), ..Target::default() });
+        // What stands around it, for commands that want that.
+        let (before, after) = place.and_then(|at| {
+            let (letters, places) = self.sessions.get(&id)?.logical(at.0);
+            let from = places.iter().position(|it| *it >= at)?;
+            let end = (from + text.chars().count()).min(letters.len());
+            Some((letters[..from].iter().collect::<String>(), letters[end..].iter().collect::<String>()))
+        }).unwrap_or_default();
+        let is_text = is_text_file(&target.path);
+        let quoted = [String::new(), shell_word(&target.path), shell_word(&target.line), shell_word(&before), shell_word(&after), shell_word(&folder)];
+        let plain = [String::new(), target.path.clone(), target.line.clone(), before, after, folder.clone()];
+        match kind.as_str() {
+            "url" => {
+                let encoded = plain.clone().map(|it| url_encode(&it));
+                let address = trigger::fill(&with, &encoded);
+                self.open_address(id, &address);
+            }
+            "editor" if is_text => {
+                let line = editor_command(&with, &target);
+                self.run_errand(&line, &folder, Task::Log(line.clone()));
+            }
+            "command" | "always" => {
+                let line = trigger::fill(&with, &quoted);
+                self.run_errand(&line, &folder, Task::Log(line.clone()));
+            }
+            "coprocess" => self.start_coprocess(id, &trigger::fill(&with, &quoted), false),
+            "text" => {
+                let bytes = trigger::vim_text(&trigger::fill(&with.replace("\\n", "\\\\n").replace("\\e", "\\\\e"), &plain));
+                self.send_to(id, &bytes);
+            }
+            _ => self.requests.push(Request::Url(format!("file://{}", url_encode(&target.path)))),
+        }
+    }
+
+    /// Opens an address with the program for it. Ours are done here, and some profiles want others.
+    pub fn open_address(&mut self, id: u64, address: &str) {
+        if address.starts_with("iterm2:") || address.starts_with("openterm2:") {
+            return self.own_address(id, address);
+        }
+        let scheme = address.split(':').next().unwrap_or("").to_lowercase();
+        let own = self.config.profiles.iter().find(|it| it.values.words("schemes").iter().any(|it| *it == scheme)).cloned();
+        if let Some(profile) = own {
+            return self.open_with_profile(id, &profile, address);
+        }
+        if scheme == "ssh" && self.config.is_on("ssh_urls") {
+            let line = ssh_line(address);
+            return self.run_in_window(&line, false);
+        }
+        // "file:///x.txt#12" is a line of a file, as in semantic history.
+        if let Some(rest) = address.strip_prefix("file://") {
+            let path = url_decode(rest.find('/').map_or(rest, |at| &rest[at..]));
+            let (path, place) = path.split_once('#').map_or((path.clone(), String::new()), |(path, place)| (String::from(path), format!(":{}", place)));
+            if std::path::Path::new(&path).exists() {
+                return self.open_target(id, &format!("{}{}", path, place), None);
+            }
+            return self.say(id, &format!("There is no file “{}”.", path));
+        }
+        if is_safe(address) {
+            self.requests.push(Request::Url(String::from(address)));
+        }
+    }
+
+    /// Opens a tab with a profile whose command gets the parts of an address.
+    fn open_with_profile(&mut self, id: u64, profile: &std::rc::Rc<crate::config::Profile>, address: &str) {
+        let rest = address.split_once("://").map_or("", |it| it.1);
+        let (place, path) = rest.split_once('/').map_or((rest, String::new()), |(place, path)| (place, format!("/{}", path)));
+        let (login, server) = place.rsplit_once('@').unwrap_or(("", place));
+        let (user, password) = login.split_once(':').unwrap_or((login, ""));
+        let (host, port) = server.split_once(':').unwrap_or((server, ""));
+        let command = profile.values.text("command");
+        let line = if command.trim() == "$$" && address.starts_with("ssh:") {
+            ssh_line(address)
+        } else {
+            let mut line = command;
+            for (name, value) in [("$$URL$$", address), ("$$HOST$$", host), ("$$USER$$", user), ("$$PASSWORD$$", password), ("$$PORT$$", port), ("$$PATH$$", path.as_str()), ("$$RES$$", rest)] {
+                line = line.replace(name, &shell_word(&url_decode(value)));
+            }
+            line
+        };
+        let mut own = std::collections::BTreeMap::new();
+        own.insert(String::from("start"), String::from("command"));
+        own.insert(String::from("command"), line);
+        let with_own = self.config.with_own(profile, &own);
+        self.next_own = own;
+        match self.window_of(id) {
+            Some(index) => self.new_tab(index, Some(id), &with_own),
+            None => self.new_window_with(&with_own, None),
+        }
+        self.next_own.clear();
+    }
+
+    /// `iterm2:` addresses.
+    pub fn own_address(&mut self, id: u64, address: &str) {
+        let rest = address.split_once(':').map_or("", |it| it.1);
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let get = |name: &str| -> String {
+            let found = query.split('&').find_map(|it| it.split_once('=').filter(|it| it.0 == name));
+            url_decode(&found.map_or("", |it| it.1).replace('+', " "))
+        };
+        let (host, path) = match path.strip_prefix("//") {
+            Some(rest) => rest.split_once('/').unwrap_or((rest, "")),
+            None => ("", path.trim_start_matches('/')),
+        };
+        match path {
+            "command" => self.open_board(Kind::Command(String::from(get("c").trim()), get("d"), url_decode(host)), id),
+            "reveal" => {
+                if let Some(id) = self.session_by_name(&get("sessionid")) {
+                    self.reveal_session(id);
+                }
+            }
+            "triggers" => {
+                let all: Vec<String> = query.split('&').map(url_decode).filter(|it| it.starts_with('{')).collect();
+                self.open_board(Kind::Import(format!("[{}]", all.join(","))), id);
+            }
+            "copy-block" => {
+                let owner = self.session_by_name(&get("guid")).unwrap_or(id);
+                let text = self.sessions.get(&owner).and_then(|it| it.screen.block(&get("block")).map(|(from, to)| it.text_between(from, to)));
+                if let Some(text) = text {
+                    self.copy(0, text);
+                }
+            }
+            "annotation" | "reveal-mark" => {
+                let tag = get(if path == "annotation" { "ann" } else { "m" }).parse::<u32>().unwrap_or(0);
+                if let Some(owner) = self.session_by_name(&get("s")) {
+                    self.reveal_session(owner);
+                    if let Some(session) = self.sessions.get_mut(&owner) {
+                        if let Some((line, _)) = session.screen.find_tag(tag) {
+                            session.reveal(line);
+                        }
+                        if let Some(Note::Annotation { is_open, .. }) = session.screen.notes.get_mut(&tag) {
+                            *is_open = true;
+                        }
+                    }
+                }
+            }
+            "compound-location" => {
+                if let Some(owner) = self.session_by_name(&get("session")) {
+                    self.reveal_session(owner);
+                    // "line,column,line,column"
+                    let numbers: Vec<u64> = get("sub").split(',').filter_map(|it| it.parse().ok()).collect();
+                    if let (Some(session), [a, b, c, d]) = (self.sessions.get_mut(&owner), &numbers[..]) {
+                        session.selection = Some(crate::session::Selection::new(crate::session::Grain::Letters, (*a, *b as usize), (*c, *d as usize)));
+                        session.reveal(*a);
+                    }
+                }
+            }
+            "hotkey" | "toggle" => self.toggle_app(""),
+            _ => {}
+        }
+    }
+
+    // ---- What a right click finds ----
+
+    /// Entries about what is under the pointer: numbers, letters, files, links and rules of smart selection.
+    pub fn add_facts(&mut self, id: u64, at: Place, to: &mut Vec<MenuItem>) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let selected = session.selected_text().filter(|it| !it.is_empty() && !it.trim().contains('\n'));
+        let word = selected.clone().or_else(|| {
+            let (from, to) = session.word_at(at);
+            Some(session.text_range(from, to))
+        }).unwrap_or_default();
+        let word = String::from(word.trim());
+        let mut facts: Vec<(String, String)> = Vec::new();
+        let digits = word.trim_start_matches("0x");
+        if word.starts_with("0x") {
+            if let Ok(number) = u64::from_str_radix(digits, 16) {
+                facts.push((format!("{} = {}", word, number), number.to_string()));
+            }
+        } else if let Ok(number) = word.replace(',', "").parse::<u64>() {
+            facts.push((format!("{} = 0x{:x}", word, number), format!("0x{:x}", number)));
+            // Seconds or milliseconds since 1970, of about the last 25 years and the next 10.
+            let seconds = if number > 100_000_000_000 { number / 1000 } else { number };
+            if (946_684_800..2_100_000_000).contains(&seconds) {
+                let date = spell_date(seconds as f64, "%Y-%m-%d %H:%M:%S");
+                facts.push((date.clone(), date));
+            }
+        }
+        let mut letters = word.chars();
+        if let (Some(letter), None) = (letters.next(), letters.next()) {
+            if !letter.is_ascii() {
+                let bytes = letter.to_string().bytes().map(|it| format!("{:02x}", it)).collect::<Vec<String>>().join(" ");
+                let text = format!("“{}” is U+{:04X}, in UTF-8 {}", letter, letter as u32, bytes);
+                facts.push((text.clone(), text));
+            }
+        }
+        let (folder, is_remote, host) = (folder_of(session), session.is_remote(), session.host.clone());
+        let link = session.link_at(at).map(|it| it.0);
+        let smart = session.smart_at(at);
+        let rules = session.profile.rules.clone();
+        let on_prompt = session.screen.line(at.0).map_or(false, |row| row.mark & crate::screen::PROMPT != 0);
+        let command = session.command_at(at.0).map(|it| it.1).filter(|it| on_prompt || session.chosen == Some(*it));
+        for (label, value) in facts {
+            to.push(self.item(1, &label, Deed::new("copy", &value)));
+        }
+        if let Some(link) = link.filter(|it| is_safe(it)) {
+            to.push(self.item(1, "Open Link", Deed::new("open_url", &link.replace('\\', "\\\\"))));
+            to.push(self.item(1, "Copy Link Address", Deed::new("copy", &link)));
+        } else if is_remote && !word.is_empty() && !word.contains(' ') {
+            to.push(self.item(1, &format!("Download “{}” with scp from {}", word, host), Deed::new("choose", &format!("download:{}", word))));
+        } else if let Some(target) = find_file(&word, &folder).filter(|_| !word.is_empty()) {
+            to.push(self.item(1, &format!("Open “{}”", target.path.rsplit('/').next().unwrap_or("")), Deed::new("open_url", &format!("file://{}", url_encode(&target.path).replace('\\', "\\\\")))));
+            to.push(self.item(1, "Copy Path", Deed::new("copy", &target.path)));
+        }
+        if let Some((rule, _, _, groups)) = smart {
+            for (index, (title, _, _)) in rules.get(rule).map_or(&[][..], |it| &it.actions).iter().enumerate() {
+                to.push(self.item(1, title, Deed::new("choose", &format!("smart:{} {}\x1f{}", rule, index, groups.join("\x1f")))));
+            }
+        }
+        if let Some(command) = command {
+            if !to.is_empty() {
+                to.push(line(1));
+            }
+            for (label, what) in [("Command Info…", "info"), ("Run Again", "again"), ("Copy Command", "copy"), ("Copy Output", "output"), ("Fold Output", "fold"), ("Copy Command URL", "url"), ("Add Named Mark", "mark")] {
+                to.push(self.item(1, label, Deed::new("choose", &format!("command:{} {}", what, command))));
+            }
+        }
+    }
+
+    /// Runs an action of a rule of smart selection.
+    pub fn run_smart(&mut self, id: u64, what: &str) {
+        let mut parts = what.split('\x1f');
+        let (rule, index) = parts.next().and_then(|it| it.split_once(' ')).and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))).unwrap_or((usize::MAX, 0));
+        let groups: Vec<String> = parts.map(String::from).collect();
+        let Some((folder, user, host, action)) = self.sessions.get(&id).and_then(|it| Some((folder_of(it), it.user.clone(), it.host.clone(), it.profile.rules.get(rule)?.actions.get(index)?.clone()))) else {
+            return;
+        };
+        let (_, kind, with) = action;
+        let is_command = matches!(kind.as_str(), "run_command" | "coprocess" | "run_window");
+        let own: Vec<String> = if is_command { groups.iter().map(|it| shell_word(it)).collect() } else { groups.clone() };
+        let with = with.replace("\\d", &folder).replace("\\u", &user).replace("\\h", &host);
+        let text = trigger::fill(&with, &own);
+        let text = if text.contains("\\(") { self.fill_with(id, &text, &groups) } else { text };
+        match kind.as_str() {
+            "open_file" => self.open_target(id, &text, None),
+            "open_url" => self.open_address(id, &text),
+            "run_command" => drop(self.run_errand(&text, &folder, Task::Log(text.clone()))),
+            "coprocess" => self.start_coprocess(id, &text, false),
+            "send_text" => self.send_to(id, text.as_bytes()),
+            "run_window" => self.run_in_window(&text, true),
+            _ => self.copy(0, text),
+        }
+    }
+
+    // ---- Downloads and uploads ----
+
+    /// A program has sent a file. It goes to the folder for downloads, after a question if the settings want one.
+    pub fn downloaded(&mut self, id: u64, name: &str, bytes: Vec<u8>) {
+        // Only the last part: where it goes isn't the sender's choice.
+        let name: String = name.rsplit('/').next().unwrap_or("").chars().filter(|it| !it.is_control()).collect();
+        let name = String::from(name.trim_start_matches('.'));
+        let name = if name.is_empty() { String::from("Unnamed file") } else { name };
+        match self.config.values.get("downloads") {
+            "no" => return,
+            "ask" => {
+                let size = crate::monitor::spell_bytes(bytes.len() as f64);
+                let place = format!("{}/incoming-{}", config::state_folder(), crate::session::new_uuid());
+                let _ = std::fs::create_dir_all(config::state_folder());
+                if std::fs::write(&place, &bytes).is_err() {
+                    return;
+                }
+                self.announce(id, "", &format!("Save “{}” ({}) to {}?", name, size, self.config.values.get("download_folder").to_string()), &[
+                    ("Save", Deed::new("choose", &format!("download:save {} {}", place, name))),
+                    ("No", Deed::new("choose", &format!("download:drop {}", place))),
+                ]);
+                return;
+            }
+            _ => {}
+        }
+        self.save_download(id, &name, bytes);
+    }
+
+    fn save_download(&mut self, id: u64, name: &str, bytes: Vec<u8>) {
+        let folder = config::full_path(self.config.values.get("download_folder"));
+        let _ = std::fs::create_dir_all(&folder);
+        let (base, ending) = name.rsplit_once('.').map_or((name, String::new()), |(base, ending)| (base, format!(".{}", ending)));
+        // Nothing that is there is written over.
+        let path = (0..1000).map(|it| if it == 0 { format!("{}/{}", folder, name) } else { format!("{}/{} ({}){}", folder, base, it, ending) }).find(|it| !std::path::Path::new(it).exists());
+        match path.filter(|it| std::fs::write(it, &bytes).is_ok()) {
+            Some(path) => self.tell_anyway(id, "Downloaded", &path),
+            None => self.show_alert("The file can't be saved", &folder, Vec::new()),
+        }
+    }
+
+    /// "save PATH NAME", "drop PATH", or the name of a file on the session's host.
+    pub fn download_remote(&mut self, id: u64, what: &str) {
+        if let Some((path, name)) = what.strip_prefix("save ").and_then(|it| it.split_once(' ')) {
+            let bytes = std::fs::read(path).unwrap_or_default();
+            let _ = std::fs::remove_file(path);
+            return self.save_download(id, name, bytes);
+        }
+        if let Some(path) = what.strip_prefix("drop ").filter(|it| it.starts_with(&config::state_folder())) {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let Some((place, folder)) = self.sessions.get(&id).map(|it| (remote_place(it), it.folder.clone())) else {
+            return;
+        };
+        let own = config::full_path(self.config.values.get("download_folder"));
+        let path = if what.starts_with('/') || what.starts_with('~') { String::from(what) } else { format!("{}/{}", folder, what) };
+        // Without a terminal, scp can only use keys. It says so if that isn't enough.
+        let line = format!("mkdir -p {0} && scp -B -r -- {1} {0}/", shell_word(&own), shell_word(&format!("{}:{}", place, path)));
+        self.run_errand(&line, &home(), Task::Copy(id, format!("{} is in {}", what, own), String::new()));
+        self.say(id, &format!("Downloading {}…", what));
+    }
+
+    /// A program wants files (RequestUpload), and gets them as one archive.
+    pub fn wants_upload(&mut self, id: u64) {
+        self.ask_file(Ask::Upload(id), "*");
+    }
+
+    pub fn upload_chosen(&mut self, id: u64, paths: &str) {
+        let paths: Vec<&str> = paths.lines().filter(|it| !it.is_empty()).collect();
+        if paths.is_empty() {
+            return self.answer_program(id, "abort\n");
+        }
+        let mut command = vec![String::from("tar"), String::from("-czf"), String::from("-")];
+        for path in paths {
+            let (folder, name) = path.rsplit_once('/').unwrap_or((".", path));
+            command.extend([String::from("-C"), String::from(if folder.is_empty() { "/" } else { folder }), format!("./{}", name)]);
+        }
+        let output = std::process::Command::new(&command[0]).args(&command[1..]).output();
+        match output.ok().filter(|it| it.status.success()) {
+            Some(output) => {
+                let mut text = String::from("ok\n");
+                // Terminals in line mode take no more than about 4000 letters in one line.
+                for part in crate::image::to_base64(&output.stdout).as_bytes().chunks(200) {
+                    text.push_str(&String::from_utf8_lossy(part));
+                    text.push('\n');
+                }
+                text.push('\n');
+                self.answer_program(id, &text);
+            }
+            None => self.answer_program(id, "abort\n"),
+        }
+    }
+
+    /// Files were dropped on a session.
+    pub fn dropped(&mut self, window: u64, x: f64, y: f64, paths: &[String], is_alt: bool) {
+        let Some(index) = self.window(window) else {
+            return;
+        };
+        let scale = self.windows[index].scale as f64;
+        let Some(id) = self.windows[index].pane_at(x * scale, y * scale).or(self.active_id(index)) else {
+            return;
+        };
+        self.focus_pane(index, id);
+        let is_quoted = self.config.is_on("quote_dropped");
+        let names = paths.iter().map(|it| crate::paste::quote(it, is_quoted)).collect::<Vec<String>>().join(" ");
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        if !session.is_remote() {
+            return self.paste_text(id, &format!("{} ", names), &crate::paste::Plan { is_plain: false, is_asked: true, ..Default::default() });
+        }
+        let place = remote_place(session);
+        let folder = if session.folder.is_empty() { String::from("~") } else { session.folder.clone() };
+        let sources = paths.iter().map(|it| shell_word(it)).collect::<Vec<String>>().join(" ");
+        let there = paths.iter().map(|it| crate::paste::escape(&format!("{}/{}", folder, it.rsplit('/').next().unwrap_or("")))).collect::<Vec<String>>().join(" ");
+        let target = shell_word(&format!("{}:{}/", place, folder));
+        let copy = format!("scp -B -r -- {} {}", sources, target);
+        let count = if paths.len() == 1 { String::from(paths[0].rsplit('/').next().unwrap_or("")) } else { format!("{} files", paths.len()) };
+        if is_alt {
+            self.run_errand(&copy, &home(), Task::Copy(id, format!("{} is on {}", count, place), String::new()));
+            return;
+        }
+        let mut items = vec![
+            self.item(1, &format!("Upload {} and Paste {}", count, if paths.len() == 1 { "Path" } else { "Paths" }), Deed::new("choose", &format!("web:upload\x1f{}\x1f{} \x1f{}", copy, there, count))),
+            self.item(1, &format!("Upload {} to {}", count, folder), Deed::new("choose", &format!("web:upload\x1f{}\x1f\x1f{}", copy, count))),
+            line(1),
+            self.item(1, "Paste Local Path", Deed::new("send_text", &names.replace('\\', "\\\\"))),
+        ];
+        if let [path] = paths {
+            items.push(self.item(1, "Paste Base64-Encoded Contents", Deed::new("choose", &format!("web:base64\x1f{}", path))));
+            if is_text_file(path) {
+                items.push(self.item(1, "Paste as Text", Deed::new("choose", &format!("web:text\x1f{}", path))));
+            }
+        }
+        self.show_menu(window, x, y, items);
+    }
+
+    /// The choices for dropped files, and for pages of the web.
+    pub fn web_menu(&mut self, id: u64, what: &str) {
+        let parts: Vec<&str> = what.split('\x1f').collect();
+        match parts[..] {
+            ["upload", command, then, name] => {
+                self.run_errand(command, &home(), Task::Copy(id, String::from(name), String::from(then)));
+                self.say(id, &format!("Uploading {}…", name));
+            }
+            ["base64", path] => {
+                let text = crate::image::to_base64(&std::fs::read(path).unwrap_or_default());
+                self.paste_text(id, &text, &crate::paste::Plan { is_asked: true, ..Default::default() });
+            }
+            ["text", path] => {
+                let text = std::fs::read_to_string(path).unwrap_or(String::new());
+                self.paste_text(id, &text, &crate::paste::Plan { is_asked: true, ..Default::default() });
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Files on another computer ----
+
+    pub fn describe_remote(&mut self, board: &mut Board, page: &mut Page) {
+        let Some((place, folder)) = self.sessions.get(&board.session).map(|it| (remote_place(it), it.folder.clone())) else {
+            return;
+        };
+        if board.get("path").is_empty() {
+            board.put("path", if folder.is_empty() { "." } else { &folder });
+        }
+        if board.get("asked") != board.get("path") {
+            let path = String::from(board.get("path"));
+            board.put("asked", &path);
+            board.put("list", "");
+            let line = format!("ssh -o BatchMode=yes {} {}", shell_word(&place), shell_word(&format!("cd {} && pwd && ls -1Ap", shell_word(&path))));
+            self.run_errand(&line, &home(), Task::Board(board.id, String::from("list")));
+        }
+        page.text("path", board.get("path"), &format!("On {}:", place), "", "");
+        let list = String::from(board.get("list"));
+        let mut rows = vec![Row::new("..", "..").mark("icon=go-up-symbolic")];
+        rows.extend(list.lines().skip(1).map(|it| Row::new(it, it.trim_end_matches('/')).mark(if it.ends_with('/') { "icon=folder-symbolic" } else { "icon=text-x-generic-symbolic" })));
+        page.rows("chosen", board.get("chosen"), "Name", "", &rows);
+        if !board.get("problem").is_empty() {
+            page.note(board.get("problem"));
+        } else if list.is_empty() {
+            page.note("Looking…");
+        }
+        page.bar();
+        page.fill();
+        page.button("!close", "Cancel", "");
+        page.button_if(!board.get("chosen").is_empty(), "ok", "Download", "default");
+        page.end_bar();
+    }
+
+    pub fn remote_set(&mut self, at: usize, name: &str, value: &str, is_enter: bool) {
+        let (id, session) = (self.boards.all[at].id, self.boards.all[at].session);
+        let path = String::from(self.boards.all[at].get("list").lines().next().unwrap_or(""));
+        match (name, is_enter) {
+            ("chosen", true) if value == ".." => {
+                let parent = path.rsplit_once('/').map_or("/", |it| if it.0.is_empty() { "/" } else { it.0 });
+                self.boards.all[at].put("path", parent);
+            }
+            ("chosen", true) if value.ends_with('/') => self.boards.all[at].put("path", &format!("{}/{}", path.trim_end_matches('/'), value.trim_end_matches('/'))),
+            ("ok", _) | ("chosen", true) => {
+                let chosen: Vec<String> = self.boards.all[at].get("chosen").split('\x1f').filter(|it| !it.is_empty() && *it != "..").map(|it| format!("{}/{}", path.trim_end_matches('/'), it.trim_end_matches('/'))).collect();
+                self.close_board(id);
+                chosen.iter().for_each(|it| self.download_remote(session, it));
+            }
+            _ => {}
+        }
+    }
+
+    /// What a command for a panel has printed.
+    pub fn board_answer(&mut self, id: u64, field: &str, text: &str, status: i32) {
+        if let Some(board) = self.board_mut(id) {
+            if status == 0 {
+                board.put(field, text);
+                board.put("problem", "");
+            } else {
+                board.put("problem", text.lines().last().unwrap_or("That didn't work."));
+            }
+        }
+        self.is_fresh = false;
+    }
+
+    pub fn log_to(&mut self, id: u64, path: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
+        match (file, self.sessions.get_mut(&id)) {
+            (Ok(file), Some(session)) => {
+                let kind = crate::app::log_kind(session.profile.values.get("log_format"));
+                session.start_log(file, path, kind);
+            }
+            _ => self.show_alert("The log can't be written", path, Vec::new()),
+        }
+        self.menus_changed();
+    }
+
+    /// The entries of a menu by their labels, for scripts and key bindings.
+    pub fn menu_entry(label: &str) -> Option<&'static actions::Entry> {
+        let plain = |text: &str| text.trim_end_matches(['…', '.']).to_lowercase();
+        let wanted = plain(label.rsplit(['>', '/']).next().unwrap_or(label).trim());
+        actions::entries().find(|it| plain(it.label) == wanted || actions::id(it.action) == wanted)
+    }
+
+    pub fn now_date(&self) -> String {
+        spell_date(clock(), "%Y-%m-%d")
+    }
+}
+
+/// How scp calls the computer that a session is on: what was given to ssh, or else its user and name.
+fn remote_place(session: &crate::session::Session) -> String {
+    if let Some(ssh) = &session.ssh {
+        return ssh.clone();
+    }
+    if session.user.is_empty() { session.host.clone() } else { format!("{}@{}", session.user, session.host) }
+}
+
+fn ssh_line(address: &str) -> String {
+    let rest = address.trim_start_matches("ssh://");
+    let (place, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (server, port) = place.rsplit_once(':').filter(|it| it.1.chars().all(|it| it.is_ascii_digit())).unwrap_or((place, ""));
+    let mut line = String::from("ssh ");
+    if !port.is_empty() {
+        line.push_str(&format!("-p {} ", port));
+    }
+    // A name that starts with a dash would be an option.
+    line.push_str(&format!("-- {}", shell_word(&url_decode(server.trim_start_matches('-')))));
+    if !path.is_empty() {
+        line = format!("{} -t {}", line, shell_word(&format!("cd {} && exec $SHELL -l", shell_word(&format!("/{}", url_decode(path))))));
+    }
+    line
+}
+
+/// Whether a file looks like text.
+pub fn is_text_file(path: &str) -> bool {
+    use std::io::Read;
+    let mut room = [0u8; 4096];
+    let count = std::fs::File::open(path).ok().and_then(|mut it| it.read(&mut room).ok()).unwrap_or(0);
+    !room[..count].contains(&0) && (std::str::from_utf8(&room[..count]).is_ok() || std::str::from_utf8(&room[..count.saturating_sub(4)]).is_ok()) && std::path::Path::new(path).is_file()
+}
+
+/// How editors are told the line to go to.
+fn editor_command(editor: &str, target: &Target) -> String {
+    let (path, line) = (shell_word(&target.path), if target.line.is_empty() { "1" } else { &target.line });
+    let name = editor.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    let has_line = !target.line.is_empty();
+    match name {
+        _ if editor.contains("\\1") => trigger::fill(editor, &[String::new(), path, shell_word(line)]),
+        "code" | "codium" | "cursor" | "windsurf" | "zeditor" | "zed" | "subl" | "sublime_text" => {
+            let goto = if matches!(name, "code" | "codium" | "cursor" | "windsurf") { "-g " } else { "" };
+            format!("{} {}{}", editor, goto, shell_word(&if has_line { format!("{}:{}{}", target.path, target.line, if target.column.is_empty() { String::new() } else { format!(":{}", target.column) }) } else { target.path.clone() }))
+        }
+        "gedit" | "gvim" | "nvim-qt" | "emacs" | "emacsclient" | "kate" | "gnome-text-editor" if has_line => match name {
+            "kate" => format!("{} -l {} {}", editor, line, path),
+            "gnome-text-editor" => format!("{} {}", editor, path),
+            _ => format!("{} +{} {}", editor, line, path),
+        },
+        _ => format!("{} {}", if editor.is_empty() { "xdg-open" } else { editor }, path),
+    }
+}

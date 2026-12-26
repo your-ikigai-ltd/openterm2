@@ -1,0 +1,22 @@
+#!/bin/sh
+# Uploads files from the computer with the terminal to here, also over SSH. The terminal asks which ones.
+# Usage: it2ul [FOLDER [TAR-OPTIONS...]]
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+case ${1-} in -h|--help) usage 0 ;; esac
+to=${1:-.}; [ $# -eq 0 ] || shift
+[ -d "$to" ] && [ -w "$to" ] || { echo "it2ul: can't write to $to" >&2; exit 1; }
+[ -t 0 ] || { echo "it2ul: there is no terminal here" >&2; exit 1; }
+old=$(stty -g); trap 'stty "$old"' EXIT; trap "exit 1" INT TERM HUP
+stty -echo
+osc "1337;RequestUpload=format=tgz"
+read -r status
+case $status in
+  ok) ;;
+  abort) echo "it2ul: nothing was chosen" >&2; exit 1 ;;
+  *) echo "it2ul: the terminal doesn't answer" >&2; exit 1 ;;
+esac
+# The lines are base64, and an empty one ends them.
+while read -r line && [ -n "$line" ]; do printf "%s\n" "$line"; done | base64 -d | tar -xzf - -C "$to" "$@"

@@ -1,0 +1,954 @@
+//! The settings file, `~/.config/openterm2/config`. A line is a name and a value, with or without `=` between them, so
+//! kitty's colour files work too. iTerm2's `.itermcolors` files work as well.
+//!
+//! A line with a name in brackets starts another profile, which has the lines below it. Those before the first such line
+//! are the settings of the whole app and of the first profile.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::actions::{self, Deed};
+use crate::expr::Template;
+use crate::json::Json;
+use crate::parser::{Colors, parse_color};
+use crate::presets::{self, PRESETS};
+use crate::trigger::{self, Rule, Trigger};
+
+/// What the whole app has, and what it is without a line in the file.
+pub const GLOBAL: &[(&str, &str)] = &[
+    ("startup", "window"),
+    ("default_profile", ""),
+    ("default_arrangement", ""),
+    ("open_profiles", "no"),
+    ("quit_when_closed", "yes"),
+    ("confirm_close_many", "no"),
+    ("confirm_quit", "yes"),
+    ("replay_memory", "40"),
+    ("save_history", "yes"),
+    ("api", "yes"),
+    ("copy_on_select", "no"),
+    ("copy_newline", "no"),
+    ("clipboard_access", "yes"),
+    ("clipboard_read", "ask"),
+    ("wrapped_lines", "yes"),
+    ("double_click_smart", "no"),
+    ("shift_arrow_copy_mode", "no"),
+    ("word_characters", "-_./~+:@%#?&="),
+    ("word_expression", ""),
+    ("command_selection", "yes"),
+    ("quote_dropped", "no"),
+    ("adjust_window", "no"),
+    ("appearance", ""),
+    ("title_bar", "regular"),
+    ("tab_switcher", "yes"),
+    ("window_name", "named"),
+    ("tab_bar_place", "top"),
+    ("status_bar_place", "top"),
+    ("window_numbers", "no"),
+    ("hide_scrollbars", "no"),
+    ("tab_bar_always", "no"),
+    ("tab_numbers", "yes"),
+    ("tab_news", "yes"),
+    ("tabs_in_full", "yes"),
+    ("stretch_tabs", "yes"),
+    ("tabs_at_end", "no"),
+    ("tab_status", "yes"),
+    ("pane_titles", "yes"),
+    ("pane_titles_always", "no"),
+    ("margin_x", "12"),
+    ("margin_y", "6"),
+    ("dim_panes", "yes"),
+    ("dim_amount", "40"),
+    ("dim_windows", "no"),
+    ("dim_text_only", "yes"),
+    ("open_links", "yes"),
+    ("move_cursor_click", "yes"),
+    ("focus_follows_mouse", "no"),
+    ("middle_click", "paste"),
+    ("right_click", "menu"),
+    ("right_click_reported", "no"),
+    ("wheel_across", "yes"),
+    ("tab_select_key", "alt"),
+    ("window_select_key", "none"),
+    ("pane_select_key", "none"),
+    ("leader", ""),
+    ("hotkey", ""),
+    ("web_search", "https://duckduckgo.com/?q=%s"),
+    ("web_scripts", "no"),
+    ("web_block", "yes"),
+    ("tmux_windows", "tabs"),
+    ("tmux_bury", "yes"),
+    ("tmux_profile", "no"),
+    ("tmux_pause", "120"),
+    ("tmux_unpause", "yes"),
+    ("tmux_clipboard", "no"),
+    ("tmux_dashboard_limit", "10"),
+    ("ssh_urls", "yes"),
+    ("warn_lines", "yes"),
+    ("warn_lines_at_prompt", "no"),
+    ("warn_tabs", "yes"),
+    ("warn_newline", "yes"),
+    ("tab_spaces", "4"),
+    ("paste_speed", "667"),
+    ("paste_speed_slow", "16"),
+    ("paste_delay_slow", "125"),
+    ("broadcast_stripes", "yes"),
+    ("size_to_profile", "no"),
+    ("triggers_in_apps", "yes"),
+    ("find_case", "smart"),
+    ("find_swapped", "no"),
+    ("trigger_lines", "3"),
+    ("progress_timeout", "15"),
+    ("restore_sessions", "yes"),
+    ("quit_kills_jobs", "yes"),
+    ("keep_alive", "yes"),
+    ("toolbelt", "no"),
+    ("toolbelt_width", "260"),
+    ("tools", "command_history, folders, jobs, notes"),
+    ("status_order", "waiting, done, error, working, background, idle"),
+    ("status_notify", "waiting"),
+    ("status_merge", "no"),
+    ("allow_attention", "yes"),
+    ("allow_window_changes", "yes"),
+    ("allow_open_url", "ask"),
+    ("allow_reports", "yes"),
+    ("downloads", "ask"),
+    ("download_folder", "~/Downloads"),
+    ("password_store", "keyring"),
+    ("password_file", ""),
+    ("password_return", "yes"),
+    ("password_probe", "yes"),
+    ("ai", "no"),
+    ("ai_model", ""),
+    ("ai_url", ""),
+    ("ai_effort", "medium"),
+    ("ai_review_prompt", ""),
+    ("ai_timeout", "1200"),
+    ("ai_state", "ask"),
+    ("ai_commands", "ask"),
+    ("ai_control", "ask"),
+    ("ai_view", "ask"),
+    ("ai_manpages", "always"),
+    ("ai_clipboard", "ask"),
+    ("ai_files", "ask"),
+    ("clipping_separator", "--"),
+    ("new_output_seconds", "0.5"),
+    ("idle_seconds", "30"),
+    ("show_tips", "no"),
+    ("pretend_iterm", "no"),
+];
+
+/// What each profile has.
+pub const PROFILE: &[(&str, &str)] = &[
+    ("start", "login"),
+    ("shell", ""),
+    ("command", ""),
+    ("command_in_shell", "yes"),
+    ("url", ""),
+    ("web_private", "no"),
+    ("shell_integration", "yes"),
+    ("send_text", ""),
+    ("start_in", "reuse"),
+    ("start_in_window", ""),
+    ("start_in_tab", ""),
+    ("start_in_pane", ""),
+    ("folder", ""),
+    ("schemes", ""),
+    ("tags", ""),
+    ("shortcut", ""),
+    ("badge", ""),
+    ("badge_width", "50"),
+    ("badge_height", "20"),
+    ("badge_top", "10"),
+    ("badge_right", "10"),
+    ("title", ""),
+    ("subtitle", ""),
+    ("change_title", "yes"),
+    ("icon", "automatic"),
+    ("colors", ""),
+    ("separate_colors", "no"),
+    ("smart_cursor", "no"),
+    ("cursor_boost", "0"),
+    ("bold_bright", "no"),
+    ("contrast", "0"),
+    ("faint", "55"),
+    ("mark_colors", "no"),
+    ("tab_color", ""),
+    ("pane_border", "no"),
+    ("pane_border_color", "#0a84ff"),
+    ("font", ""),
+    ("size", "13"),
+    ("other_font", ""),
+    ("other_size", ""),
+    ("ligatures", "no"),
+    ("rtl", "yes"),
+    ("font_features", ""),
+    ("column_width", "100"),
+    ("line_height", "100"),
+    ("cursor_shape", "box"),
+    ("cursor_shadow", "no"),
+    ("cursor_blink", "no"),
+    ("cursor_smooth_blink", "no"),
+    ("cursor_hide", "no"),
+    ("bold_font", "yes"),
+    ("italic", "yes"),
+    ("blink_text", "no"),
+    ("opacity", "1"),
+    ("use_opacity", "yes"),
+    ("blur", "no"),
+    ("keep_opaque", "yes"),
+    ("background_image", ""),
+    ("background_mode", "fill"),
+    ("background_blend", "50"),
+    ("background_rotate", "0"),
+    ("columns", "100"),
+    ("rows", "30"),
+    ("lock_size", "no"),
+    ("open_toolbelt", "no"),
+    ("window_title", ""),
+    ("tab_title", ""),
+    ("always_window_profile", "no"),
+    ("window_style", "normal"),
+    ("hotkey_window", "no"),
+    ("window_hotkey", ""),
+    ("hotkey_pinned", "no"),
+    ("screen", ""),
+    ("scrollback", "10000"),
+    ("unlimited_scrollback", "no"),
+    ("term", "xterm-256color"),
+    ("answerback", ""),
+    ("mouse_reporting", "yes"),
+    ("mouse_wheel", "yes"),
+    ("mouse_clicks", "yes"),
+    ("alternate_scroll", "yes"),
+    ("mouse_only_in_apps", "no"),
+    ("report_title", "no"),
+    ("no_other_screen", "no"),
+    ("may_resize", "yes"),
+    ("may_resize_hidden", "no"),
+    ("paste_brackets", "yes"),
+    ("silence_bell", "no"),
+    ("bell_sound", ""),
+    ("visual_bell", "no"),
+    ("bell_icon", "yes"),
+    ("alerts", "yes"),
+    ("alert_bell", "yes"),
+    ("alert_output", "no"),
+    ("alert_idle", "no"),
+    ("alert_close", "no"),
+    ("alert_escape", "yes"),
+    ("alert_unfocused", "yes"),
+    ("notify_after", "10"),
+    ("locale", "auto"),
+    ("marks", "yes"),
+    ("offscreen_command", "yes"),
+    ("offscreen_running", "no"),
+    ("send_newline", "no"),
+    ("undo_seconds", "5"),
+    ("after_end", "close"),
+    ("confirm_close", "jobs"),
+    ("ignored_jobs", ""),
+    ("log", "no"),
+    ("log_folder", ""),
+    ("log_format", "raw"),
+    ("log_name", "\\(creationTimeString).\\(profileName).\\(termid).\\(autoLogId).log"),
+    ("auto_passwords", "no"),
+    ("timestamps", "no"),
+    ("status_bar", "no"),
+    ("status_components", ""),
+    ("status_style", ""),
+    ("progress_bar", "yes"),
+    ("progress_height", "2"),
+    ("progress_colors", "default"),
+    ("idle_code", ""),
+    ("idle_interval", "60"),
+    ("archive", "no"),
+    ("archive_folder", ""),
+    ("hold_input", "no"),
+    ("stay_awake", "no"),
+    ("csi_u", "no"),
+    ("key_reports", "yes"),
+    ("page_keys_scroll", "no"),
+    ("alt_sends", "esc"),
+    ("backspace_is_h", "no"),
+    ("semantic", "open"),
+    ("semantic_with", ""),
+    ("snippet_tags", ""),
+    ("switch", ""),
+    ("auto_composer", "no"),
+    ("triggers_on", "yes"),
+];
+
+/// Lines of the file, by their names.
+#[derive(Clone, Default, PartialEq)]
+pub struct Values(pub BTreeMap<String, String>);
+
+impl Values {
+    /// The value, or what it is without a line.
+    pub fn get(&self, name: &str) -> &str {
+        let usual = || GLOBAL.iter().chain(PROFILE.iter()).find(|it| it.0 == name).map_or("", |it| it.1);
+        self.0.get(name).map_or_else(usual, |it| it.as_str())
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    pub fn is_on(&self, name: &str) -> bool {
+        matches!(self.get(name), "yes" | "true" | "on" | "1")
+    }
+
+    /// A value that isn't a number, or isn't a sensible one, is as if it weren't there.
+    pub fn number(&self, name: &str, least: f64, most: f64) -> f64 {
+        let read = |text: &str| text.parse::<f64>().ok().filter(|it| it.is_finite() && *it >= 0.0);
+        let usual = GLOBAL.iter().chain(PROFILE.iter()).find(|it| it.0 == name).and_then(|it| read(it.1)).unwrap_or(least);
+        read(self.get(name)).unwrap_or(usual).max(least).min(most)
+    }
+
+    pub fn text(&self, name: &str) -> String {
+        String::from(self.get(name))
+    }
+
+    /// Words with commas between them.
+    pub fn words(&self, name: &str) -> Vec<String> {
+        self.get(name).split(',').map(|it| String::from(it.trim())).filter(|it| !it.is_empty()).collect()
+    }
+
+    /// The JSON values of lines like `trigger.1 = {…}`, in the order of their numbers.
+    pub fn numbered(&self, prefix: &str) -> Vec<(u32, Json)> {
+        let read = |(name, value): (&String, &String)| Some((name.strip_prefix(prefix)?.strip_prefix('.')?.parse::<u32>().ok()?, Json::read(value)?));
+        let mut all: Vec<(u32, Json)> = self.0.iter().filter_map(read).collect();
+        all.sort_by_key(|it| it.0);
+        all
+    }
+}
+
+/// Some sessions of which one is the main one. See workgroup.rt.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Workgroup {
+    pub name: String,
+    pub json: Json,
+}
+
+/// How the text of a terminal is drawn, apart from its colours.
+#[derive(Clone, PartialEq)]
+pub struct Style {
+    pub opacity: f32,
+    /// Only the usual ground shows what is behind the window, and not what programs colour.
+    pub keeps_opaque: bool,
+    pub has_bold: bool,
+    pub has_italic: bool,
+    pub has_ligatures: bool,
+    /// Text from right to left is shown that way.
+    pub is_rtl: bool,
+    pub is_bold_bright: bool,
+    /// The least difference between a letter's brightness and its ground's, from 0 to 1.
+    pub contrast: f32,
+    pub faint: f32,
+    pub dim: f32,
+    pub dims_text_only: bool,
+    /// A box cursor swaps the letter's colours.
+    pub is_smart_cursor: bool,
+    /// How much duller everything but the cursor is.
+    pub boost: f32,
+    /// Marks beside prompts have the terminal's colours.
+    pub has_own_marks: bool,
+}
+
+#[derive(Clone)]
+pub struct Profile {
+    pub name: String,
+    pub values: Values,
+    pub font: String,
+    /// In points. The desktop says it if the settings don't.
+    pub size: Option<f32>,
+    /// The font of letters that aren't ASCII, or none for the same one, and its size.
+    pub other_font: String,
+    pub other_size: Option<f32>,
+    /// Names of the font's features, such as `ss01 zero -calt`.
+    pub features: String,
+    /// How much wider and higher cells are than the font wants.
+    pub spacing: (f32, f32),
+    pub columns: usize,
+    pub rows: usize,
+    pub scrollback: usize,
+    pub style: Style,
+    pub blinks: bool,
+    pub shape: u16,
+    pub hides_cursor: bool,
+    pub integration: bool,
+    /// Commands that ran for this many seconds send a notification, if the window isn't in front. Zero turns it off.
+    pub notify_after: f64,
+    pub alerts: bool,
+    pub has_marks: bool,
+    pub has_mouse: bool,
+    pub has_brackets: bool,
+    pub is_silent: bool,
+    pub flashes: bool,
+    pub can_change_title: bool,
+    pub has_key_reports: bool,
+    pub page_keys_scroll: bool,
+    pub backspace_is_h: bool,
+    pub binds: Vec<((u32, u32), Deed)>,
+    pub triggers: Vec<Trigger>,
+    pub rules: Rc<Vec<Rule>>,
+    pub badge: Template,
+    pub title: Vec<String>,
+    pub subtitle: Template,
+    pub has_status_bar: bool,
+    pub shows_times: bool,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    /// What the file has.
+    pub text: String,
+    /// What the command line said, which goes before the file.
+    pub given: Vec<(String, String)>,
+    pub values: Values,
+    pub profiles: Vec<Rc<Profile>>,
+    /// The profile of new windows.
+    pub main: usize,
+    /// "light" or "dark", or empty for what the desktop has.
+    pub appearance: String,
+    pub word_characters: String,
+    pub margin: (f32, f32),
+    pub keys: actions::Keys,
+}
+
+pub const DEFAULT: &str = "# openTerm2's settings. Edit > Settings changes them too, and keeps what else is here.
+# Lines that start with # are notes. A name in brackets, like [Server], starts another profile, with the lines below it.
+
+# The font is the one that the desktop has for terminals, if it says so.
+# font = SF Mono
+# size = 13
+# columns = 100
+# rows = 30
+# scrollback = 10000
+# opacity = 1.0
+# blur = no
+# cursor_blink = no
+# appearance = dark
+# shell = /bin/zsh
+
+# Colours: the name of a preset, an iTerm2 .itermcolors file, a kitty theme, or single ones.
+# colors = Solarized Dark
+# background = #1c1c1e
+# color1 = #ff5f57
+
+# Tell me when a command that took this many seconds is done, and the window isn't in front. 0 is never.
+# notify_after = 10
+# Ask before closing a terminal: always, never, or if a program runs in it (jobs).
+# confirm_close = jobs
+# Mark prompts and commands in zsh and bash.
+# shell_integration = yes
+";
+
+/// The folder of the settings.
+pub fn folder() -> String {
+    let home = std::env::var("HOME").unwrap_or(String::new());
+    let folder = std::env::var("XDG_CONFIG_HOME").ok().filter(|it| !it.is_empty()).unwrap_or(format!("{}/.config", home));
+    format!("{}/openterm2", folder)
+}
+
+pub fn path() -> String {
+    format!("{}/config", folder())
+}
+
+/// A path as people write it, with `~` for home.
+pub fn full_path(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or(String::new());
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("{}/{}", home, rest),
+        None if path == "~" => home,
+        None => String::from(path),
+    }
+}
+
+/// The folder of what isn't a setting: histories, archives, notes.
+pub fn state_folder() -> String {
+    let home = std::env::var("HOME").unwrap_or(String::new());
+    let folder = std::env::var("XDG_STATE_HOME").ok().filter(|it| !it.is_empty()).unwrap_or(format!("{}/.local/state", home));
+    format!("{}/openterm2", folder)
+}
+
+/// The same as `write_file`, for what only the user should read.
+pub fn write_private(path: &str, text: &str) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(folder) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let new = format!("{}.new", path);
+    let _ = std::fs::remove_file(&new);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new);
+    file.and_then(|mut it| it.write_all(text.as_bytes())).is_ok() && std::fs::rename(&new, path).is_ok()
+}
+
+/// Writes a file as a whole, so that nobody reads half of it. If it is a link, the file that it leads to is written.
+pub fn write_file(path: &str, text: &str) -> bool {
+    let real = std::fs::canonicalize(path).ok().and_then(|it| it.to_str().map(String::from)).unwrap_or(String::from(path));
+    if let Some(folder) = std::path::Path::new(&real).parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let new = format!("{}.new", real);
+    std::fs::write(&new, text).is_ok() && std::fs::rename(&new, &real).is_ok()
+}
+
+// ---- The file's lines ----
+
+/// The name and the value of a line, if it has them.
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with('#') || line.starts_with('[') {
+        return None;
+    }
+    let end = line.find(|it: char| it == '=' || it.is_whitespace())?;
+    let rest = line[end..].trim_start();
+    Some((&line[..end], rest.strip_prefix('=').unwrap_or(rest).trim_start()))
+}
+
+/// The profile's name in a line that starts one.
+fn header(line: &str) -> Option<&str> {
+    line.trim().strip_prefix('[')?.strip_suffix(']').map(|it| it.trim()).filter(|it| !it.is_empty())
+}
+
+/// Which lines a profile has, without the one with its name. No name is the first part of the file.
+fn region(lines: &[&str], section: Option<&str>) -> Option<(usize, usize)> {
+    let start = match section {
+        None => 0,
+        Some(name) => lines.iter().position(|line| header(line) == Some(name))? + 1,
+    };
+    let end = lines[start..].iter().position(|line| header(line).is_some()).map_or(lines.len(), |it| start + it);
+    Some((start, end))
+}
+
+/// Changes one line of the file, or takes it away. Everything else stays as it was written.
+pub fn edit(text: &str, section: Option<&str>, name: &str, value: Option<&str>) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let Some((start, end)) = region(&lines, section) else {
+        return String::from(text);
+    };
+    let is_it = |line: &str| split_line(line).map_or(false, |it| it.0 == name);
+    let line = value.map(|value| format!("{} = {}", name, value.replace(['\n', '\r'], " ")));
+    // The last one counts, as when the file is read.
+    let old = (start..end).rev().find(|at| is_it(lines[*at]));
+    if let (Some(at), Some(line)) = (old, &line) {
+        lines[at] = line.as_str();
+    } else if let Some(line) = &line {
+        // Below the note about it, or else after the profile's last line.
+        let note = format!("# {} =", name);
+        let at = (start..end).find(|at| lines[*at].starts_with(&note)).map(|at| at + 1);
+        let last = (start..end).rev().find(|at| !lines[*at].trim().is_empty()).map_or(start, |at| at + 1);
+        lines.insert(at.unwrap_or(last), line.as_str());
+    } else {
+        let mut at = 0;
+        lines.retain(|line| {
+            at += 1;
+            at <= start || at > end || !is_it(line)
+        });
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// Adds a profile at the end, with a copy of another one's lines if there is one.
+pub fn add_profile(text: &str, name: &str, from: Option<Option<&str>>) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut copy = String::new();
+    if let Some((start, end)) = from.and_then(|it| region(&lines, it)) {
+        for line in lines[start..end].iter() {
+            if let Some((name, value)) = split_line(line).filter(|it| is_of_profile(it.0)) {
+                copy.push_str(&format!("{} = {}\n", name, value));
+            }
+        }
+    }
+    let gap = if text.is_empty() || text.ends_with("\n\n") { "" } else { "\n" };
+    format!("{}{}[{}]\n{}", text, gap, name, copy)
+}
+
+pub fn remove_profile(text: &str, name: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some((start, end)) = region(&lines, Some(name)) else {
+        return String::from(text);
+    };
+    let kept: Vec<&str> = lines[..start - 1].iter().chain(lines[end..].iter()).copied().collect();
+    let text = kept.join("\n");
+    format!("{}\n", text.trim_end())
+}
+
+pub fn rename_profile(text: &str, old: &str, new: &str) -> String {
+    let lines: Vec<String> =
+        text.lines().map(|line| if header(line) == Some(old) { format!("[{}]", new) } else { String::from(line) }).collect();
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Whether each profile has this setting for itself. Colours have many names.
+pub fn is_of_profile(name: &str) -> bool {
+    let name = name.strip_prefix("light.").unwrap_or(name);
+    PROFILE.iter().any(|it| it.0 == name) || is_color(name) || ["trigger.", "smart."].iter().any(|it| name.starts_with(it))
+}
+
+/// Whether it is a setting of the app as a whole.
+pub fn is_global(name: &str) -> bool {
+    GLOBAL.iter().any(|it| it.0 == name)
+}
+
+pub fn is_color(name: &str) -> bool {
+    matches!(
+        name,
+        "foreground" | "background" | "cursor" | "cursor_text_color" | "cursor_guide" | "selection_background" | "selection_foreground" | "bold_color" | "link_color" | "match_color" | "underline_color" | "badge_color"
+    ) || name.strip_prefix("color").map_or(false, |it| it.parse::<u8>().is_ok())
+}
+
+impl Config {
+    pub fn load(given: Vec<(String, String)>) -> Config {
+        Config::read(&std::fs::read_to_string(path()).unwrap_or(String::new()), given)
+    }
+
+    pub fn read(text: &str, given: Vec<(String, String)>) -> Config {
+        let mut parts: Vec<(Option<String>, Values)> = vec![(None, Values::default())];
+        for line in text.lines() {
+            if let Some(name) = header(line) {
+                parts.push((Some(String::from(name)), Values::default()));
+            } else if let (Some((name, value)), Some(part)) = (split_line(line), parts.last_mut()) {
+                part.1.0.insert(String::from(name), String::from(value));
+            }
+        }
+        let mut values = parts.remove(0).1;
+        for (name, value) in given.iter() {
+            values.0.insert(name.clone(), value.clone());
+        }
+        let first = values.0.get("name").filter(|it| !it.is_empty()).cloned().unwrap_or(String::from("Default"));
+        let mut profiles = vec![Rc::new(Profile::new(&first, &values, &values))];
+        for (name, own) in parts {
+            let name = name.unwrap_or(String::new());
+            if !profiles.iter().any(|it| it.name == name) {
+                profiles.push(Rc::new(Profile::new(&name, &own, &values)));
+            }
+        }
+        for (name, own) in crate::dynamic::profiles(&profiles) {
+            if !profiles.iter().any(|it| it.name == name) {
+                profiles.push(Rc::new(Profile::new(&name, &own, &values)));
+            }
+        }
+        // What the command line says about a profile is about the one that opens.
+        let main = profiles.iter().position(|it| it.name == values.get("default_profile")).unwrap_or(0);
+        if main > 0 && given.iter().any(|it| is_of_profile(&it.0)) {
+            let mut own = profiles[main].values.clone();
+            given.iter().filter(|it| is_of_profile(&it.0)).for_each(|it| drop(own.0.insert(it.0.clone(), it.1.clone())));
+            profiles[main] = Rc::new(Profile::new(&profiles[main].name.clone(), &own, &values));
+        }
+        Config {
+            text: String::from(text),
+            appearance: values.text("appearance"),
+            word_characters: values.text("word_characters"),
+            margin: (values.number("margin_x", 0.0, 60.0) as f32, values.number("margin_y", 0.0, 60.0) as f32),
+            keys: actions::Keys::read(&values.0),
+            given,
+            values,
+            profiles,
+            main,
+        }
+    }
+
+    /// The profile with this name, or the one of new windows if it is gone.
+    pub fn profile(&self, name: &str) -> Rc<Profile> {
+        self.profiles.iter().find(|it| it.name == name).unwrap_or(&self.profiles[self.main]).clone()
+    }
+
+    pub fn has_profile(&self, name: &str) -> bool {
+        self.profiles.iter().any(|it| it.name == name)
+    }
+
+    /// A profile with some settings of a single terminal instead of its own.
+    pub fn with_own(&self, profile: &Rc<Profile>, own: &BTreeMap<String, String>) -> Rc<Profile> {
+        if own.is_empty() {
+            return profile.clone();
+        }
+        let mut values = profile.values.clone();
+        own.iter().for_each(|it| drop(values.0.insert(it.0.clone(), it.1.clone())));
+        Rc::new(Profile::new(&profile.name, &values, &self.values))
+    }
+
+    /// Snippets: their titles and texts.
+    pub fn snippets(&self) -> Vec<(String, Json)> {
+        self.values.numbered("snippet").into_iter().map(|it| (it.1.text("title"), it.1)).collect()
+    }
+
+    /// Actions of the user, by their titles.
+    pub fn custom_actions(&self) -> Vec<(String, Deed)> {
+        self.values.numbered("action").into_iter().map(|it| (it.1.text("title"), Deed::read(&it.1.text("deed")))).collect()
+    }
+
+    pub fn workgroups(&self) -> Vec<Workgroup> {
+        self.values.numbered("workgroup").into_iter().map(|it| Workgroup { name: it.1.text("name"), json: it.1 }).collect()
+    }
+
+    /// How `edit` calls a profile.
+    pub fn section<'a>(&self, name: &'a str) -> Option<&'a str> {
+        if self.profiles[0].name == name { None } else { Some(name) }
+    }
+
+    pub fn is_on(&self, name: &str) -> bool {
+        self.values.is_on(name)
+    }
+}
+
+impl Profile {
+    pub fn new(name: &str, values: &Values, global: &Values) -> Profile {
+        let share = |name: &str| values.number(name, 0.0, 100.0) as f32 / 100.0;
+        Profile {
+            name: String::from(name),
+            font: values.text("font"),
+            size: values.get("size").parse::<f32>().ok().filter(|it| values.has("size") && *it >= 0.0).map(|it| it.max(5.0).min(96.0)),
+            other_font: values.text("other_font"),
+            other_size: values.get("other_size").parse::<f32>().ok().filter(|it| *it > 0.0).map(|it| it.max(5.0).min(96.0)),
+            features: values.text("font_features"),
+            spacing: (values.number("column_width", 50.0, 200.0) as f32 / 100.0, values.number("line_height", 50.0, 200.0) as f32 / 100.0),
+            columns: values.number("columns", 10.0, 1000.0) as usize,
+            rows: values.number("rows", 3.0, 500.0) as usize,
+            // Without an end is as much as a day of printing.
+            scrollback: if values.is_on("unlimited_scrollback") { 50_000_000 } else { values.number("scrollback", 0.0, 1e7) as usize },
+            style: Style {
+                opacity: values.number("opacity", 0.1, 1.0) as f32,
+                keeps_opaque: values.is_on("keep_opaque"),
+                has_bold: values.is_on("bold_font"),
+                has_italic: values.is_on("italic"),
+                has_ligatures: values.is_on("ligatures"),
+                is_rtl: values.is_on("rtl"),
+                is_bold_bright: values.is_on("bold_bright"),
+                contrast: share("contrast"),
+                faint: share("faint").max(0.1),
+                dim: global.number("dim_amount", 0.0, 100.0) as f32 / 100.0,
+                dims_text_only: global.is_on("dim_text_only"),
+                is_smart_cursor: values.is_on("smart_cursor"),
+                boost: share("cursor_boost"),
+                has_own_marks: values.is_on("mark_colors"),
+            },
+            blinks: values.is_on("cursor_blink"),
+            // As programs choose it: 1 is a box, 3 a line below and 5 a bar.
+            shape: match values.get("cursor_shape") {
+                "underline" => 3,
+                "bar" => 5,
+                _ => 1,
+            },
+            hides_cursor: values.is_on("cursor_hide"),
+            integration: values.is_on("shell_integration"),
+            notify_after: values.number("notify_after", 0.0, 1e9),
+            alerts: values.is_on("alerts"),
+            has_marks: values.is_on("marks"),
+            has_mouse: values.is_on("mouse_reporting"),
+            has_brackets: values.is_on("paste_brackets"),
+            is_silent: values.is_on("silence_bell"),
+            flashes: values.is_on("visual_bell"),
+            can_change_title: values.is_on("change_title"),
+            has_key_reports: values.is_on("key_reports"),
+            page_keys_scroll: values.is_on("page_keys_scroll"),
+            backspace_is_h: values.is_on("backspace_is_h"),
+            binds: actions::binds(&values.0),
+            triggers: values.numbered("trigger").iter().filter_map(|it| Trigger::read(&it.1)).collect(),
+            rules: Rc::new(match values.numbered("smart").iter().filter_map(|it| Rule::read(&it.1)).collect::<Vec<Rule>>() {
+                own if own.is_empty() => trigger::usual_rules(),
+                own => own,
+            }),
+            badge: Template::new(values.get("badge")),
+            title: values.words("title"),
+            subtitle: Template::new(values.get("subtitle")),
+            has_status_bar: values.is_on("status_bar"),
+            shows_times: values.is_on("timestamps"),
+            values: values.clone(),
+        }
+    }
+
+    /// What starts in a new terminal: "login", "custom" or "command".
+    pub fn start(&self) -> &str {
+        // A file from before there were profiles has only the shell.
+        if !self.values.has("start") && !self.values.get("shell").is_empty() { "custom" } else { self.values.get("start") }
+    }
+
+    /// Whether something with "always", "never" and "jobs", or with yes and no, asks.
+    pub fn asks(&self) -> &str {
+        match self.values.get("confirm_close") {
+            "always" => "always",
+            "never" | "no" | "off" | "false" | "0" => "never",
+            _ => "jobs",
+        }
+    }
+
+    /// The colours that are set, by their names: those of a preset or a file first, and then single ones.
+    pub fn own_colors(&self, is_dark: bool) -> BTreeMap<String, u32> {
+        let prefix = if !is_dark && self.values.is_on("separate_colors") { "light." } else { "" };
+        let mut found = BTreeMap::new();
+        let from = self.values.get(&format!("{}colors", prefix));
+        if !from.is_empty() {
+            found.extend(named_colors(from));
+        }
+        for (name, value) in self.values.0.iter() {
+            if let (Some(name), Some(color)) = (name.strip_prefix(prefix).filter(|it| is_color(it)), parse_color(value)) {
+                found.insert(String::from(name), color);
+            }
+        }
+        found
+    }
+
+    pub fn colors(&self, is_dark: bool) -> Colors {
+        const DARK: [u32; 16] = [
+            0x3a3a3c, 0xff6961, 0x5fd068, 0xf5c451, 0x5aa9ff, 0xd38aff, 0x5ed3e0, 0xd1d1d6, 0x7c7c80, 0xff8a80, 0x86e58d,
+            0xffdc82, 0x8cc5ff, 0xe3b0ff, 0x93e8f2, 0xffffff,
+        ];
+        const LIGHT: [u32; 16] = [
+            0x1d1d1f, 0xc4261d, 0x1b7f2a, 0x9a6700, 0x0a60c9, 0x9333b8, 0x0b7a8a, 0xaeaeb2, 0x6e6e73, 0xe0443b, 0x2a9d3a,
+            0xb57d00, 0x2f7fe6, 0xaf52de, 0x1596a8, 0xd1d1d6,
+        ];
+        let mut table: Vec<u32> = (if is_dark { DARK } else { LIGHT }).iter().map(|color| 0xff000000 | color).collect();
+        // A cube of 6 by 6 by 6 colours, and then 24 grays.
+        let step = |part: u32| if part == 0 { 0 } else { 55 + part * 40 };
+        for index in 0..216 {
+            table.push(0xff000000 | step(index / 36) << 16 | step(index / 6 % 6) << 8 | step(index % 6));
+        }
+        for index in 0..24 {
+            table.push(0xff000000 | (8 + index * 10) * 0x010101);
+        }
+        let (text, back, cursor, selection) = if is_dark {
+            (0xffe5e5ea, 0xff1c1c1e, 0xffc7c7cc, 0xff3f638b)
+        } else {
+            (0xff1d1d1f, 0xffffffff, 0xff48484a, 0xffb3d7ff)
+        };
+        let mut colors = Colors {
+            table,
+            text,
+            back,
+            cursor,
+            selection,
+            cursor_text: 0,
+            selected_text: 0,
+            bold: 0,
+            guide: 0,
+            link: 0,
+            badge: if is_dark { 0x80ff453a } else { 0x80ff3b30 },
+            underline: 0,
+            found: 0xffffe066,
+            pairs: Vec::new(),
+            is_dark,
+        };
+        for (name, color) in self.own_colors(is_dark) {
+            if let Some(place) = colors.place(&name) {
+                *place = color;
+            }
+        }
+        colors
+    }
+}
+
+// ---- Colours by name, and in files ----
+
+/// The presets that come with openTerm2, and those that were imported.
+pub fn preset_names() -> Vec<String> {
+    let mut names: Vec<String> = PRESETS.iter().map(|it| String::from(it.0)).collect();
+    for entry in std::fs::read_dir(format!("{}/colors", folder())).into_iter().flatten().flatten() {
+        if let Some(name) = entry.path().file_stem().and_then(|it| it.to_str()) {
+            if !names.iter().any(|it| it == name) {
+                names.push(String::from(name));
+            }
+        }
+    }
+    names.sort_by_key(|it| it.to_lowercase());
+    names
+}
+
+/// The colours of a preset, or of a file.
+pub fn named_colors(name: &str) -> Vec<(String, u32)> {
+    if let Some(preset) = PRESETS.iter().find(|it| it.0.eq_ignore_ascii_case(name)) {
+        return presets::names().into_iter().zip(preset.1.iter().map(|color| 0xff000000 | color)).collect();
+    }
+    let own = if name.contains('/') { None } else { std::fs::read_dir(format!("{}/colors", folder())).ok() };
+    let own = own.into_iter().flatten().flatten().map(|it| it.path()).find(|it| it.file_stem().and_then(|it| it.to_str()) == Some(name));
+    let file = own.unwrap_or(std::path::PathBuf::from(full_path(name)));
+    read_colors(&std::fs::read_to_string(&file).unwrap_or(String::new()))
+}
+
+pub fn read_colors(text: &str) -> Vec<(String, u32)> {
+    if text.contains("<plist") {
+        return iterm_colors(text);
+    }
+    text.lines().filter_map(|line| split_line(line).and_then(|(name, value)| Some((String::from(name), parse_color(value)?)))).filter(|it| is_color(&it.0)).collect()
+}
+
+/// What iTerm2 calls the colours that aren't numbered.
+const ITERM: [(&str, &str); 7] = [
+    ("Background Color", "background"),
+    ("Foreground Color", "foreground"),
+    ("Bold Color", "bold_color"),
+    ("Cursor Color", "cursor"),
+    ("Cursor Text Color", "cursor_text_color"),
+    ("Selection Color", "selection_background"),
+    ("Selected Text Color", "selection_foreground"),
+];
+
+/// An `.itermcolors` file is a property list: a `<key>` with the colour's name, and a `<dict>` with its parts.
+fn iterm_colors(text: &str) -> Vec<(String, u32)> {
+    let mut colors = Vec::new();
+    let mut rest = text;
+    while let Some(end) = rest.find("</dict>") {
+        let part = &rest[..end];
+        rest = &rest[end + 7..];
+        let Some(start) = part.rfind("<dict>") else {
+            continue;
+        };
+        let Some(key) = part[..start].rfind("<key>").and_then(|at| part[at + 5..start].split("</key>").next()) else {
+            continue;
+        };
+        let component = |name: &str| -> Option<u32> {
+            let after = part[start..].split(&format!("<key>{} Component</key>", name)).nth(1)?;
+            let value = after.split("<real>").nth(1)?.split("</real>").next()?.trim().parse::<f32>().ok()?;
+            Some((value.max(0.0).min(1.0) * 255.0).round() as u32)
+        };
+        let (Some(r), Some(g), Some(b)) = (component("Red"), component("Green"), component("Blue")) else {
+            continue;
+        };
+        let name = match ITERM.iter().find(|it| it.0 == key) {
+            // The files always have these two, and iTerm2 only uses them if the profile says so.
+            Some((_, "bold_color" | "selection_foreground")) => continue,
+            Some((_, name)) => String::from(*name),
+            None => match key.strip_prefix("Ansi ").and_then(|it| it.strip_suffix(" Color")) {
+                Some(index) => format!("color{}", index),
+                None => continue,
+            },
+        };
+        colors.push((name, 0xff000000 | r << 16 | g << 8 | b));
+    }
+    colors
+}
+
+/// An `.itermcolors` file with these colours.
+pub fn write_iterm(colors: &Colors) -> String {
+    let mut text = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n",
+    );
+    let mut add = |key: &str, color: u32| {
+        text.push_str(&format!("\t<key>{}</key>\n\t<dict>\n", key));
+        text.push_str("\t\t<key>Alpha Component</key>\n\t\t<real>1</real>\n");
+        for (part, shift) in [("Blue", 0), ("Green", 8), ("Red", 16)] {
+            text.push_str(&format!("\t\t<key>{} Component</key>\n\t\t<real>{:.6}</real>\n", part, (color >> shift & 255) as f32 / 255.0));
+        }
+        text.push_str("\t\t<key>Color Space</key>\n\t\t<string>sRGB</string>\n\t</dict>\n");
+    };
+    for index in 0..16 {
+        add(&format!("Ansi {} Color", index), colors.table[index]);
+    }
+    let or = |color: u32, other: u32| if color == 0 { other } else { color };
+    add("Background Color", colors.back);
+    add("Bold Color", or(colors.bold, colors.text));
+    add("Cursor Color", colors.cursor);
+    add("Cursor Text Color", or(colors.cursor_text, colors.back));
+    add("Foreground Color", colors.text);
+    add("Selected Text Color", or(colors.selected_text, colors.text));
+    add("Selection Color", colors.selection);
+    text.push_str("</dict>\n</plist>\n");
+    text
+}

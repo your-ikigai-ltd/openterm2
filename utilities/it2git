@@ -1,0 +1,34 @@
+#!/bin/sh
+# Tells the terminal about the git repository of this folder, for the status bar, as variables of the session:
+# gitBranch, gitDirty (dirty or clean), gitPushCount, gitPullCount, gitFilesChanged, gitFilesAdded, gitFilesDeleted,
+# gitLinesAdded, gitLinesDeleted and gitState (such as merge or rebase). Outside of a repository they are empty.
+# Usage: iterm2_print_user_vars() { it2git; }     in .bashrc or .zshrc, for computers that you reach with plain ssh
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+case ${1-} in -h|--help) usage 0 ;; esac
+set_var() { osc "1337;SetUserVar=$1=$(printf %s "$2" | base64 | tr -d "\n")"; }
+export GIT_OPTIONAL_LOCKS=0
+branch= dirty= push= pull= changed= added= deleted= more= less= state=
+if folder=$(git rev-parse --git-dir 2>/dev/null) && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+  branch=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD 2>/dev/null)
+  counts=$(git rev-list --left-right --count 'HEAD...@{upstream}' 2>/dev/null) || counts="0 0"
+  push=${counts%%[!0-9]*} pull=${counts##*[!0-9]}
+  # A file in conflict makes it dirty, but doesn't count as changed.
+  eval "$(git status --porcelain --untracked-files=all 2>/dev/null | awk '
+    { what = substr($0, 1, 2); all++ }
+    what ~ /U/ || what == "AA" || what == "DD" { next }
+    what == "??" || what ~ /A/ { added++; next }
+    what ~ /D/ { deleted++; next }
+    { changed++ }
+    END { printf "all=%d changed=%d added=%d deleted=%d", all, changed, added, deleted }')"
+  dirty=clean; [ "$all" -eq 0 ] || dirty=dirty
+  eval "$(git diff HEAD --numstat --diff-filter=u 2>/dev/null | awk '{ more += $1; less += $2 } END { printf "more=%d less=%d", more, less }')"
+  for it in MERGE_HEAD:merge rebase-merge:rebase rebase-apply:rebase CHERRY_PICK_HEAD:cherry-pick REVERT_HEAD:revert BISECT_LOG:bisect; do
+    [ ! -e "$folder/${it%:*}" ] || { state=${it#*:}; break; }
+  done
+fi
+set_var gitBranch "$branch"; set_var gitDirty "$dirty"; set_var gitPushCount "$push"; set_var gitPullCount "$pull"
+set_var gitFilesChanged "$changed"; set_var gitFilesAdded "$added"; set_var gitFilesDeleted "$deleted"
+set_var gitLinesAdded "$more"; set_var gitLinesDeleted "$less"; set_var gitState "$state"

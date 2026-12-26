@@ -1,0 +1,107 @@
+//! The look, in one place. The shell draws from it, and `themes.rt` writes the GTK and Qt themes from it.
+//!
+//! Sizes are in points. Those marked "measured" are from reference/macos/reference.json.
+
+use crate::raster::Look;
+
+/// Ours, since the Mac that was measured has a notch, and its 33 points make room for that.
+pub const BAR: i32 = 26;
+pub const TITLE_BAR: i32 = 32; // measured
+pub const BUTTON: f32 = 14.0; // measured
+pub const BUTTON_X: [f32; 3] = [9.0, 32.0, 55.0]; // measured
+pub const BUTTON_Y: f32 = 9.0; // measured
+pub const TEXT: f32 = 13.0; // measured
+pub const WINDOW_RADIUS: f32 = 16.0;
+pub const CONTROL_RADIUS: f32 = 7.0;
+pub const MENU_RADIUS: f32 = 12.0;
+pub const MENU_ROW: i32 = 24;
+pub const MENU_LINE: i32 = 11;
+pub const MENU_PAD: i32 = 5;
+/// The dark strip between two Spaces.
+pub const SPACE_GAP: i32 = 24;
+
+pub const RED: u32 = 0xffff5f57;
+pub const YELLOW: u32 = 0xfffebc2e;
+pub const GREEN: u32 = 0xff28c840;
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub is_dark: bool,
+    pub accent: u32,
+    pub text: u32,
+    pub faint_text: u32,
+    /// Behind a window's content, and behind its controls.
+    pub window: u32,
+    pub sidebar: u32,
+    pub content: u32,
+    pub control: u32,
+    pub control_line: u32,
+    pub line: u32,
+    pub title_bar: u32,
+    pub menu: u32,
+    pub menu_line: u32,
+    pub bar_tint: u32,
+    pub idle_button: u32,
+}
+
+pub const LIGHT: Palette = Palette {
+    is_dark: false,
+    accent: 0xff007aff,
+    text: 0xd9000000,
+    faint_text: 0x80000000,
+    window: 0xfff5f5f7,
+    sidebar: 0xffebebef,
+    content: 0xffffffff,
+    control: 0xffffffff,
+    control_line: 0x24000000,
+    line: 0x1a000000,
+    title_bar: 0xfff5f5f7,
+    menu: 0xf7f6f6f8,
+    menu_line: 0x1f000000,
+    bar_tint: 0x59ffffff,
+    idle_button: 0xffd4d4d6,
+};
+
+pub const DARK: Palette = Palette {
+    is_dark: true,
+    accent: 0xff0a84ff,
+    text: 0xd9ffffff,
+    faint_text: 0x8cffffff,
+    window: 0xff242426,
+    sidebar: 0xff2c2c2f,
+    content: 0xff1c1c1e,
+    control: 0xff48484b,
+    control_line: 0x1fffffff,
+    line: 0x1fffffff,
+    title_bar: 0xff2a2a2d,
+    menu: 0xf72b2b2e,
+    menu_line: 0x29ffffff,
+    bar_tint: 0x59000000,
+    idle_button: 0xff57575a,
+};
+
+/// The space that macOS adds after each letter of the system font, in points. Measured at 11, 13, 14 and 17.
+pub fn tracking(size: f32) -> f32 {
+    let known = [(11.0, 0.0645), (13.0, -0.0764), (14.0, -0.1507), (17.0, -0.4319)];
+    let mut before: (f32, f32) = known[0];
+    for point in known.iter() {
+        if size <= point.0 {
+            if point.0 == before.0 {
+                return point.1;
+            }
+            return before.1 + (point.1 - before.1) * (size - before.0) / (point.0 - before.0);
+        }
+        before = *point;
+    }
+    before.1
+}
+
+/// Font smoothing as macOS has it on by default. It thickens light text more than dark text.
+pub fn look(color: u32, scale: f32) -> Look {
+    let bright = ((color >> 16) & 255) + ((color >> 8) & 255) + (color & 255) > 384;
+    if bright {
+        Look { weight: (0.16 * scale, 0.16 * scale), gamma: 0.88 }
+    } else {
+        Look { weight: (0.075 * scale, 0.075 * scale), gamma: 1.0 }
+    }
+}

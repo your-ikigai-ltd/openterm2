@@ -1,0 +1,844 @@
+//! Reads JPEG images, both the ones that come from top to bottom and progressive ones. A damaged or cut image is shown as
+//! far as it can be read, as browsers do.
+//!
+//! An image has up to four parts, such as brightness and two of colour, and some can be smaller than others. Each is cut
+//! into blocks of 8 x 8 samples, which are stored as 64 waves of rising frequency.
+
+use crate::image;
+
+/// A progressive image has about ten scans. Damaged ones could have millions, and each looks at the whole image.
+const MOST_SCANS: usize = 250;
+
+/// Where the numbers of a block go, since they are stored from low to high frequencies.
+#[rustfmt::skip]
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48,
+    41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
+    30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+type Block = [i16; 64];
+
+// ---- Bits and codes ----
+
+/// Bits, from the highest of each byte. After the last one there are zeros, and `spare` counts them.
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+    /// The next bit is the highest one.
+    held: u64,
+    count: u32,
+    spare: u32,
+}
+
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8], at: usize) -> Bits<'a> {
+        Bits { data, at, held: 0, count: 0, spare: 0 }
+    }
+
+    /// Makes sure that there are 32 bits.
+    #[inline(always)]
+    fn fill(&mut self) {
+        if self.count < 32 {
+            if let Some(bytes) = self.data.get(self.at..self.at + 4) {
+                let four = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                // Usually none of the four is 0xff, which would be a marker or have a zero after it that doesn't count.
+                if !has_ff(four) {
+                    self.held |= (four as u64) << (32 - self.count);
+                    self.count += 32;
+                    self.at += 4;
+                    return;
+                }
+            }
+            self.fill_slowly();
+        }
+    }
+
+    #[cold]
+    fn fill_slowly(&mut self) {
+        while self.count <= 56 {
+            let byte = match (self.data.get(self.at), self.data.get(self.at + 1)) {
+                (Some(0xff), Some(0)) => {
+                    self.at += 2;
+                    0xff
+                }
+                (Some(byte), _) if *byte != 0xff => {
+                    self.at += 1;
+                    *byte
+                }
+                _ => {
+                    self.spare += 8;
+                    0
+                }
+            };
+            self.held |= (byte as u64) << (56 - self.count);
+            self.count += 8;
+        }
+    }
+
+    #[inline(always)]
+    fn skip(&mut self, count: u32) {
+        self.held <<= count;
+        self.count -= count;
+    }
+
+    /// Up to 16 bits, which `fill` has made sure of.
+    #[inline(always)]
+    fn take(&mut self, count: u32) -> i32 {
+        let value = (self.held >> 32 >> (32 - count)) as i32;
+        self.skip(count);
+        value
+    }
+
+    /// A number of `size` bits. The lower half of them stands for negative ones.
+    #[inline(always)]
+    fn number(&mut self, size: u32) -> i32 {
+        let value = self.take(size);
+        if size > 0 && value < 1 << (size - 1) { value - (1 << size) + 1 } else { value }
+    }
+
+    /// Whether more bits have been taken than there were.
+    fn is_over(&self) -> bool {
+        self.count < self.spare
+    }
+}
+
+fn has_ff(four: u32) -> bool {
+    (!four).wrapping_sub(0x01010101) & four & 0x80808080 != 0
+}
+
+/// How many bits `Code::quick` looks at. Few codes are longer.
+const QUICK: u32 = 10;
+
+struct Code {
+    /// For the next bits, the symbol and the length of its code, or zero if the code is longer.
+    quick: Vec<u16>,
+    /// For the next bits, if a whole wave is in them: its number, how many zeros come before it, and the length of it all.
+    whole: Vec<i32>,
+    /// For each length, where its codes end if they are moved up to 16 bits, and what makes a code its symbol's place.
+    ends: [u32; 17],
+    places: [i32; 17],
+    symbols: Vec<u8>,
+}
+
+impl Code {
+    /// Reads a code's description, and returns how many bytes it took.
+    fn read(data: &[u8]) -> Option<(Code, usize)> {
+        let counts = data.get(..16)?;
+        let total: usize = counts.iter().map(|count| *count as usize).sum();
+        let symbols = data.get(16..16 + total)?.to_vec();
+        let mut it = Code { quick: vec![0; 1 << QUICK], whole: Vec::new(), ends: [0; 17], places: [0; 17], symbols };
+        let (mut code, mut place) = (0u32, 0usize);
+        for length in 1..=16 {
+            code <<= 1;
+            it.places[length] = place as i32 - code as i32;
+            for _ in 0..counts[length - 1] {
+                if code >= 1 << length {
+                    return None;
+                }
+                if length as u32 <= QUICK {
+                    let start = (code << (QUICK - length as u32)) as usize;
+                    it.quick[start..start + (1 << (QUICK - length as u32))].fill((it.symbols[place] as u16) << 8 | length as u16);
+                }
+                code += 1;
+                place += 1;
+            }
+            it.ends[length] = code << (16 - length);
+        }
+        it.whole = (0..1u32 << QUICK).map(|bits| it.find_whole(bits)).collect();
+        Some((it, 16 + total))
+    }
+
+    fn find_whole(&self, bits: u32) -> i32 {
+        let entry = self.quick[bits as usize] as u32;
+        let (length, run, size) = (entry & 255, entry >> 12, entry >> 8 & 15);
+        if length == 0 || size == 0 || length + size > QUICK {
+            return 0;
+        }
+        let value = (bits >> (QUICK - length - size) & ((1 << size) - 1)) as i32;
+        let value = if value < 1 << (size - 1) { value - (1 << size) + 1 } else { value };
+        value << 16 | (run << 8 | (length + size)) as i32
+    }
+
+    /// The next symbol. `fill` must have been called, and 16 bits are left for what follows it.
+    #[inline(always)]
+    fn next(&self, bits: &mut Bits) -> Option<u32> {
+        let entry = self.quick[(bits.held >> (64 - QUICK)) as usize] as u32;
+        if entry != 0 {
+            bits.skip(entry & 255);
+            return Some(entry >> 8);
+        }
+        self.next_long(bits)
+    }
+
+    fn next_long(&self, bits: &mut Bits) -> Option<u32> {
+        let next = (bits.held >> 48) as u32;
+        let length = (QUICK as usize + 1..17).find(|length| next < self.ends[*length])?;
+        let place = (next >> (16 - length)) as i32 + self.places[length];
+        bits.skip(length as u32);
+        self.symbols.get(place as usize).map(|it| *it as u32)
+    }
+}
+
+// ---- Blocks ----
+
+/// The numbers of one block from the start of an image that isn't progressive. Returns how many of them can be other than
+/// zero, or none if the data is wrong.
+#[inline(always)]
+fn read_block(bits: &mut Bits, first: &Code, rest: &Code, before: &mut i32, block: &mut Block) -> Option<usize> {
+    bits.fill();
+    let size = first.next(bits)?;
+    if size > 15 {
+        return None;
+    }
+    *before = before.wrapping_add(bits.number(size));
+    block[0] = *before as i16;
+    let (mut at, mut last) = (1, 0);
+    while at < 64 {
+        bits.fill();
+        let whole = rest.whole[(bits.held >> (64 - QUICK)) as usize];
+        if whole != 0 {
+            bits.skip(whole as u32 & 255);
+            at += (whole >> 8 & 15) as usize;
+            *block.get_mut(*ZIGZAG.get(at)? as usize)? = (whole >> 16) as i16;
+            last = at;
+            at += 1;
+            continue;
+        }
+        let symbol = rest.next(bits)?;
+        let (run, size) = (symbol as usize >> 4, symbol & 15);
+        if size == 0 {
+            if run != 15 {
+                break;
+            }
+            at += 16;
+            continue;
+        }
+        at += run;
+        *block.get_mut(*ZIGZAG.get(at)? as usize)? = bits.number(size) as i16;
+        last = at;
+        at += 1;
+    }
+    Some(last + 1)
+}
+
+/// Which waves a progressive scan has, and which bit of them is its lowest. `is_next` if it adds a bit to an earlier scan.
+#[derive(Clone, Copy)]
+struct Share {
+    from: usize,
+    to: usize,
+    low: u32,
+    is_next: bool,
+}
+
+/// The upper bits of waves. `skip` is how many blocks have none from here on.
+fn read_waves(bits: &mut Bits, code: &Code, share: Share, skip: &mut u32, block: &mut [i16]) -> Option<()> {
+    let mut at = share.from;
+    while at <= share.to {
+        bits.fill();
+        let symbol = code.next(bits)?;
+        let (run, size) = (symbol >> 4, symbol & 15);
+        if size == 0 {
+            if run < 15 {
+                *skip = (1 << run) - 1 + bits.take(run) as u32;
+                break;
+            }
+            at += 16;
+            continue;
+        }
+        at += run as usize;
+        *block.get_mut(*ZIGZAG.get(at)? as usize)? = (bits.number(size) << share.low) as i16;
+        at += 1;
+    }
+    Some(())
+}
+
+/// One more bit for the waves that are there, and waves that are new because this is their first bit.
+fn refine_waves(bits: &mut Bits, code: &Code, share: Share, skip: &mut u32, block: &mut [i16]) -> Option<()> {
+    let one = 1i16 << share.low;
+    let refine = |bits: &mut Bits, number: &mut i16| {
+        bits.fill();
+        if bits.take(1) == 1 && *number & one == 0 {
+            *number = number.wrapping_add(if *number > 0 { one } else { -one });
+        }
+    };
+    let mut at = share.from;
+    while *skip == 0 && at <= share.to {
+        bits.fill();
+        let symbol = code.next(bits)?;
+        let (mut run, size) = (symbol >> 4, symbol & 15);
+        let new = match size {
+            0 if run < 15 => {
+                *skip = (1 << run) + bits.take(run) as u32;
+                break;
+            }
+            0 => 0,
+            1 => if bits.take(1) == 1 { one } else { -one },
+            _ => return None,
+        };
+        // Goes past `run` zeros to the place of the new one, and everything else on the way gets its bit.
+        while at <= share.to {
+            let number = block.get_mut(ZIGZAG[at] as usize)?;
+            at += 1;
+            if *number != 0 {
+                refine(bits, number);
+            } else if run == 0 {
+                *number = new;
+                break;
+            } else {
+                run -= 1;
+            }
+        }
+    }
+    if *skip > 0 {
+        for place in ZIGZAG[at.min(share.to + 1)..=share.to].iter() {
+            let number = block.get_mut(*place as usize)?;
+            if *number != 0 {
+                refine(bits, number);
+            }
+        }
+        *skip -= 1;
+    }
+    Some(())
+}
+
+// ---- Waves to samples ----
+
+/// What each number of a block is multiplied with: its step, and the part of the transform that can be done beforehand.
+fn steps(table: &[u16; 64]) -> [f32; 64] {
+    let mut steps = [0.0; 64];
+    for (place, step) in steps.iter_mut().enumerate() {
+        let half = |index: usize| if index % 4 == 0 { 0.125f32.sqrt() } else { 0.5 };
+        *step = table[place] as f32 * half(place / 8) * half(place % 8);
+    }
+    steps
+}
+
+/// Turns the waves of eight lines into samples at once. The even waves are the same in both halves of a line, and the odd
+/// ones are the opposite, so only half of each is needed.
+#[inline(always)]
+fn turn(lines: &mut [[f32; 8]; 8]) {
+    // The cosines of 1/16 to 7/16 of a half turn. The fourth is part of the steps.
+    const C1: f32 = 0.980_785_28;
+    const C2: f32 = 0.923_879_53;
+    const C3: f32 = 0.831_469_6;
+    const C5: f32 = 0.555_570_23;
+    const C6: f32 = 0.382_683_43;
+    const C7: f32 = 0.195_090_32;
+    let from = *lines;
+    for i in 0..8 {
+        let (sum, difference) = (from[0][i] + from[4][i], from[0][i] - from[4][i]);
+        let (outer, inner) = (from[2][i] * C2 + from[6][i] * C6, from[2][i] * C6 - from[6][i] * C2);
+        let even = [sum + outer, difference + inner, difference - inner, sum - outer];
+        let (a, b, c, d) = (from[1][i], from[3][i], from[5][i], from[7][i]);
+        let odd = [
+            a * C1 + b * C3 + c * C5 + d * C7,
+            a * C3 - b * C7 - c * C1 - d * C5,
+            a * C5 - b * C1 + c * C7 + d * C3,
+            a * C7 - b * C5 + c * C3 - d * C1,
+        ];
+        for k in 0..4 {
+            lines[k][i] = even[k] + odd[k];
+            lines[7 - k][i] = even[k] - odd[k];
+        }
+    }
+}
+
+fn swap(lines: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut out = [[0.0; 8]; 8];
+    for (y, line) in lines.iter().enumerate() {
+        for (x, value) in line.iter().enumerate() {
+            out[x][y] = *value;
+        }
+    }
+    out
+}
+
+/// Writes a block's 8 x 8 samples. `used` is how many of its numbers can be other than zero.
+fn draw_block(block: &[i16], used: usize, steps: &[f32; 64], samples: &mut [u8], stride: usize) {
+    // Adding this leaves the rounded number in the lowest bits.
+    const ROUND: f32 = 12_582_912.0;
+    let sample = |value: f32| ((value + 128.0).clamp(0.0, 255.0) + ROUND).to_bits() as u8;
+    if used <= 1 {
+        let value = sample(block[0] as f32 * steps[0]);
+        for line in samples.chunks_mut(stride).take(8) {
+            line[..8].fill(value);
+        }
+        return;
+    }
+    let mut lines = [[0.0f32; 8]; 8];
+    for (line, (numbers, steps)) in lines.iter_mut().zip(block.chunks_exact(8).zip(steps.chunks_exact(8))) {
+        for i in 0..8 {
+            line[i] = numbers[i] as f32 * steps[i];
+        }
+    }
+    turn(&mut lines);
+    lines = swap(&lines);
+    turn(&mut lines);
+    lines = swap(&lines);
+    for (to, from) in samples.chunks_mut(stride).zip(lines.iter()) {
+        for (to, from) in to[..8].iter_mut().zip(from.iter()) {
+            *to = sample(*from);
+        }
+    }
+}
+
+// ---- The image ----
+
+struct Part {
+    name: u8,
+    /// How many blocks of it are in the smallest piece that has all parts.
+    across: usize,
+    down: usize,
+    table: usize,
+    steps: [f32; 64],
+    /// Its size in samples.
+    width: usize,
+    height: usize,
+    /// How many blocks are kept, which can be more than its size needs.
+    columns: usize,
+    rows: usize,
+    samples: Vec<u8>,
+    /// The blocks of a progressive image, which have to wait for its last scan.
+    blocks: Vec<i16>,
+    /// The mean of the block before, and which codes this scan uses.
+    before: i32,
+    first: usize,
+    rest: usize,
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    width: usize,
+    height: usize,
+    across: usize,
+    down: usize,
+    is_progressive: bool,
+    parts: Vec<Part>,
+    tables: [[u16; 64]; 4],
+    /// Those for the mean of a block, and those for the rest of it.
+    codes: [[Option<Code>; 4]; 2],
+    /// After how many pieces the data starts afresh.
+    restart: usize,
+    scans: usize,
+}
+
+/// Width, height and premultiplied ARGB pixels.
+pub fn decode(data: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    let mut it = Reader {
+        data,
+        width: 0,
+        height: 0,
+        across: 1,
+        down: 1,
+        is_progressive: false,
+        parts: Vec::new(),
+        tables: [[1; 64]; 4],
+        codes: [const { [const { None }; 4] }; 2],
+        restart: 0,
+        scans: 0,
+    };
+    let mut at = 2;
+    let (mut turn, mut adobe) = (1, None);
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    while let Some((marker, start)) = find_marker(data, at) {
+        // These have no body: starts and restarts, and the end.
+        if marker == 0xd9 {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xd0..=0xd8) {
+            at = start;
+            continue;
+        }
+        let Some(length) = data.get(start..start + 2).map(|it| (it[0] as usize) << 8 | it[1] as usize) else {
+            break;
+        };
+        let Some(body) = data.get(start + 2..start + length.max(2)) else {
+            break;
+        };
+        at = start + length.max(2);
+        let fine = match marker {
+            0xdb => it.read_tables(body),
+            0xc4 => it.read_codes(body),
+            0xc0 | 0xc1 | 0xc2 => it.read_frame(body, marker == 0xc2),
+            // Other ways to pack an image, which hardly any program writes.
+            0xc3 | 0xc5..=0xc7 | 0xc9..=0xcf => None,
+            0xdd if body.len() >= 2 => {
+                it.restart = (body[0] as usize) << 8 | body[1] as usize;
+                Some(())
+            }
+            0xda => it.read_scan(body, &mut at),
+            0xe1 => {
+                turn = orientation(body).unwrap_or(turn);
+                Some(())
+            }
+            0xee if body.starts_with(b"Adobe") => {
+                adobe = body.get(11).copied();
+                Some(())
+            }
+            _ => Some(()),
+        };
+        if fine.is_none() || it.scans > MOST_SCANS {
+            break;
+        }
+    }
+    if it.scans == 0 {
+        return None;
+    }
+    it.finish();
+    let pixels = it.colors(adobe);
+    Some(turned(pixels, it.width, it.height, turn))
+}
+
+/// The next marker from here on, and where its body starts.
+fn find_marker(data: &[u8], from: usize) -> Option<(u8, usize)> {
+    let mut at = from;
+    loop {
+        at += data.get(at..)?.iter().position(|byte| *byte == 0xff)? + 1;
+        match data.get(at)? {
+            0 | 0xff => {}
+            marker => return Some((*marker, at + 1)),
+        }
+    }
+}
+
+/// Which way up a camera was held, from 1 to 8. This is in the first list of an Exif block.
+fn orientation(body: &[u8]) -> Option<u8> {
+    let data = body.strip_prefix(b"Exif\0\0")?;
+    let is_little = data.starts_with(b"II");
+    let number = |at: usize, size: usize| -> Option<usize> {
+        let bytes = data.get(at..at.checked_add(size)?)?;
+        let add = |sum: usize, byte: &u8| sum << 8 | *byte as usize;
+        Some(if is_little { bytes.iter().rev().fold(0, add) } else { bytes.iter().fold(0, add) })
+    };
+    let list = number(4, 4)?;
+    let entry = (0..number(list, 2)?).map(|index| list + 2 + index * 12).find(|at| number(*at, 2) == Some(0x0112))?;
+    number(entry + 8, 2).filter(|it| (1..=8).contains(it)).map(|it| it as u8)
+}
+
+impl<'a> Reader<'a> {
+    fn read_tables(&mut self, body: &[u8]) -> Option<()> {
+        let mut rest = body;
+        while let Some((about, numbers)) = rest.split_first() {
+            let size = if about >> 4 == 0 { 1 } else { 2 };
+            let table = self.tables.get_mut((about & 15) as usize)?;
+            for (place, bytes) in ZIGZAG.iter().zip(numbers.get(..64 * size)?.chunks_exact(size)) {
+                table[*place as usize] = bytes.iter().fold(0, |sum, byte| sum << 8 | *byte as u16);
+            }
+            rest = &numbers[64 * size..];
+        }
+        Some(())
+    }
+
+    fn read_codes(&mut self, body: &[u8]) -> Option<()> {
+        let mut rest = body;
+        while let Some((about, numbers)) = rest.split_first() {
+            let (code, size) = Code::read(numbers)?;
+            *self.codes.get_mut((about >> 4) as usize)?.get_mut((about & 15) as usize)? = Some(code);
+            rest = &numbers[size..];
+        }
+        Some(())
+    }
+
+    /// The size of the image and what parts it has.
+    fn read_frame(&mut self, body: &[u8], is_progressive: bool) -> Option<()> {
+        let count = *body.get(5)? as usize;
+        let parts = body.get(6..6 + count * 3)?;
+        if body[0] != 8 || !matches!(count, 1 | 3 | 4) || !self.parts.is_empty() {
+            return None;
+        }
+        self.height = (body[1] as usize) << 8 | body[2] as usize;
+        self.width = (body[3] as usize) << 8 | body[4] as usize;
+        self.is_progressive = is_progressive;
+        if !image::is_likely(self.width, self.height, self.data.len()) {
+            return None;
+        }
+        let sizes = || parts.chunks_exact(3).map(|it| ((it[1] >> 4) as usize, (it[1] & 15) as usize));
+        if sizes().any(|(across, down)| !(1..=4).contains(&across) || !(1..=4).contains(&down)) {
+            return None;
+        }
+        self.across = sizes().map(|it| it.0).max()?;
+        self.down = sizes().map(|it| it.1).max()?;
+        // Even a block of one colour takes a bit, so this is what a small file can't be.
+        let pieces = (self.width.div_ceil(8 * self.across), self.height.div_ceil(8 * self.down));
+        let blocks: usize = sizes().map(|(across, down)| across * pieces.0 * down * pieces.1).sum();
+        if blocks > self.data.len() * 8 {
+            return None;
+        }
+        for it in parts.chunks_exact(3) {
+            let (across, down) = ((it[1] >> 4) as usize, (it[1] & 15) as usize);
+            let (columns, rows) = (across * pieces.0, down * pieces.1);
+            self.parts.push(Part {
+                name: it[0],
+                across,
+                down,
+                table: (it[2] & 3) as usize,
+                steps: [0.0; 64],
+                width: (self.width * across).div_ceil(self.across),
+                height: (self.height * down).div_ceil(self.down),
+                columns,
+                rows,
+                samples: vec![128; columns * rows * 64],
+                blocks: if is_progressive { vec![0; columns * rows * 64] } else { Vec::new() },
+                before: 0,
+                first: 0,
+                rest: 0,
+            });
+        }
+        Some(())
+    }
+
+    /// Reads a scan, which has some or all of the parts. `at` is where its data starts, and afterwards where it ends.
+    fn read_scan(&mut self, body: &[u8], at: &mut usize) -> Option<()> {
+        let count = *body.first()? as usize;
+        let about = body.get(1 + count * 2..4 + count * 2)?;
+        let mut chosen = Vec::new();
+        for it in body[1..1 + count * 2].chunks_exact(2) {
+            let index = self.parts.iter().position(|part| part.name == it[0])?;
+            if chosen.contains(&index) {
+                return None;
+            }
+            self.parts[index].first = (it[1] >> 4) as usize;
+            self.parts[index].rest = (it[1] & 15) as usize;
+            self.parts[index].steps = steps(&self.tables[self.parts[index].table]);
+            chosen.push(index);
+        }
+        let (from, to, low, is_next) = (about[0] as usize, about[1] as usize, (about[2] & 15) as u32, about[2] >> 4 != 0);
+        let share = Share { from, to, low, is_next };
+        let fits = to < 64 && low < 14 && if from == 0 { to == 0 } else { count == 1 && from <= to };
+        if chosen.is_empty() || (self.is_progressive && !fits) {
+            return None;
+        }
+        let pieces = match chosen[..] {
+            // A part on its own has only the blocks that its size needs.
+            [index] => (self.parts[index].width.div_ceil(8), self.parts[index].height.div_ceil(8)),
+            _ => (self.width.div_ceil(8 * self.across), self.height.div_ceil(8 * self.down)),
+        };
+        let total = pieces.0 * pieces.1;
+        self.scans += 1;
+        let data = self.data;
+        let mut piece = 0;
+        while piece < total {
+            let end = if self.restart > 0 { (piece + self.restart).min(total) } else { total };
+            let mut bits = Bits::new(data, *at);
+            self.parts.iter_mut().for_each(|part| part.before = 0);
+            // Wrong data ends when the next restart comes, or else the scan is over.
+            self.read_pieces(&mut bits, &chosen, share, (piece, end), pieces.0);
+            piece = end;
+            *at = bits.at;
+            match find_marker(data, *at) {
+                Some((0xd0..=0xd7, start)) => *at = start,
+                _ => break,
+            }
+        }
+        Some(())
+    }
+
+    /// Reads the pieces of a range, of which there are `wide` in a row.
+    fn read_pieces(&mut self, bits: &mut Bits, chosen: &[usize], share: Share, range: (usize, usize), wide: usize) -> Option<()> {
+        let codes = &self.codes;
+        if let ([index], true) = (chosen, self.is_progressive && share.from > 0) {
+            let part = &mut self.parts[*index];
+            let code = codes[1].get(part.rest)?.as_ref()?;
+            let (mut skip, mut piece) = (0u32, range.0);
+            while piece < range.1 {
+                if skip > 0 && !share.is_next {
+                    piece += skip as usize;
+                    skip = 0;
+                    continue;
+                }
+                let start = (piece / wide * part.columns + piece % wide) * 64;
+                let block = part.blocks.get_mut(start..start + 64)?;
+                if share.is_next {
+                    refine_waves(bits, code, share, &mut skip, block)?;
+                } else {
+                    read_waves(bits, code, share, &mut skip, block)?;
+                }
+                if bits.is_over() {
+                    return None;
+                }
+                piece += 1;
+            }
+            return Some(());
+        }
+        for piece in range.0..range.1 {
+            for index in chosen.iter() {
+                let part = &mut self.parts[*index];
+                let (across, down) = if chosen.len() == 1 { (1, 1) } else { (part.across, part.down) };
+                let first = codes[0].get(part.first)?.as_ref();
+                for block in 0..across * down {
+                    let column = piece % wide * across + block % across;
+                    let row = piece / wide * down + block / across;
+                    let place = (row * part.columns + column) * 64;
+                    if !self.is_progressive {
+                        let mut numbers = [0i16; 64];
+                        let rest = codes[1].get(part.rest)?.as_ref()?;
+                        let used = read_block(bits, first?, rest, &mut part.before, &mut numbers)?;
+                        let stride = part.columns * 8;
+                        let samples = part.samples.get_mut(row * 8 * stride + column * 8..)?;
+                        draw_block(&numbers, used, &part.steps, samples, stride);
+                        continue;
+                    }
+                    let mean = part.blocks.get_mut(place)?;
+                    bits.fill();
+                    if share.is_next {
+                        *mean |= (bits.take(1) << share.low) as i16;
+                    } else {
+                        let size = first?.next(bits).filter(|size| *size < 16)?;
+                        part.before = part.before.wrapping_add(bits.number(size));
+                        *mean = (part.before << share.low) as i16;
+                    }
+                }
+            }
+            if bits.is_over() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Draws the blocks of a progressive image.
+    fn finish(&mut self) {
+        for part in self.parts.iter_mut().filter(|part| !part.blocks.is_empty()) {
+            let stride = part.columns * 8;
+            for (index, block) in part.blocks.chunks_exact(64).enumerate() {
+                let start = index / part.columns * 8 * stride + index % part.columns * 8;
+                let used = if block[1..].iter().all(|it| *it == 0) { 1 } else { 64 };
+                draw_block(block, used, &part.steps, &mut part.samples[start..], stride);
+            }
+            part.blocks = Vec::new();
+        }
+    }
+
+    /// Makes all parts as large as the image, and their samples colours.
+    fn colors(&self, adobe: Option<u8>) -> Vec<u32> {
+        let names: Vec<u8> = self.parts.iter().map(|part| part.name).collect();
+        let is_plain = match adobe {
+            Some(kind) => kind == 0,
+            None => names == b"RGB" || names.len() == 4,
+        };
+        let mut pixels = vec![0u32; self.width * self.height];
+        let mut lines = vec![vec![0u8; self.width + 8]; self.parts.len()];
+        for (y, out) in pixels.chunks_exact_mut(self.width).enumerate() {
+            for (part, line) in self.parts.iter().zip(lines.iter_mut()) {
+                part.line(y, (self.across, self.down), line);
+            }
+            match &lines[..] {
+                [gray] => {
+                    for (out, gray) in out.iter_mut().zip(gray.iter()) {
+                        *out = 0xff000000 | *gray as u32 * 0x010101;
+                    }
+                }
+                [a, b, c, rest @ ..] => {
+                    let colors = out.iter_mut().zip(a.iter().zip(b.iter().zip(c.iter())));
+                    if is_plain {
+                        colors.for_each(|(out, (r, (g, b)))| *out = rgb(*r as i32, *g as i32, *b as i32));
+                    } else {
+                        colors.for_each(|(out, (y, (blue, red)))| *out = from_yuv(*y, *blue, *red));
+                    }
+                    if let [black] = rest {
+                        // Print colours are stored as how much light is left, or as the opposite if they come from brightness.
+                        for (out, black) in out.iter_mut().zip(black.iter()) {
+                            let color = if is_plain { *out } else { !*out };
+                            let part = |shift: u32| ((color >> shift & 255) * *black as u32 + 127) / 255;
+                            *out = 0xff000000 | part(16) << 16 | part(8) << 8 | part(0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        pixels
+    }
+}
+
+#[inline(always)]
+fn rgb(r: i32, g: i32, b: i32) -> u32 {
+    (0xff000000u32 as i32 | r << 16 | g << 8 | b) as u32
+}
+
+/// From brightness, and how much bluer and redder than gray it is.
+#[inline(always)]
+fn from_yuv(y: u8, blue: u8, red: u8) -> u32 {
+    let (y, blue, red) = (((y as i32) << 16) + (1 << 15), blue as i32 - 128, red as i32 - 128);
+    let part = |value: i32| (value >> 16).clamp(0, 255);
+    rgb(part(y + 91881 * red), part(y - 22554 * blue - 46802 * red), part(y + 116130 * blue))
+}
+
+impl Part {
+    /// One line of the image. A part of half the size has its samples in the middle of two pixels, so each pixel is made
+    /// of three quarters of the nearest sample and a quarter of the next one.
+    fn line(&self, y: usize, (across, down): (usize, usize), out: &mut [u8]) {
+        let stride = self.columns * 8;
+        let row = |at: usize| &self.samples[at.min(self.height - 1) * stride..][..self.width];
+        // Others don't blend a part that is only one or two samples wide.
+        let is_half = (across == self.across * 2 && self.width > 2, down == self.down * 2);
+        let near = row(y * self.down / down);
+        let far = if y % 2 == 0 { row((y / 2).saturating_sub(1)) } else { row(y / 2 + 1) };
+        let last = self.width - 1;
+        match is_half {
+            (false, false) if across == self.across => out[..self.width].copy_from_slice(near),
+            (false, true) if across == self.across => {
+                let round = if y % 2 == 0 { 1 } else { 2 };
+                for (out, (near, far)) in out.iter_mut().zip(near.iter().zip(far.iter())) {
+                    *out = ((*near as u32 * 3 + *far as u32 + round) >> 2) as u8;
+                }
+            }
+            (true, false) => {
+                let sample = |at: usize| near[at] as u32;
+                for (x, out) in out.chunks_exact_mut(2).take(self.width).enumerate() {
+                    let here = sample(x) * 3;
+                    out[0] = ((here + sample(x.saturating_sub(1)) + 1) >> 2) as u8;
+                    out[1] = ((here + sample((x + 1).min(last)) + 2) >> 2) as u8;
+                }
+            }
+            (true, true) => {
+                let sample = |at: usize| near[at] as u32 * 3 + far[at] as u32;
+                let (mut before, mut here) = (sample(0), sample(0));
+                for (x, out) in out.chunks_exact_mut(2).take(self.width).enumerate() {
+                    let after = sample((x + 1).min(last));
+                    out[0] = ((here * 3 + before + 8) >> 4) as u8;
+                    out[1] = ((here * 3 + after + 7) >> 4) as u8;
+                    (before, here) = (here, after);
+                }
+            }
+            _ => {
+                for (x, out) in out.iter_mut().enumerate() {
+                    *out = near[(x * self.across / across).min(last)];
+                }
+            }
+        }
+    }
+}
+
+/// Turns and mirrors an image, so that it is the right way up.
+fn turned(pixels: Vec<u32>, width: usize, height: usize, turn: u8) -> (usize, usize, Vec<u32>) {
+    if turn < 2 {
+        return (width, height, pixels);
+    }
+    let (wide, tall) = if turn < 5 { (width, height) } else { (height, width) };
+    let mut out = vec![0u32; pixels.len()];
+    // In small squares, since the lines of one are the columns of the other and memory is read in lines.
+    const SIDE: usize = 32;
+    for top in (0..tall).step_by(SIDE) {
+        for left in (0..wide).step_by(SIDE) {
+            for y in top..(top + SIDE).min(tall) {
+                for x in left..(left + SIDE).min(wide) {
+                    let (from_x, from_y) = match turn {
+                        2 => (width - 1 - x, y),
+                        3 => (width - 1 - x, height - 1 - y),
+                        4 => (x, height - 1 - y),
+                        5 => (y, x),
+                        6 => (y, height - 1 - x),
+                        7 => (width - 1 - y, height - 1 - x),
+                        _ => (width - 1 - y, x),
+                    };
+                    out[y * wide + x] = pixels[from_y * width + from_x];
+                }
+            }
+        }
+    }
+    (wide, tall, out)
+}

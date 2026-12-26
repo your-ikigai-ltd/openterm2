@@ -1,0 +1,204 @@
+//! Reads BMP images, and Windows' icons, which have BMP or PNG images inside.
+
+use crate::image;
+
+fn number(data: &[u8], at: usize, size: usize) -> Option<usize> {
+    Some(data.get(at..at.checked_add(size)?)?.iter().rev().fold(0, |sum, byte| sum << 8 | *byte as usize))
+}
+
+/// Width, height and premultiplied ARGB pixels.
+pub fn decode(data: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    let body = data.strip_prefix(b"BM")?.get(12..)?;
+    read(body, number(data, 10, 4)?.checked_sub(14), false)
+}
+
+/// The largest image of an icon, or the one with the most colours of those. A cursor is the same, but for its hot spot.
+pub fn decode_icon(data: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+    let count = number(data, 4, 2)?;
+    let mut entries: Vec<((usize, usize), &[u8])> = Vec::new();
+    for index in 0..count {
+        let at = 6 + index * 16;
+        let Some(entry) = data.get(at..at + 16) else {
+            break;
+        };
+        // 256 doesn't fit into a byte, so it is written as zero.
+        let side = |byte: u8| if byte == 0 { 256 } else { byte as usize };
+        let colors = if data[2] == 1 { number(entry, 6, 2)? } else { 0 };
+        if let Some(body) = data.get(number(entry, 12, 4)?..) {
+            entries.push(((side(entry[0]) * side(entry[1]), colors), &body[..body.len().min(number(entry, 8, 4)?)]));
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    // If the best one is damaged another may not be, but a file can name a bad one thousands of times.
+    let read = |body: &[u8]| if body.starts_with(b"\x89PNG") { image::decode(body) } else { read(body, None, true) };
+    entries.iter().take(20).find_map(|it| read(it.1))
+}
+
+/// Reads an image from its header on. `start` is where the pixels are, if it isn't right after the header and colours. In
+/// an icon the height counts twice, because a mask of clear pixels follows.
+fn read(data: &[u8], start: Option<usize>, is_icon: bool) -> Option<(usize, usize, Vec<u32>)> {
+    let header = number(data, 0, 4)?;
+    let is_old = header == 12;
+    if !is_old && !(16..=1024).contains(&header) {
+        return None;
+    }
+    // The rest of a short header counts as zeros.
+    let field = |at: usize, size: usize| if at + size <= header { number(data, at, size) } else { Some(0) };
+    let (width, height) = if is_old { (field(4, 2)?, field(6, 2)? as i32) } else { (field(4, 4)?, field(8, 4)? as u32 as i32) };
+    let depth = if is_old { field(10, 2)? } else { field(14, 2)? };
+    let packing = if is_old { 0 } else { field(16, 4)? };
+    let is_down = height < 0;
+    let height = height.unsigned_abs() as usize / if is_icon { 2 } else { 1 };
+    if width > 1 << 20 || !image::is_likely(width, height, data.len()) {
+        return None;
+    }
+
+    // Where the parts of a colour are in its bits. They are in the header, or follow a short one.
+    let is_masked = matches!(packing, 3 | 6) && matches!(depth, 16 | 32);
+    let mut after = header;
+    let mut masks = match depth {
+        16 => [0x7c00, 0x3e0, 0x1f, 0],
+        _ => [0xff0000, 0xff00, 0xff, if is_icon { 0xff000000 } else { 0 }],
+    };
+    if is_masked {
+        let count = if packing == 6 || header >= 56 { 4 } else { 3 };
+        for (index, mask) in masks.iter_mut().enumerate() {
+            *mask = if index < count { number(data, 40 + index * 4, 4)? as u32 } else { 0 };
+        }
+        if header == 40 {
+            after += count * 4;
+        }
+    }
+
+    let start = start.filter(|start| *start > after);
+    let mut colors: Vec<u32> = Vec::new();
+    if depth <= 8 {
+        let size = if is_old { 3 } else { 4 };
+        let named = field(32, 4)?;
+        let most = 1 << depth;
+        // An old file can have fewer than it should, which is seen by where the pixels start.
+        let room = start.map_or(most, |start| (start - after) / size);
+        let count = if named == 0 { most.min(room) } else { named.min(256) };
+        for it in data.get(after..)?.chunks_exact(size).take(count) {
+            colors.push(image::pixel(it[2] as u32, it[1] as u32, it[0] as u32, 255));
+        }
+        after += count * size;
+    }
+    let body = data.get(start.unwrap_or(after)..)?;
+    let color = |index: usize| colors.get(index).copied().unwrap_or(0xff000000);
+
+    let mut pixels = vec![0u32; width * height];
+    let row_of = |row: usize| if is_down { row } else { height - 1 - row };
+    if let (1, 8) | (2, 4) = (packing, depth) {
+        let indices = unpack(body, width, height, depth == 4);
+        for (row, line) in indices.chunks_exact(width).enumerate() {
+            for (to, index) in pixels[row_of(row) * width..][..width].iter_mut().zip(line.iter()) {
+                *to = color(*index as usize);
+            }
+        }
+        return Some((width, height, pixels));
+    }
+    if !(packing == 0 || is_masked) || !matches!(depth, 1 | 2 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    let stride = (width * depth).div_ceil(32) * 4;
+    let parts = masks.map(|mask| (mask, mask.trailing_zeros() % 32, mask.count_ones()));
+    let mut is_all_clear = masks[3] != 0;
+    // A cut image is shown as far as it goes. In the last line of a complete one the padding may be missing.
+    for (row, line) in body.chunks(stride).take(height).enumerate() {
+        for (x, to) in pixels[row_of(row) * width..][..width].iter_mut().enumerate() {
+            let at = x * depth / 8;
+            if at + depth / 8 > line.len() || at >= line.len() {
+                break;
+            }
+            *to = match depth {
+                24 => image::pixel(line[at + 2] as u32, line[at + 1] as u32, line[at] as u32, 255),
+                16 | 32 => {
+                    let bits = line[at..at + depth / 8].iter().rev().fold(0u32, |sum, byte| sum << 8 | *byte as u32);
+                    let part = |index: usize| {
+                        let (mask, shift, size) = parts[index];
+                        let value = (bits & mask) >> shift;
+                        match size {
+                            0 => 0,
+                            8 => value,
+                            _ => (value as u64 * 255 / ((1u64 << size) - 1)).min(255) as u32,
+                        }
+                    };
+                    let alpha = if masks[3] == 0 { 255 } else { part(3) };
+                    is_all_clear &= alpha == 0;
+                    // Until it is known whether alpha means anything the pixel isn't multiplied.
+                    alpha << 24 | part(0) << 16 | part(1) << 8 | part(2)
+                }
+                _ => color(line[at] as usize >> (8 - depth - x * depth % 8) & ((1 << depth) - 1)),
+            };
+        }
+    }
+    if masks[3] != 0 && depth >= 16 {
+        // Many programs write zeros where alpha would be, and don't mean that everything is clear.
+        for it in pixels.iter_mut() {
+            let alpha = if is_all_clear { 255 } else { *it >> 24 };
+            *it = image::pixel(*it >> 16 & 255, *it >> 8 & 255, *it & 255, alpha);
+        }
+    }
+    let has_alpha = depth == 32 && masks[3] != 0 && !is_all_clear;
+    if is_icon && !has_alpha {
+        let mask = body.get(stride * height..).unwrap_or(&[]);
+        for (row, line) in mask.chunks(width.div_ceil(32) * 4).take(height).enumerate() {
+            for (x, to) in pixels[row_of(row) * width..][..width].iter_mut().enumerate() {
+                if line.get(x / 8).map_or(false, |byte| byte >> (7 - x % 8) & 1 == 1) {
+                    *to = 0;
+                }
+            }
+        }
+    }
+    Some((width, height, pixels))
+}
+
+/// Unpacks runs of colours, into one byte for each pixel. What they leave out is colour 0.
+fn unpack(data: &[u8], width: usize, height: usize, is_half: bool) -> Vec<u8> {
+    let mut out = vec![0u8; width * height];
+    let (mut x, mut y, mut at) = (0usize, 0usize, 0usize);
+    while let (Some(count), Some(value), true) = (data.get(at), data.get(at + 1), y < height) {
+        at += 2;
+        let (count, value) = (*count as usize, *value);
+        // In the short form a byte has two pixels, first the upper half.
+        let part = |byte: u8, index: usize| match (is_half, index % 2) {
+            (false, _) => byte,
+            (true, 0) => byte >> 4,
+            _ => byte & 15,
+        };
+        let line = y * width;
+        if count > 0 {
+            for index in 0..count.min(width.saturating_sub(x)) {
+                out[line + x + index] = part(value, index);
+            }
+            x += count;
+            continue;
+        }
+        match value {
+            0 => (x, y) = (0, y + 1),
+            1 => break,
+            2 => {
+                let (Some(right), Some(up)) = (data.get(at), data.get(at + 1)) else {
+                    break;
+                };
+                (x, y) = (x + *right as usize, y + *up as usize);
+                at += 2;
+            }
+            // Pixels as they are. Their bytes are filled up to an even number.
+            _ => {
+                let count = value as usize;
+                let bytes = if is_half { count.div_ceil(2) } else { count };
+                for index in 0..count.min(width.saturating_sub(x)) {
+                    let Some(byte) = data.get(at + if is_half { index / 2 } else { index }) else {
+                        break;
+                    };
+                    out[line + x + index] = part(*byte, index);
+                }
+                x += count;
+                at += bytes.div_ceil(2) * 2;
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,2099 @@
+//! The interface for programs: JSON in lines over a Unix socket, or through the terminal from another computer. What there is
+//! and what it means is in docs/api.md.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+
+use crate::actions::Deed;
+use crate::app::{App, Broadcast, Closing, Request, panes_of};
+use crate::boards::Ask;
+use crate::config;
+use crate::expr;
+use crate::image::{from_base64, to_base64};
+use crate::json::{Json, map};
+use crate::keys::{ALT, CONTROL, LOGO, SHIFT};
+use crate::layout::Node;
+use crate::screen::{Note, TAIL};
+use crate::scripts::Function;
+use crate::session::{Grain, Place, Selection, Session};
+use crate::vars::{About, Scope};
+
+/// Where the answer of a function goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Nobody,
+    /// A client's request.
+    Client(u64, Json),
+    /// A title or a component of the status bar: the function, and the session that shows it.
+    Shown(String, u64),
+}
+
+struct Waiting {
+    call: u64,
+    answer: Answer,
+    /// The client whose function it is, or 0 for a question to the user.
+    by: u64,
+    until: f64,
+    board: u64,
+}
+
+struct Subscription {
+    id: u64,
+    event: String,
+    about: Json,
+    /// What it was told last, for those that only hear about changes.
+    told: String,
+}
+
+struct Filter {
+    id: u64,
+    patterns: Vec<Json>,
+    session: String,
+}
+
+enum Way {
+    Socket(UnixStream),
+    /// Through this session's terminal.
+    Terminal(u64),
+}
+
+struct Client {
+    id: u64,
+    way: Way,
+    incoming: Vec<u8>,
+    outgoing: Vec<u8>,
+    subscriptions: Vec<Subscription>,
+    filters: Vec<Filter>,
+}
+
+#[derive(Default)]
+pub struct Server {
+    pub path: String,
+    listener: Option<UnixListener>,
+    clients: Vec<Client>,
+    waiting: Vec<Waiting>,
+    last: u64,
+    /// The client whose request is being carried out, and the request's number. A question to the user takes it away.
+    asking: Option<(u64, Json)>,
+    /// Requests that wait for a page of the web, by a number of ours.
+    pages: Vec<(u64, (u64, Json))>,
+    page_calls: u64,
+    /// Whether programs in a session on another computer may use this, by the session.
+    allowed: BTreeMap<u64, bool>,
+    /// What they have asked while the user hasn't decided.
+    held: BTreeMap<u64, Vec<String>>,
+    /// The client that has everything for itself, and until when.
+    transaction: Option<(u64, f64)>,
+}
+
+/// The longest line of a client.
+const LONGEST: usize = 16 << 20;
+
+type Failure = (&'static str, String);
+/// Nothing means that the answer comes later.
+type Outcome = Result<Option<Json>, Failure>;
+
+fn invalid(text: &str) -> Failure {
+    ("invalid", String::from(text))
+}
+
+fn missing(what: &str, name: &str) -> Failure {
+    ("not_found", format!("there is no {} “{}”", what, name))
+}
+
+fn done() -> Outcome {
+    Ok(Some(Json::Map(Vec::new())))
+}
+
+fn some(json: Json) -> Outcome {
+    Ok(Some(json))
+}
+
+fn list(all: impl Iterator<Item = Json>) -> Json {
+    Json::List(all.collect())
+}
+
+fn id_of(number: u64) -> Json {
+    Json::from(number.to_string())
+}
+
+fn hex(color: u32) -> Json {
+    Json::from(format!("#{:06x}", color & 0xffffff))
+}
+
+fn or_null(text: &str) -> Json {
+    if text.is_empty() { Json::Null } else { Json::from(text) }
+}
+
+fn point(at: Place) -> Json {
+    map([("x", Json::from(at.1)), ("y", Json::from(at.0 as usize))])
+}
+
+fn read_point(json: Option<&Json>) -> Option<Place> {
+    let json = json?;
+    Some((json.number("y")?.max(0.0) as u64, json.number("x")?.max(0.0) as usize))
+}
+
+/// A colour in any of the forms that clients send, as the settings have it.
+fn read_color(json: &Json) -> Option<String> {
+    if let Some(text) = json.as_text() {
+        return crate::parser::parse_color(text).map(|it| format!("#{:06x}", it & 0xffffff));
+    }
+    let part = |name: &str| (json.number(&format!("{} Component", name)).unwrap_or(0.0).max(0.0).min(1.0) * 255.0).round() as u32;
+    matches!(json, Json::Map(_)).then(|| format!("#{:02x}{:02x}{:02x}", part("Red"), part("Green"), part("Blue")))
+}
+
+// ---- Keys of profiles ----
+
+/// How a value of iTerm2's profiles is written in our settings.
+#[derive(Clone, Copy)]
+enum Form {
+    Text,
+    Flag,
+    Not,
+    Number,
+    /// From 0 to 1 there, and in percent here.
+    Percent,
+    /// How much light goes through there, and how much doesn't here.
+    Opacity,
+    Color,
+    Choice(&'static [(&'static str, &'static str)]),
+}
+
+use Form::*;
+
+const KEYS: [(&str, &str, Form); 39] = [
+    ("Custom Command", "start", Choice(&[("No", "login"), ("Yes", "command"), ("Custom Shell", "custom")])),
+    ("Command", "command", Text),
+    ("Custom Directory", "start_in", Choice(&[("No", "home"), ("Yes", "folder"), ("Recycle", "reuse")])),
+    ("Working Directory", "folder", Text),
+    ("Initial Text", "send_text", Text),
+    ("Load Shell Integration Automatically", "shell_integration", Flag),
+    ("Allow Title Setting", "change_title", Flag),
+    ("Foreground Color", "foreground", Color),
+    ("Background Color", "background", Color),
+    ("Cursor Color", "cursor", Color),
+    ("Cursor Text Color", "cursor_text_color", Color),
+    ("Selection Color", "selection_background", Color),
+    ("Selected Text Color", "selection_foreground", Color),
+    ("Bold Color", "bold_color", Color),
+    ("Link Color", "link_color", Color),
+    ("Badge Color", "badge_color", Color),
+    ("Use Separate Colors for Light and Dark Mode", "separate_colors", Flag),
+    ("Use Bright Bold", "bold_bright", Flag),
+    ("Minimum Contrast", "contrast", Percent),
+    ("Horizontal Spacing", "column_width", Percent),
+    ("Vertical Spacing", "line_height", Percent),
+    ("Cursor Type", "cursor_shape", Choice(&[("0", "underline"), ("1", "bar"), ("2", "box")])),
+    ("Blinking Cursor", "cursor_blink", Flag),
+    ("Use Bold Font", "bold_font", Flag),
+    ("Use Italic Font", "italic", Flag),
+    ("Transparency", "opacity", Opacity),
+    ("Only The Default BG Color Uses Transparency", "keep_opaque", Flag),
+    ("Blur", "blur", Flag),
+    ("Columns", "columns", Number),
+    ("Rows", "rows", Number),
+    ("Scrollback Lines", "scrollback", Number),
+    ("Unlimited Scrollback", "unlimited_scrollback", Flag),
+    ("Terminal Type", "term", Text),
+    ("Mouse Reporting", "mouse_reporting", Flag),
+    ("Silence Bell", "silence_bell", Flag),
+    ("Visual Bell", "visual_bell", Flag),
+    ("Close Sessions On End", "after_end", Choice(&[("true", "close"), ("false", "keep")])),
+    ("Prompt Before Closing 2", "confirm_close", Choice(&[("0", "never"), ("1", "always"), ("2", "jobs")])),
+    ("Badge Text", "badge", Text),
+];
+
+const PREFERENCES: [(&str, &str, Form); 17] = [
+    ("CopySelection", "copy_on_select", Flag),
+    ("CopyLastNewline", "copy_newline", Flag),
+    ("AllowClipboardAccess", "clipboard_access", Flag),
+    ("TripleClickSelectsFullWrappedLines", "wrapped_lines", Flag),
+    ("WordCharacters", "word_characters", Text),
+    ("HideTab", "tab_bar_always", Not),
+    ("HideTabNumber", "tab_numbers", Not),
+    ("ShowNewOutputIndicator", "tab_news", Flag),
+    ("DimInactiveSplitPanes", "dim_panes", Flag),
+    ("DimBackgroundWindows", "dim_windows", Flag),
+    ("DimOnlyText", "dim_text_only", Flag),
+    ("SplitPaneDimmingAmount", "dim_amount", Percent),
+    ("FocusFollowsMouse", "focus_follows_mouse", Flag),
+    ("IRMemory", "replay_memory", Number),
+    ("CommandSelection", "open_links", Flag),
+    ("OnlyWhenMoreTabs", "confirm_close_many", Flag),
+    ("OpenArrangementAtStartup", "startup", Choice(&[("true", "arrangement"), ("false", "")])),
+];
+
+/// The setting for a key of iTerm2 or of our own, and how its values are written.
+fn setting_of(key: &str, table: &[(&'static str, &'static str, Form)]) -> Option<(String, Form)> {
+    if let Some(own) = table.iter().find(|it| it.0 == key) {
+        return Some((String::from(own.1), own.2));
+    }
+    // Colours by their numbers, and those for light and dark mode.
+    let (name, prefix) = match key.strip_suffix(" (Light)") {
+        Some(name) => (name, "light."),
+        None => (key.strip_suffix(" (Dark)").unwrap_or(key), ""),
+    };
+    if let Some(number) = name.strip_prefix("Ansi ").and_then(|it| it.strip_suffix(" Color")).and_then(|it| it.parse::<u8>().ok()).filter(|it| *it < 16) {
+        return Some((format!("{}color{}", prefix, number), Color));
+    }
+    if name != key {
+        return table.iter().find(|it| it.0 == name && matches!(it.2, Color)).map(|it| (format!("{}{}", prefix, it.1), Color));
+    }
+    None
+}
+
+fn to_json(value: &str, form: Form) -> Json {
+    let number = || value.parse::<f64>().unwrap_or(0.0);
+    let is_on = matches!(value, "yes" | "true" | "1" | "on");
+    match form {
+        Text => Json::from(value),
+        Flag => Json::Bool(is_on),
+        Not => Json::Bool(!is_on),
+        Number => Json::Number(number()),
+        Percent => Json::Number(number() / 100.0),
+        Opacity => Json::Number(((1.0 - number()) * 1000.0).round() / 1000.0),
+        Color => crate::parser::parse_color(value).map_or(Json::Null, hex),
+        Choice(all) => match all.iter().find(|it| it.1 == value).map(|it| it.0) {
+            Some("true") => Json::Bool(true),
+            Some("false") => Json::Bool(false),
+            Some(name) => name.parse::<f64>().map_or(Json::from(name), Json::Number),
+            None => Json::Null,
+        },
+    }
+}
+
+fn from_json(json: &Json, form: Form) -> Option<String> {
+    let flag = |on: bool| String::from(if on { "yes" } else { "no" });
+    Some(match form {
+        Text => json.plain(),
+        Flag => flag(json.as_bool()?),
+        Not => flag(!json.as_bool()?),
+        Number => json.as_number()?.to_string(),
+        Percent => (json.as_number()? * 100.0).round().to_string(),
+        Opacity => (1.0 - json.as_number()?).max(0.1).min(1.0).to_string(),
+        Color => read_color(json)?,
+        Choice(all) => String::from(all.iter().find(|it| it.0 == json.plain())?.1),
+    })
+}
+
+/// "NAME SIZE", where the name can have spaces too.
+fn read_font(text: &str) -> (String, String) {
+    match text.rsplit_once(' ') {
+        Some((name, size)) if size.parse::<f64>().is_ok() => (String::from(name), String::from(size)),
+        _ => (String::from(text), String::new()),
+    }
+}
+
+impl App {
+    // ---- Connections ----
+
+    pub fn start_server(&mut self) {
+        if !self.config.is_on("api") {
+            return;
+        }
+        let Some(folder) = std::env::var("XDG_RUNTIME_DIR").ok().filter(|it| !it.is_empty()).map(|it| format!("{}/openterm2", it)) else {
+            return;
+        };
+        // Only the user may come in: the folder keeps everybody else out before the socket is there.
+        let _ = std::fs::create_dir_all(&folder);
+        let is_ours = std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).is_ok();
+        let path = format!("{}/{}.sock", folder, std::process::id());
+        let _ = std::fs::remove_file(&path);
+        let Some(listener) = UnixListener::bind(&path).ok().filter(|_| is_ours) else {
+            return self.log_problem("The socket for programs can't be opened");
+        };
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if listener.set_nonblocking(true).is_ok() {
+            self.requests.push(Request::Watch(listener.as_raw_fd(), true));
+            self.server.path = path;
+            self.server.listener = Some(listener);
+        }
+    }
+
+    pub fn stop_server(&mut self) {
+        if self.server.listener.take().is_some() {
+            let _ = std::fs::remove_file(&self.server.path);
+        }
+    }
+
+    /// Something came from a program. Returns whether the descriptor is one of ours.
+    pub fn server_ready(&mut self, fd: i32) -> bool {
+        if self.server.listener.as_ref().map(|it| it.as_raw_fd()) == Some(fd) {
+            while let Some((stream, _)) = self.server.listener.as_ref().and_then(|it| it.accept().ok()) {
+                if stream.set_nonblocking(true).is_ok() {
+                    self.requests.push(Request::Watch(stream.as_raw_fd(), true));
+                    self.new_client(Way::Socket(stream));
+                }
+            }
+            return true;
+        }
+        let is_it = |it: &Client| matches!(&it.way, Way::Socket(stream) if stream.as_raw_fd() == fd);
+        let Some(client) = self.server.clients.iter_mut().find(|it| is_it(it)) else {
+            return false;
+        };
+        let id = client.id;
+        let mut room = [0u8; 65536];
+        let mut is_over = false;
+        if let Way::Socket(stream) = &mut client.way {
+            loop {
+                match stream.read(&mut room) {
+                    Ok(0) => {
+                        is_over = true;
+                        break;
+                    }
+                    Ok(count) => client.incoming.extend_from_slice(&room[..count]),
+                    Err(why) => {
+                        is_over = why.kind() != std::io::ErrorKind::WouldBlock;
+                        break;
+                    }
+                }
+                if client.incoming.len() > LONGEST {
+                    is_over = true;
+                    break;
+                }
+            }
+        }
+        self.read_lines(id);
+        if is_over {
+            self.client_gone(id);
+        }
+        true
+    }
+
+    fn new_client(&mut self, way: Way) -> u64 {
+        self.server.last += 1;
+        let id = self.server.last;
+        self.server.clients.push(Client { id, way, incoming: Vec::new(), outgoing: Vec::new(), subscriptions: Vec::new(), filters: Vec::new() });
+        id
+    }
+
+    fn client_gone(&mut self, id: u64) {
+        let Some(at) = self.server.clients.iter().position(|it| it.id == id) else {
+            return;
+        };
+        let client = self.server.clients.remove(at);
+        if let Way::Socket(stream) = &client.way {
+            self.requests.push(Request::Watch(stream.as_raw_fd(), false));
+        }
+        self.scripts.functions.retain(|it| it.client != id);
+        self.end_transaction(id);
+        // Whoever waits for its functions hears that they are gone.
+        let open: Vec<u64> = self.server.waiting.iter().filter(|it| it.by == id).map(|it| it.call).collect();
+        open.into_iter().for_each(|it| self.call_failed(it, "the script has ended"));
+        self.server.waiting.retain(|it| !matches!(&it.answer, Answer::Client(client, _) if *client == id));
+    }
+
+    fn end_transaction(&mut self, id: u64) {
+        if self.server.transaction.map(|it| it.0) == Some(id) {
+            self.server.transaction = None;
+            let others: Vec<u64> = self.server.clients.iter().map(|it| it.id).collect();
+            others.into_iter().for_each(|it| self.read_lines(it));
+        }
+    }
+
+    /// Whether a client has everything for itself, so that nothing else may change now.
+    pub fn is_in_transaction(&self) -> bool {
+        self.server.transaction.is_some()
+    }
+
+    fn read_lines(&mut self, id: u64) {
+        loop {
+            // During a transaction of another one it has to wait.
+            if self.server.transaction.map_or(false, |it| it.0 != id) {
+                return;
+            }
+            let Some(client) = self.server.clients.iter_mut().find(|it| it.id == id) else {
+                return;
+            };
+            let Some(end) = client.incoming.iter().position(|it| *it == b'\n') else {
+                return;
+            };
+            let line: Vec<u8> = client.incoming.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line).into_owned();
+            if !text.trim().is_empty() {
+                self.request(id, text.trim());
+            }
+        }
+    }
+
+    fn send_client(&mut self, id: u64, json: &Json) {
+        let Some(client) = self.server.clients.iter_mut().find(|it| it.id == id) else {
+            return;
+        };
+        match &mut client.way {
+            Way::Socket(_) => {
+                client.outgoing.extend_from_slice(json.write().as_bytes());
+                client.outgoing.push(b'\n');
+                if client.outgoing.len() > 4 * LONGEST {
+                    // It doesn't read what it asked for.
+                    return self.client_gone(id);
+                }
+                self.flush_server();
+            }
+            Way::Terminal(session) => {
+                let session = *session;
+                let text = format!("\x1b]1337;Rpc={}\x1b\\", to_base64(json.write().as_bytes()));
+                if let Some(session) = self.sessions.get_mut(&session) {
+                    session.send(text.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// Sends what programs haven't read yet. Returns whether there is more.
+    pub fn flush_server(&mut self) -> bool {
+        let mut gone = Vec::new();
+        let mut has_more = false;
+        for client in self.server.clients.iter_mut() {
+            if let Way::Socket(stream) = &mut client.way {
+                while !client.outgoing.is_empty() {
+                    match stream.write(&client.outgoing) {
+                        Ok(count) if count > 0 => drop(client.outgoing.drain(..count)),
+                        Err(why) if why.kind() == std::io::ErrorKind::WouldBlock => break,
+                        _ => {
+                            gone.push(client.id);
+                            break;
+                        }
+                    }
+                }
+                has_more |= !client.outgoing.is_empty();
+            }
+        }
+        gone.into_iter().for_each(|it| self.client_gone(it));
+        has_more
+    }
+
+    // ---- Requests ----
+
+    fn request(&mut self, client: u64, text: &str) {
+        let Some(json) = Json::read(text).filter(|it| matches!(it, Json::Map(_))) else {
+            return self.send_client(client, &map([("id", Json::Null), ("error", "this isn't a JSON object".into()), ("code", "invalid".into())]));
+        };
+        if json.get("call").is_some() {
+            let call = json.number("call").unwrap_or(0.0) as u64;
+            return match json.get("error") {
+                Some(why) => self.call_failed(call, &why.plain()),
+                None => self.answer_script(call, json.get("result").cloned().unwrap_or(Json::Null)),
+            };
+        }
+        let id = json.get("id").cloned().unwrap_or(Json::Null);
+        let params = json.get("params").cloned().unwrap_or(Json::Map(Vec::new()));
+        let method = json.text("method");
+        self.server.asking = Some((client, id.clone()));
+        let outcome = self.method(client, &method, &params);
+        let is_late = self.server.asking.take().is_none();
+        self.is_fresh = false;
+        match outcome {
+            Ok(_) if is_late => {}
+            Ok(None) => {}
+            Ok(Some(result)) => self.send_client(client, &map([("id", id), ("result", result)])),
+            Err((code, why)) => self.send_client(client, &map([("id", id), ("error", why.into()), ("code", code.into())])),
+        }
+    }
+
+    /// Shares the room of a tab's splits as near as can be to what a script wants, in cells.
+    fn size_panes(&mut self, tab: &str, sizes: &[(u64, f64, f64)]) {
+        let Some((index, at)) = tab.parse().ok().and_then(|it| self.tab_place(it)) else {
+            return;
+        };
+        if let Some(root) = &mut self.windows[index].tabs[at].root {
+            root.fit(&|id| sizes.iter().find(|it| it.0 == id).map(|it| (it.1, it.2)));
+        }
+        self.arrange(index);
+    }
+
+    /// What a script in a page has returned.
+    pub fn answer_page(&mut self, call: u64, answer: Result<Json, String>) {
+        let Some(at) = self.server.pages.iter().position(|it| it.0 == call) else {
+            return;
+        };
+        let (_, (client, id)) = self.server.pages.remove(at);
+        let message = match answer {
+            Ok(value) => map([("id", id), ("result", map([("value", value)]))]),
+            Err(why) => map([("id", id), ("error", why.into()), ("code", "failed".into())]),
+        };
+        self.send_client(client, &message);
+    }
+
+    /// A request that came through a terminal. The first one of a session has to wait for the user.
+    pub fn remote_call(&mut self, session: u64, text: &str) {
+        let text = String::from_utf8_lossy(&from_base64(text.as_bytes())).into_owned();
+        if !self.config.is_on("api") {
+            return;
+        }
+        let host = self.host_key(session);
+        let known = self.server.allowed.get(&session).copied().or(self.remembered.get(&format!("remote:{}", host)).map(|it| it == "yes"));
+        match known {
+            None => {
+                let held = self.server.held.entry(session).or_default();
+                if held.len() < 64 {
+                    held.push(text);
+                }
+                self.announce(session, "", "A program in this session wants to control openTerm2. It could read and type in all of your sessions.", &[
+                    ("Allow in This Session", Deed::new("remote", "yes")),
+                    ("Always for This Computer", Deed::new("remote", "always")),
+                    ("Deny", Deed::new("remote", "no")),
+                ]);
+            }
+            Some(may) => {
+                let is_it = |it: &Client| matches!(it.way, Way::Terminal(own) if own == session);
+                let client = self.server.clients.iter().find(|it| is_it(it)).map(|it| it.id).unwrap_or_else(|| self.new_client(Way::Terminal(session)));
+                if may {
+                    self.request(client, &text);
+                } else {
+                    let id = Json::read(&text).and_then(|it| it.get("id").cloned()).unwrap_or(Json::Null);
+                    self.send_client(client, &map([("id", id), ("error", "the user doesn't allow this".into()), ("code", "denied".into())]));
+                }
+            }
+        }
+    }
+
+    /// The user has decided about a session's programs.
+    pub fn allow_remote(&mut self, session: u64, how: &str) {
+        self.server.allowed.insert(session, how != "no");
+        if how == "always" {
+            let host = self.host_key(session);
+            self.remembered.insert(format!("remote:{}", host), String::from("yes"));
+            self.save_remembered();
+        }
+        for text in self.server.held.remove(&session).unwrap_or_default() {
+            self.remote_call(session, &to_base64(text.as_bytes()));
+        }
+    }
+
+    // ---- What names mean ----
+
+    fn session_param(&self, params: &Json, client: u64) -> Result<u64, Failure> {
+        let name = params.text("session");
+        let own = self.server.clients.iter().find(|it| it.id == client).and_then(|it| if let Way::Terminal(session) = it.way { Some(session) } else { None });
+        match name.as_str() {
+            "" if own.is_some() => own.ok_or(missing("session", "")),
+            "" | "active" => self.front_session().ok_or(missing("session", "active")),
+            name => self.session_by_name(name).ok_or(missing("session", name)),
+        }
+    }
+
+    fn window_param(&self, params: &Json) -> Result<usize, Failure> {
+        match params.text("window").as_str() {
+            "" | "active" => self.front_index().ok_or(missing("window", "active")),
+            name => name.parse().ok().and_then(|it| self.window(it)).ok_or(missing("window", name)),
+        }
+    }
+
+    fn tab_param(&self, params: &Json) -> Result<(usize, usize), Failure> {
+        match params.text("tab").as_str() {
+            "" | "active" => self.front_index().map(|it| (it, self.windows[it].active)).ok_or(missing("tab", "active")),
+            name => name.parse().ok().and_then(|it| self.tab_place(it)).ok_or(missing("tab", name)),
+        }
+    }
+
+    fn profile_param(&self, name: &str) -> Result<std::rc::Rc<config::Profile>, Failure> {
+        if name.is_empty() {
+            return Ok(self.config.profiles[self.config.main].clone());
+        }
+        if self.config.has_profile(name) { Ok(self.config.profile(name)) } else { Err(missing("profile", name)) }
+    }
+
+    // ---- Descriptions ----
+
+    fn session_json(&self, id: u64) -> Json {
+        let Some(it) = self.sessions.get(&id) else {
+            return Json::Null;
+        };
+        let or_none = |id: Option<u64>| id.map_or(Json::Null, id_of);
+        map([
+            ("id", it.uuid.as_str().into()),
+            ("name", it.own_name().into()),
+            ("title", it.shown_title.as_str().into()),
+            ("columns", Json::from(it.screen.columns)),
+            ("rows", Json::from(it.screen.rows)),
+            ("tty", it.pty.as_ref().map_or(Json::Null, |it| Json::from(crate::procs::terminal(it.process)))),
+            ("pid", it.pty.as_ref().map_or(Json::Null, |it| Json::from(it.process))),
+            ("profile", it.profile.name.as_str().into()),
+            ("tab", or_none(self.tab_id_of(id))),
+            ("window", or_none(self.window_of(id).map(|it| self.windows[it].id))),
+            ("buried", Json::Bool(self.buried.contains(&id))),
+        ])
+    }
+
+    fn node_json(&self, node: &Node) -> Json {
+        match node {
+            Node::Pane(id) => map([("session", self.session_json(*id))]),
+            Node::Split { is_beside, .. } => {
+                // Splits in the same direction are one row for programs.
+                fn collect<'a>(node: &'a Node, beside: bool, to: &mut Vec<&'a Node>) {
+                    match node {
+                        Node::Split { is_beside, parts, .. } if *is_beside == beside => {
+                            collect(&parts.0, beside, to);
+                            collect(&parts.1, beside, to);
+                        }
+                        other => to.push(other),
+                    }
+                }
+                let mut all = Vec::new();
+                collect(node, *is_beside, &mut all);
+                map([("vertical", Json::Bool(*is_beside)), ("children", list(all.into_iter().map(|it| self.node_json(it))))])
+            }
+        }
+    }
+
+    fn group_json(&self, index: usize, group: u64) -> Json {
+        self.windows[index].groups.iter().find(|it| it.id == group).map_or(Json::Null, |it| map([("id", id_of(it.id)), ("name", it.name.as_str().into()), ("color", hex(it.color)), ("collapsed", Json::Bool(it.is_collapsed))]))
+    }
+
+    fn tab_json(&self, index: usize, at: usize) -> Json {
+        let tab = &self.windows[index].tabs[at];
+        let root = tab.root.as_ref().map_or(Json::Null, |it| match self.node_json(it) {
+            // One pane is a row with one child.
+            own if own.get("session").is_some() => map([("vertical", Json::Bool(true)), ("children", Json::List(vec![own]))]),
+            own => own,
+        });
+        map([
+            ("id", id_of(tab.id)),
+            ("title", self.sessions.get(&tab.active).map_or(Json::from(""), |it| it.shown_title.as_str().into())),
+            ("active_session", self.name_of_session(tab.active)),
+            ("root", root),
+            ("minimized", list(tab.floats.iter().map(|it| self.session_json(it.id)))),
+            ("group", self.group_json(index, tab.group)),
+            ("tmux_window", tab.tmux.map_or(Json::Null, |it| Json::from(format!("@{}", it.1)))),
+            ("tmux_connection", tab.tmux.and_then(|it| self.tmux_name(it.0)).map_or(Json::Null, Json::from)),
+        ])
+    }
+
+    fn frame_json(&self, index: usize) -> Json {
+        let window = &self.windows[index];
+        // No program knows where a window is on Wayland.
+        map([("x", Json::Null), ("y", Json::Null), ("width", Json::Number(window.width as f64)), ("height", Json::Number(window.height as f64))])
+    }
+
+    fn window_json(&self, index: usize) -> Json {
+        let window = &self.windows[index];
+        map([
+            ("id", id_of(window.id)),
+            ("number", Json::from(index)),
+            ("title", window.title.as_str().into()),
+            ("frame", self.frame_json(index)),
+            ("style", if window.style.is_empty() { "normal".into() } else { window.style.as_str().into() }),
+            ("fullscreen", Json::Bool(window.is_full)),
+            ("active_tab", window.tabs.get(window.active).map_or(Json::Null, |it| id_of(it.id))),
+            ("tabs", list((0..window.tabs.len()).map(|it| self.tab_json(index, it)))),
+        ])
+    }
+
+    fn domains(&self) -> Json {
+        let mut all = Vec::new();
+        for window in self.windows.iter() {
+            let ids: Vec<u64> = match &window.broadcast {
+                Broadcast::Off => Vec::new(),
+                Broadcast::Tab(tab) => window.tabs.iter().filter(|it| it.id == *tab).flat_map(panes_of).collect(),
+                Broadcast::Window => window.tabs.iter().flat_map(panes_of).collect(),
+                Broadcast::Some(ids) => ids.iter().copied().collect(),
+            };
+            if !ids.is_empty() {
+                all.push(list(ids.into_iter().map(|it| self.name_of_session(it))));
+            }
+        }
+        Json::List(all)
+    }
+
+    fn tree(&self) -> Json {
+        let front = self.front_index();
+        let tab = front.and_then(|it| self.windows[it].tabs.get(self.windows[it].active));
+        map([
+            ("windows", list((0..self.windows.len()).map(|it| self.window_json(it)))),
+            ("buried", list(self.buried.iter().map(|it| self.session_json(*it)))),
+            ("broadcast", self.domains()),
+            ("active", map([
+                ("app", Json::Bool(self.windows.iter().any(|it| it.has_focus))),
+                ("window", front.map_or(Json::Null, |it| id_of(self.windows[it].id))),
+                ("tab", tab.map_or(Json::Null, |it| id_of(it.id))),
+                ("session", tab.map_or(Json::Null, |it| self.name_of_session(it.active))),
+            ])),
+        ])
+    }
+
+    fn property(&self, profile: &config::Profile, key: &str) -> Json {
+        match key {
+            "Name" | "Guid" => return profile.name.as_str().into(),
+            "Normal Font" => {
+                let name = if profile.font.is_empty() { self.font.0.clone() } else { profile.font.clone() };
+                return format!("{} {}", name, self.points_of(profile)).into();
+            }
+            _ => {}
+        }
+        match setting_of(key, &KEYS) {
+            Some((name, form)) => to_json(profile.values.get(&name), form),
+            None if config::is_of_profile(key) => profile.values.get(key).into(),
+            None => profile.values.0.get(&format!("x.{}", key)).and_then(|it| Json::read(it)).unwrap_or(Json::Null),
+        }
+    }
+
+    fn properties(&self, profile: &config::Profile) -> Json {
+        let mut all: Vec<(String, Json)> = Vec::new();
+        for key in ["Name", "Guid", "Normal Font"].into_iter().chain(KEYS.iter().map(|it| it.0)) {
+            all.push((String::from(key), self.property(profile, key)));
+        }
+        (0..16).for_each(|it| all.push((format!("Ansi {} Color", it), self.property(profile, &format!("Ansi {} Color", it)))));
+        for (key, value) in profile.values.0.iter() {
+            if let Some(name) = key.strip_prefix("x.") {
+                all.push((String::from(name), Json::read(value).unwrap_or(Json::Null)));
+            }
+        }
+        Json::Map(all)
+    }
+
+    /// Our settings for a key and its value. What we don't know is kept under its own name.
+    fn settings_for(key: &str, value: &Json) -> Result<Vec<(String, String)>, Failure> {
+        if key == "Normal Font" {
+            let (name, size) = read_font(&value.plain());
+            return Ok(vec![(String::from("font"), name), (String::from("size"), size)]);
+        }
+        if matches!(key, "Name" | "Guid") {
+            return Ok(Vec::new());
+        }
+        match setting_of(key, &KEYS) {
+            Some((name, form)) => from_json(value, form).map(|it| vec![(name, it)]).ok_or(invalid(&format!("“{}” can't be {}", key, value.write()))),
+            None if config::is_of_profile(key) => Ok(vec![(String::from(key), value.plain())]),
+            None => Ok(vec![(format!("x.{}", key), value.write())]),
+        }
+    }
+
+    // ---- Opening something with settings of its own ----
+
+    fn own_settings(&self, params: &Json) -> Result<BTreeMap<String, String>, Failure> {
+        let mut own = BTreeMap::new();
+        if let Some(properties) = params.get("properties") {
+            for (key, value) in properties.pairs() {
+                own.extend(App::settings_for(key, value)?);
+            }
+        }
+        if !params.text("command").is_empty() {
+            own.insert(String::from("start"), String::from("command"));
+            own.insert(String::from("command"), params.text("command"));
+        }
+        if !params.text("folder").is_empty() {
+            own.insert(String::from("start_in"), String::from("folder"));
+            own.insert(String::from("folder"), params.text("folder"));
+        }
+        Ok(own)
+    }
+
+    /// Names of a session, its tab and its window.
+    fn ids_json(&self, session: u64) -> Json {
+        map([
+            ("window", self.window_of(session).map_or(Json::Null, |it| id_of(self.windows[it].id))),
+            ("tab", self.tab_id_of(session).map_or(Json::Null, id_of)),
+            ("session", self.name_of_session(session)),
+        ])
+    }
+
+    // ---- The methods ----
+
+    fn method(&mut self, client: u64, method: &str, params: &Json) -> Outcome {
+        let is_remote = self.server.clients.iter().any(|it| it.id == client && matches!(it.way, Way::Terminal(_)));
+        if is_remote && matches!(method, "register" | "unregister" | "keys.filter" | "transaction.begin") {
+            return Err(("unsupported", String::from("this only works over the socket")));
+        }
+        let (family, _) = method.split_once('.').unwrap_or((method, ""));
+        match family {
+            "session" => self.session_method(client, method, params),
+            "window" | "tab" | "tab_group" => self.window_method(method, params),
+            "selection" | "prompt" => self.text_method(client, method, params),
+            _ => self.app_method(client, method, params),
+        }
+    }
+
+    fn app_method(&mut self, client: u64, method: &str, params: &Json) -> Outcome {
+        let name = params.text("name");
+        match method {
+            "hello" => some(map([("app", "openTerm2".into()), ("version", "0.1.0".into()), ("protocol", Json::from(1)), ("pid", Json::from(std::process::id() as usize))])),
+            "subscribe" => {
+                let mut ids = Vec::new();
+                for wanted in params.get("events").map_or(&[][..], |it| it.items()) {
+                    let event = if wanted.as_text().is_some() { wanted.plain() } else { wanted.text("event") };
+                    const ALL: [&str; 10] = ["session.new", "session.end", "layout", "focus", "broadcast", "variable", "prompt", "screen", "keystroke", "custom"];
+                    if !ALL.contains(&event.as_str()) {
+                        return Err(invalid(&format!("there is no event “{}”", event)));
+                    }
+                    self.server.last += 1;
+                    let id = self.server.last;
+                    // How it is now isn't a change.
+                    let told = self.state_for(&event, wanted).0;
+                    if let Some(own) = self.server.clients.iter_mut().find(|it| it.id == client) {
+                        own.subscriptions.push(Subscription { id, event, about: wanted.clone(), told });
+                    }
+                    ids.push(Json::from(id as usize));
+                }
+                some(map([("subscriptions", Json::List(ids))]))
+            }
+            "unsubscribe" => {
+                let gone: Vec<u64> = params.get("subscriptions").map_or(&[][..], |it| it.items()).iter().filter_map(|it| it.as_number()).map(|it| it as u64).collect();
+                if let Some(own) = self.server.clients.iter_mut().find(|it| it.id == client) {
+                    own.subscriptions.retain(|it| !gone.contains(&it.id));
+                }
+                done()
+            }
+            "register" => {
+                if name.is_empty() || !name.chars().all(|it| it.is_ascii_alphanumeric() || it == '_') {
+                    return Err(invalid("a function's name has letters, digits and _"));
+                }
+                let parameters: Vec<String> = params.get("parameters").map_or(&[][..], |it| it.items()).iter().map(|it| it.plain()).collect();
+                let role = if params.text("role").is_empty() { String::from("function") } else { params.text("role") };
+                self.scripts.functions.retain(|it| !(it.name == name && it.parameters == parameters));
+                self.scripts.functions.push(Function {
+                    client,
+                    name,
+                    parameters,
+                    defaults: params.get("defaults").map_or(&[][..], |it| it.pairs()).iter().map(|it| (it.0.clone(), it.1.plain())).collect(),
+                    timeout: params.number("timeout").unwrap_or(5.0),
+                    role,
+                    title: params.text("title"),
+                    id: params.text("id"),
+                    component: params.get("component").cloned().unwrap_or(Json::Null),
+                    on_click: params.text("on_click"),
+                    shown: Default::default(),
+                });
+                self.menus_changed();
+                done()
+            }
+            "unregister" => {
+                self.scripts.functions.retain(|it| !(it.client == client && it.name == name));
+                self.menus_changed();
+                done()
+            }
+            "transaction.begin" => {
+                self.server.transaction = Some((client, self.now() + 5.0));
+                done()
+            }
+            "transaction.end" => {
+                self.end_transaction(client);
+                done()
+            }
+            "app.list" => some(self.tree()),
+            "app.activate" => {
+                if let Some(index) = self.front_index() {
+                    self.requests.push(Request::Raise(self.windows[index].id));
+                }
+                done()
+            }
+            "app.hide" => {
+                self.is_hidden = true;
+                self.requests.push(Request::Hide(true));
+                done()
+            }
+            "app.toggle" => {
+                // A shortcut of the desktop runs this, where apps can't ask for one. A token lets the window come to the front.
+                let (profile, token) = (params.text("profile"), params.text("token"));
+                if profile.is_empty() { self.toggle_app(&token) } else { self.toggle_hotkey_window(&profile, &token) }
+                done()
+            }
+            "app.quit" => {
+                if params.is_on("force") { self.close_all() } else { self.quit() }
+                done()
+            }
+            "app.get_theme" => {
+                let mut all: Vec<Json> = vec![if self.palette.is_dark { "dark" } else { "light" }.into()];
+                if self.config.appearance.is_empty() {
+                    all.push("automatic".into());
+                }
+                if self.config.values.get("title_bar") == "minimal" {
+                    all.push("minimal".into());
+                }
+                some(map([("theme", Json::List(all))]))
+            }
+            "app.set_theme" => {
+                let value = match params.text("theme").as_str() {
+                    "light" | "light-hc" => "light",
+                    "dark" | "dark-hc" => "dark",
+                    "automatic" | "minimal" => "",
+                    other => return Err(invalid(&format!("there is no theme “{}”", other))),
+                };
+                let is_minimal = params.text("theme") == "minimal";
+                self.set("appearance", value);
+                if is_minimal != (self.config.values.get("title_bar") == "minimal") {
+                    self.set("title_bar", if is_minimal { "minimal" } else { "regular" });
+                }
+                done()
+            }
+            "app.get_variable" => some(map([("value", self.variable(About::App, &name).unwrap_or(Json::Null))])),
+            "app.set_variable" => self.set_user_variable(About::App, params),
+            "app.invoke" => self.invoke(client, params),
+            "app.notify" => {
+                self.menu.notify(&params.text("title"), &params.text("body"));
+                done()
+            }
+            "app.apply_layout" => self.apply_layout(params),
+            "profile.list" => {
+                let wanted: Vec<String> = params.get("ids").map_or(&[][..], |it| it.items()).iter().map(|it| it.plain()).collect();
+                let names: Option<Vec<String>> = params.get("names").filter(|it| !matches!(it, Json::Null)).map(|it| it.items().iter().map(|it| it.plain()).collect());
+                let main = self.config.main;
+                let all = self.config.profiles.iter().enumerate().filter(|it| wanted.is_empty() || wanted.contains(&it.1.name)).map(|(at, it)| {
+                    let properties = match &names {
+                        Some(names) => Json::Map(names.iter().map(|key| (key.clone(), self.property(it, key))).collect()),
+                        None => self.properties(it),
+                    };
+                    map([("id", it.name.as_str().into()), ("name", it.name.as_str().into()), ("is_default", Json::Bool(at == main)), ("properties", properties)])
+                });
+                some(map([("profiles", list(all))]))
+            }
+            "profile.set" => {
+                let profile = self.profile_param(&params.text("profile"))?;
+                let mut all = Vec::new();
+                for (key, value) in params.get("properties").map_or(&[][..], |it| it.pairs()) {
+                    all.extend(App::settings_for(key, value)?);
+                }
+                all.iter().for_each(|it| self.set_in_profile(&profile.name, &it.0, &it.1));
+                done()
+            }
+            "profile.create" => {
+                if name.trim().is_empty() || self.config.has_profile(&name) {
+                    return Err(invalid("the name is empty or taken"));
+                }
+                let copy = params.text("copy");
+                let from = if copy.is_empty() { None } else { Some(self.profile_param(&copy)?) };
+                self.add_profile(&name, from.as_deref());
+                self.method(client, "profile.set", &map([("profile", name.as_str().into()), ("properties", params.get("properties").cloned().unwrap_or(Json::Map(Vec::new())))]))?;
+                some(map([("id", name.into())]))
+            }
+            "profile.delete" => {
+                let profile = self.profile_param(&params.text("profile"))?;
+                if self.config.profiles.len() < 2 {
+                    return Err(("denied", String::from("this is the only profile")));
+                }
+                self.remove_profile(&profile.name);
+                done()
+            }
+            "profile.make_default" => {
+                let profile = self.profile_param(&params.text("profile"))?;
+                self.set("default_profile", &profile.name);
+                done()
+            }
+            "color_preset.list" => some(map([("presets", list(crate::presets::PRESETS.iter().map(|it| Json::from(it.0))))])),
+            "color_preset.get" => {
+                let colors = crate::presets::colors_of(&name).ok_or(missing("preset", &name))?;
+                let key = |setting: &str| match setting.strip_prefix("color").and_then(|it| it.parse::<u8>().ok()) {
+                    Some(number) => Some(format!("Ansi {} Color", number)),
+                    None => KEYS.iter().find(|it| it.1 == setting).map(|it| String::from(it.0)),
+                };
+                let all = colors.iter().filter_map(|it| Some((key(&it.0)?, Json::from(it.1.as_str())))).collect();
+                some(map([("name", name.into()), ("colors", Json::Map(all))]))
+            }
+            "preferences.get" => {
+                let mut all = Vec::new();
+                for key in params.get("keys").map_or(&[][..], |it| it.items()).iter().map(|it| it.plain()) {
+                    let value = match setting_of(&key, &PREFERENCES) {
+                        Some((name, form)) => to_json(self.config.values.get(&name), form),
+                        None if config::is_global(&key) => self.config.values.get(&key).into(),
+                        None => self.config.values.0.get(&format!("x.{}", key)).and_then(|it| Json::read(it)).unwrap_or(Json::Null),
+                    };
+                    all.push((key, value));
+                }
+                some(map([("values", Json::Map(all))]))
+            }
+            "preferences.set" => {
+                for (key, value) in params.get("values").map_or(&[][..], |it| it.pairs()) {
+                    let (name, text) = match setting_of(key, &PREFERENCES) {
+                        Some((name, form)) => (name, if *value == Json::Null { String::new() } else { from_json(value, form).ok_or(invalid(&format!("“{}” can't be {}", key, value.write())))? }),
+                        None if config::is_global(key) => (key.clone(), value.plain()),
+                        None => (format!("x.{}", key), value.write()),
+                    };
+                    self.set(&name, &text);
+                }
+                done()
+            }
+            "arrangement.list" => some(map([("arrangements", list(crate::settings::arrangement_names().into_iter().map(Json::from)))])),
+            "arrangement.save" => {
+                let safe = name.replace(['/', '\0'], " ");
+                if safe.trim().is_empty() {
+                    return Err(invalid("an arrangement needs a name"));
+                }
+                let text = if params.text("window").is_empty() { self.arrangement(crate::keep::Detail::Full) } else { self.window_text(self.window_param(params)?) };
+                config::write_file(&format!("{}/arrangements/{}", config::folder(), safe.trim()), &text);
+                self.menus_changed();
+                done()
+            }
+            "arrangement.restore" => {
+                let text = std::fs::read_to_string(format!("{}/arrangements/{}", config::folder(), name.replace('/', " "))).map_err(|_| missing("arrangement", &name))?;
+                if self.restore_text(&text, !params.text("window").is_empty()) { done() } else { Err(("failed", String::from("there are no windows in it"))) }
+            }
+            "arrangement.delete" => {
+                std::fs::remove_file(format!("{}/arrangements/{}", config::folder(), name.replace('/', " "))).map_err(|_| missing("arrangement", &name))?;
+                self.menus_changed();
+                done()
+            }
+            "broadcast.get" => some(map([("domains", self.domains())])),
+            "broadcast.set" => {
+                let mut all: Vec<Vec<u64>> = Vec::new();
+                for domain in params.get("domains").map_or(&[][..], |it| it.items()) {
+                    let ids: Result<Vec<u64>, Failure> = domain.items().iter().map(|it| self.session_by_name(&it.plain()).ok_or(missing("session", &it.plain()))).collect();
+                    all.push(ids?);
+                }
+                for index in 0..self.windows.len() {
+                    let own = |id: &u64| self.window_of(*id) == Some(index);
+                    let ids = all.iter().find(|it| it.iter().any(own)).map(|it| it.iter().copied().collect());
+                    self.broadcast(index, ids.map_or(Broadcast::Off, Broadcast::Some));
+                }
+                done()
+            }
+            "menu.list" => some(map([("items", list(self.menu_paths().into_iter().map(|it| map([("id", it.0.into()), ("enabled", Json::Bool(it.2)), ("checked", Json::Bool(it.3))]))))])),
+            "menu.select" | "menu.state" => {
+                let wanted = params.text("item");
+                let plain = |text: &str| text.to_lowercase().replace('…', "");
+                let all = self.menu_paths();
+                let ends: Vec<_> = all.iter().filter(|it| plain(it.0.rsplit('/').next().unwrap_or("")) == plain(&wanted)).collect();
+                let item = all.iter().find(|it| plain(&it.0) == plain(&wanted)).or(if ends.len() == 1 { Some(ends[0]) } else { None }).ok_or(missing("menu item", &wanted))?.clone();
+                if method == "menu.state" {
+                    return some(map([("checked", Json::Bool(item.3)), ("enabled", Json::Bool(item.2))]));
+                }
+                if !item.2 {
+                    return Err(("failed", String::from("this can't be chosen now")));
+                }
+                self.choose(self.front, item.1);
+                done()
+            }
+            "keys.filter" => {
+                self.server.last += 1;
+                let id = self.server.last;
+                let patterns = params.get("patterns").map_or(Vec::new(), |it| it.items().to_vec());
+                if let Some(own) = self.server.clients.iter_mut().find(|it| it.id == client) {
+                    own.filters.push(Filter { id, patterns, session: params.text("session") });
+                }
+                some(map([("filter", Json::from(id as usize))]))
+            }
+            "keys.unfilter" => {
+                let gone = params.number("filter").unwrap_or(0.0) as u64;
+                if let Some(own) = self.server.clients.iter_mut().find(|it| it.id == client) {
+                    own.filters.retain(|it| it.id != gone);
+                }
+                done()
+            }
+            "tmux.list" => some(map([("connections", list(self.tmuxes.iter().map(|it| map([("id", it.name.as_str().into()), ("session", self.name_of_session(it.gateway))]))))])),
+            "tmux.send" => {
+                let wanted = params.text("connection");
+                let id = self.tmuxes.iter().find(|it| it.name == wanted).map(|it| it.id).ok_or(missing("tmux connection", &wanted))?;
+                let request = self.server.asking.take().map_or(Json::Null, |it| it.1);
+                self.tmux_ask(id, &params.text("command"), client, request);
+                Ok(None)
+            }
+            "tmux.create_window" => {
+                let wanted = params.text("connection");
+                let gateway = self.tmuxes.iter().find(|it| it.name == wanted).map(|it| it.gateway).ok_or(missing("tmux connection", &wanted))?;
+                self.tmux_action(gateway, crate::actions::Action::TmuxWindow);
+                done()
+            }
+            "tool.register" => {
+                let (id, name, address) = (params.text("id"), params.text("name"), params.text("url"));
+                if id.is_empty() || address.is_empty() {
+                    return Err(invalid("a tool needs an id and a url"));
+                }
+                let was_there = self.script_tools.iter().any(|it| it.0 == id);
+                self.script_tools.retain(|it| it.0 != id);
+                self.script_tools.push((id, if name.is_empty() { address.clone() } else { name }, address));
+                if !was_there || params.is_on("reveal") {
+                    self.open_board(crate::boards::Kind::Toolbelt, 0);
+                }
+                self.is_fresh = false;
+                done()
+            }
+            "status_bar.popover" => {
+                let session = self.session_by_name(&params.text("session")).ok_or_else(|| missing("session", &params.text("session")))?;
+                let size = |name: &str, usual: f64| params.number(name).unwrap_or(usual).max(40.0).min(2000.0) as f32;
+                self.open_board(crate::boards::Kind::Popover(params.text("html"), size("width", 300.0), size("height", 200.0)), session);
+                done()
+            }
+            "status_bar.set_unread" => {
+                let id = params.text("id");
+                let session = if params.text("session").is_empty() { 0 } else { self.session_by_name(&params.text("session")).ok_or_else(|| missing("session", &params.text("session")))? };
+                self.unread.retain(|it| it.0 != id || session != 0 && it.1 != session);
+                self.unread.push((id, session, params.number("count").unwrap_or(0.0).max(0.0) as u32));
+                for index in 0..self.windows.len() {
+                    self.windows[index].is_stale = true;
+                    self.redraw(index);
+                }
+                done()
+            }
+            "tmux.set_window_visible" => {
+                let name = params.text("connection");
+                let number = params.text("tmux_window").trim_start_matches('@').parse::<u32>().unwrap_or(u32::MAX);
+                let found = self.tmuxes.iter().map(|it| it.id).find(|it| self.tmux_name(*it).as_deref() == Some(name.as_str()));
+                let id = found.ok_or_else(|| missing("tmux connection", &name))?;
+                if self.show_tmux_window(id, number, params.is_on("visible")) { done() } else { Err(missing("tmux window", &params.text("tmux_window"))) }
+            }
+            other => Err(("unsupported", format!("there is no method “{}”", other))),
+        }
+    }
+
+    fn set_user_variable(&mut self, about: About, params: &Json) -> Outcome {
+        let name = params.text("name");
+        if !name.starts_with("user.") {
+            return Err(invalid("only variables that begin with user. can be set"));
+        }
+        self.set_variable(about, &name, params.get("value").cloned().unwrap_or(Json::Null));
+        done()
+    }
+
+    fn window_method(&mut self, method: &str, params: &Json) -> Outcome {
+        let name = params.text("name");
+        match method {
+            "window.list" => some(map([("windows", list((0..self.windows.len()).map(|it| self.window_json(it))))])),
+            "window.create" | "tab.create" => {
+                let base = self.profile_param(&params.text("profile"))?;
+                let own = self.own_settings(params)?;
+                let profile = self.config.with_own(&base, &own);
+                let known = if method == "tab.create" { Some(self.window_param(params)?) } else { None };
+                let folder = self.folder_for(&profile, None, "window");
+                self.next_own = own;
+                let index = match known {
+                    Some(index) => index,
+                    None => self.new_window(&profile, None),
+                };
+                let before = self.windows[index].active;
+                self.open_tab(index, folder, &profile);
+                self.next_own.clear();
+                let session = self.active_id(index).unwrap_or(0);
+                if let Some(at) = params.number("index").filter(|_| known.is_some()) {
+                    let (tab, window) = (self.windows[index].tabs[self.windows[index].active].id, self.windows[index].id);
+                    self.place_tab(tab, window, at.max(0.0) as usize);
+                }
+                if known.is_some() && params.get("select").and_then(|it| it.as_bool()) == Some(false) {
+                    self.show_tab(index, before);
+                }
+                some(self.ids_json(session))
+            }
+            "window.close" => {
+                let index = self.window_param(params)?;
+                if params.is_on("force") { self.close(index, Closing::Window) } else { self.ask_to_close(index, Closing::Window) }
+                done()
+            }
+            "window.activate" => {
+                let index = self.window_param(params)?;
+                self.requests.push(Request::Raise(self.windows[index].id));
+                done()
+            }
+            "window.get_frame" => some(self.frame_json(self.window_param(params)?)),
+            "window.set_frame" => {
+                let index = self.window_param(params)?;
+                if params.number("x").or(params.number("y")).is_some() && params.number("width").or(params.number("height")).is_none() {
+                    return Err(("unsupported", String::from("windows can't be moved by programs here")));
+                }
+                let window = &self.windows[index];
+                let size = (params.number("width").unwrap_or(window.width as f64), params.number("height").unwrap_or(window.height as f64));
+                self.requests.push(Request::Resize(window.id, size.0 as i32, size.1 as i32));
+                done()
+            }
+            "window.get_fullscreen" => some(map([("fullscreen", Json::Bool(self.windows[self.window_param(params)?].is_full))])),
+            "window.set_fullscreen" => {
+                let index = self.window_param(params)?;
+                let is_full = self.windows[index].is_full;
+                let wanted = params.get("fullscreen").and_then(|it| it.as_bool()).unwrap_or(!is_full);
+                if wanted != is_full {
+                    self.requests.push(Request::FullScreen(self.windows[index].id));
+                }
+                done()
+            }
+            "window.set_title" => {
+                let index = self.window_param(params)?;
+                self.windows[index].title_format = params.text("title");
+                self.windows[index].is_bar_stale = true;
+                self.refresh_title(index);
+                done()
+            }
+            "window.set_tabs" => {
+                let index = self.window_param(params)?;
+                let window = self.windows[index].id;
+                let tabs: Vec<u64> = params.get("tabs").map_or(&[][..], |it| it.items()).iter().filter_map(|it| it.plain().parse().ok()).collect();
+                if let Some(gone) = tabs.iter().find(|it| self.tab_place(**it).is_none()) {
+                    return Err(missing("tab", &gone.to_string()));
+                }
+                tabs.into_iter().enumerate().for_each(|(at, tab)| self.place_tab(tab, window, at));
+                done()
+            }
+            "window.get_variable" => {
+                let about = About::Window(self.windows[self.window_param(params)?].id);
+                some(map([("value", self.variable(about, &name).unwrap_or(Json::Null))]))
+            }
+            "window.set_variable" => {
+                let about = About::Window(self.windows[self.window_param(params)?].id);
+                self.set_user_variable(about, params)
+            }
+            "tab.list" => {
+                let only = if params.text("window").is_empty() { None } else { Some(self.window_param(params)?) };
+                let mut all = Vec::new();
+                for index in (0..self.windows.len()).filter(|it| only.map_or(true, |own| own == *it)) {
+                    for at in 0..self.windows[index].tabs.len() {
+                        let mut json = self.tab_json(index, at);
+                        json.set("window", id_of(self.windows[index].id));
+                        all.push(json);
+                    }
+                }
+                some(map([("tabs", Json::List(all))]))
+            }
+            "tab.close" => {
+                let (index, at) = self.tab_param(params)?;
+                let what = Closing::Tab(self.windows[index].tabs[at].id);
+                if params.is_on("force") { self.close(index, what) } else { self.ask_to_close(index, what) }
+                done()
+            }
+            "tab.activate" => {
+                let (index, at) = self.tab_param(params)?;
+                self.show_tab(index, at);
+                if params.get("front").and_then(|it| it.as_bool()) != Some(false) {
+                    self.requests.push(Request::Raise(self.windows[index].id));
+                }
+                done()
+            }
+            "tab.move" => {
+                let (index, at) = self.tab_param(params)?;
+                let to = if params.text("window").is_empty() { index } else { self.window_param(params)? };
+                let (tab, window) = (self.windows[index].tabs[at].id, self.windows[to].id);
+                self.place_tab(tab, window, params.number("index").unwrap_or(0.0).max(0.0) as usize);
+                done()
+            }
+            "tab.to_window" => {
+                let (index, at) = self.tab_param(params)?;
+                let window = self.tab_to_window(self.windows[index].tabs[at].id).ok_or(("failed", String::from("this is the only tab of its window")))?;
+                some(map([("window", id_of(window))]))
+            }
+            "tab.set_title" => {
+                let (index, at) = self.tab_param(params)?;
+                self.windows[index].tabs[at].title = params.text("title");
+                self.windows[index].is_bar_stale = true;
+                self.refresh_title(index);
+                self.redraw(index);
+                done()
+            }
+            "tab.select_pane" => {
+                let (index, at) = self.tab_param(params)?;
+                let (dx, dy) = match params.text("direction").as_str() {
+                    "left" => (-1, 0),
+                    "right" => (1, 0),
+                    "above" => (0, -1),
+                    "below" => (0, 1),
+                    other => return Err(invalid(&format!("there is no direction “{}”", other))),
+                };
+                let active = self.windows[index].tabs[at].active;
+                let next = crate::layout::neighbour(&self.windows[index].panes(at), active, dx, dy);
+                if let Some(next) = next {
+                    self.windows[index].tabs[at].active = next;
+                    self.window_changed(next);
+                }
+                some(map([("session", next.map_or(Json::Null, |it| self.name_of_session(it)))]))
+            }
+            "tab.set_sizes" => {
+                let sizes: Vec<(u64, f64, f64)> = params.get("sizes").map_or(&[][..], |it| it.pairs()).iter().filter_map(|(name, it)| Some((self.session_by_name(name)?, it.number("columns")?, it.number("rows")?))).collect();
+                self.size_panes(&params.text("tab"), &sizes);
+                done()
+            }
+            "tab.get_variable" | "tab.set_variable" => {
+                let (index, at) = self.tab_param(params)?;
+                let about = About::Tab(self.windows[index].tabs[at].id);
+                if method == "tab.set_variable" {
+                    return self.set_user_variable(about, params);
+                }
+                some(map([("value", self.variable(about, &name).unwrap_or(Json::Null))]))
+            }
+            "tab_group.create" => {
+                let index = self.window_param(params)?;
+                let tabs: Vec<u64> = params.get("tabs").map_or(&[][..], |it| it.items()).iter().filter_map(|it| it.plain().parse().ok()).filter(|it| self.tab_place(*it).map(|it| it.0) == Some(index)).collect();
+                let first = *tabs.first().ok_or(invalid("a group needs a tab of this window"))?;
+                let group = self.group_tab(first, &name, false).ok_or(("failed", String::from("the group can't be made")))?;
+                tabs[1..].iter().for_each(|it| self.add_to_group(*it, group));
+                if let Some(color) = params.get("color").and_then(read_color) {
+                    self.change_group(group, "color", &color);
+                }
+                some(map([("group", self.group_json(index, group))]))
+            }
+            _ => {
+                let group = params.text("group").parse::<u64>().unwrap_or(0);
+                let known = self.windows.iter().flat_map(|it| it.groups.iter()).any(|it| it.id == group);
+                if method == "tab_group.remove" {
+                    let (index, at) = self.tab_param(params)?;
+                    self.ungroup_tab(self.windows[index].tabs[at].id);
+                    return done();
+                }
+                if !known {
+                    return if method.starts_with("tab_group.") { Err(missing("group", &params.text("group"))) } else { Err(("unsupported", format!("there is no method “{}”", method))) };
+                }
+                match method {
+                    "tab_group.add" => {
+                        let (index, at) = self.tab_param(params)?;
+                        self.add_to_group(self.windows[index].tabs[at].id, group);
+                    }
+                    "tab_group.set_name" => self.change_group(group, "name", &name),
+                    "tab_group.set_color" => {
+                        let color = params.get("color").and_then(read_color).ok_or(invalid("this isn't a colour"))?;
+                        self.change_group(group, "color", &color);
+                    }
+                    "tab_group.set_collapsed" => {
+                        self.change_group(group, "collapsed", if params.is_on("collapsed") { "yes" } else { "no" });
+                        let is_now = self.windows.iter().flat_map(|it| it.groups.iter()).any(|it| it.id == group && it.is_collapsed);
+                        return some(map([("collapsed", Json::Bool(is_now))]));
+                    }
+                    other => return Err(("unsupported", format!("there is no method “{}”", other))),
+                }
+                done()
+            }
+        }
+    }
+
+    fn session_method(&mut self, client: u64, method: &str, params: &Json) -> Outcome {
+        if method == "session.list" {
+            let format = params.text("format");
+            let ids: Vec<u64> = self.sessions.keys().copied().collect();
+            let mut all = Vec::new();
+            for id in ids {
+                let mut json = self.session_json(id);
+                if !format.is_empty() {
+                    json.set("formatted", self.fill(id, &format).into());
+                }
+                all.push(json);
+            }
+            return some(map([("sessions", Json::List(all))]));
+        }
+        if method == "session.for_tmux_pane" {
+            let pane = params.number("pane").or(params.text("pane").trim_start_matches('%').parse().ok()).unwrap_or(-1.0);
+            let found = self.sessions.values().find(|it| it.tmux.map_or(false, |it| it.1 as f64 == pane)).map(|it| it.uuid.clone());
+            return some(map([("session", found.map_or(Json::Null, Json::from))]));
+        }
+        let id = self.session_param(params, client)?;
+        let index = self.window_of(id);
+        let name = params.text("name");
+        match method {
+            "session.activate" => self.reveal_session(id),
+            "session.load_url" | "session.eval_javascript" => {
+                if !self.sessions.get(&id).map_or(false, |it| it.is_web()) {
+                    return Err(("unsupported", String::from("this session isn't a web page")));
+                }
+                if !self.config.is_on("web_scripts") {
+                    return Err(("denied", String::from("the settings don't let scripts use web pages: General > Programs")));
+                }
+                if method == "session.load_url" {
+                    self.go_to(id, &params.text("url"));
+                    return done();
+                }
+                // The page answers later.
+                self.server.page_calls += 1;
+                let call = self.server.page_calls;
+                if let Some(asking) = self.server.asking.take() {
+                    self.server.pages.push((call, asking));
+                }
+                self.tell_web(id, &format!("script {} {}", call, params.text("javascript")));
+            }
+            "session.send_text" => {
+                let text = params.text("text");
+                if params.get("broadcast").and_then(|it| it.as_bool()) == Some(false) {
+                    if let Some(session) = self.sessions.get_mut(&id) {
+                        session.send(text.as_bytes());
+                    }
+                } else {
+                    self.send_to(id, text.as_bytes());
+                }
+            }
+            "session.inject" => {
+                let now = self.now();
+                let data = from_base64(params.text("data").as_bytes());
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.feed(&data, now);
+                }
+                self.output_came(id);
+            }
+            "session.read" => return some(self.sessions.get(&id).map_or(Json::Null, |it| read_session(it, params))),
+            "session.line_info" => {
+                return some(self.sessions.get(&id).map_or(Json::Null, |it| {
+                    let (screen, back) = (&it.screen, it.screen.first());
+                    map([("rows", Json::from(screen.rows)), ("scrollback", Json::from(back)), ("overflow", Json::from(screen.dropped as usize)), ("first_visible", Json::from(it.top() as usize))])
+                }));
+            }
+            "session.clear" => {
+                if let Some(index) = index {
+                    self.focus_pane(index, id);
+                    self.act(index, crate::actions::Action::ClearBuffer);
+                }
+            }
+            "session.copy" => {
+                let text = self.sessions.get(&id).and_then(|it| it.selected_text()).unwrap_or_default();
+                if !text.is_empty() {
+                    self.copy(0, text.clone());
+                }
+                return some(map([("text", text.into())]));
+            }
+            "session.split" => {
+                let index = index.ok_or(("failed", String::from("the session is buried")))?;
+                let base = if params.text("profile").is_empty() { self.sessions[&id].profile.clone() } else { self.profile_param(&params.text("profile"))? };
+                let own = self.own_settings(params)?;
+                let profile = self.config.with_own(&base, &own);
+                self.next_own = own;
+                self.split_with(index, id, &profile, params.is_on("vertical"));
+                self.next_own.clear();
+                let new = self.active_id(index).unwrap_or(id);
+                if params.is_on("before") {
+                    self.swap_panes(id, new);
+                }
+                return some(map([("session", self.name_of_session(new))]));
+            }
+            "session.close" => match index.filter(|_| !params.is_on("force")) {
+                Some(index) => self.ask_to_close(index, Closing::Pane(id)),
+                None => self.close_pane(id),
+            },
+            "session.restart" => {
+                let has_ended = self.sessions.get(&id).map_or(true, |it| it.pty.is_none());
+                if params.is_on("only_if_ended") && !has_ended {
+                    return Err(("failed", String::from("the session still runs")));
+                }
+                self.restart(id);
+            }
+            "session.bury" => if params.get("buried").and_then(|it| it.as_bool()) == Some(false) { self.unbury(id) } else { self.bury(id) },
+            "session.resize" => {
+                let index = index.ok_or(("failed", String::from("the session is buried")))?;
+                let size = (params.number("columns").unwrap_or(80.0).max(2.0) as usize, params.number("rows").unwrap_or(24.0).max(1.0) as usize);
+                self.resize_to(index, id, size.0, size.1);
+            }
+            "session.set_name" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.name = name;
+                }
+                self.refresh_texts(id);
+            }
+            "session.get_variable" => {
+                if let Some(names) = params.get("names").filter(|it| !matches!(it, Json::Null)) {
+                    let all = names.items().iter().map(|it| it.plain()).map(|it| (it.clone(), self.variable(About::Session(id), &it).unwrap_or(Json::Null))).collect();
+                    return some(map([("values", Json::Map(all))]));
+                }
+                return some(map([("value", self.variable(About::Session(id), &name).unwrap_or(Json::Null))]));
+            }
+            "session.set_variable" => return self.set_user_variable(About::Session(id), params),
+            "session.get_profile" => {
+                let profile = self.sessions[&id].profile.clone();
+                return some(map([("id", profile.name.as_str().into()), ("name", profile.name.as_str().into()), ("properties", self.properties(&profile))]));
+            }
+            "session.set_profile" => {
+                let profile = self.profile_param(&params.text("profile"))?;
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.own.clear();
+                }
+                self.use_profile(id, &profile.name);
+            }
+            "session.get_property" => {
+                let profile = self.sessions[&id].profile.clone();
+                let all = params.get("names").map_or(&[][..], |it| it.items()).iter().map(|it| it.plain()).map(|it| (it.clone(), self.property(&profile, &it))).collect();
+                return some(map([("values", Json::Map(all))]));
+            }
+            "session.set_property" => {
+                let mut all = Vec::new();
+                for (key, value) in params.get("properties").map_or(&[][..], |it| it.pairs()) {
+                    if matches!(key.as_str(), "Tab Color" | "Use Tab Color") {
+                        let color = if value.as_bool() == Some(false) { None } else { read_color(value).and_then(|it| crate::parser::parse_color(&it)) };
+                        if let Some(session) = self.sessions.get_mut(&id).filter(|_| value.as_bool() != Some(true)) {
+                            session.tab_color = color;
+                        }
+                        self.session_changed(id);
+                        continue;
+                    }
+                    all.extend(App::settings_for(key, value)?);
+                }
+                all.iter().for_each(|it| self.set_own(id, &it.0, &it.1));
+            }
+            "session.get_status" => return some(self.status_json(id)),
+            "session.set_status" => {
+                let fields: Vec<(String, Json)> = params.pairs().iter().filter(|it| it.0 != "session").cloned().collect();
+                return self.set_status_fields(id, &fields).map(Some).map_err(|why| invalid(&why));
+            }
+            "session.add_clipping" => {
+                let new = self.add_clipping(id, &params.text("type"), &params.text("title"), &params.text("detail"));
+                return some(map([("id", new.into())]));
+            }
+            "session.list_clippings" => {
+                let owner = self.clippings_owner(id);
+                let all = self.sessions.get(&owner).map_or(Vec::new(), |it| it.clippings.clone());
+                let one = |it: &crate::session::Clipping| map([("id", it.id.as_str().into()), ("type", it.kind.as_str().into()), ("title", it.title.as_str().into()), ("detail", it.detail.as_str().into())]);
+                return some(map([("clippings", list(all.iter().map(one)))]));
+            }
+            "session.delete_clipping" => self.delete_clipping(id, &params.text("id")),
+            "session.archive_clippings" => self.archive_clippings(id),
+            "session.get_note" => {
+                let note = self.sessions.get(&id).and_then(|it| it.note.clone()).unwrap_or_default();
+                return some(map([("text", note.text.into()), ("visible", Json::Bool(self.has_board("note", id))), ("collapsed", Json::Bool(note.is_collapsed))]));
+            }
+            "session.set_note" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let note = session.note.get_or_insert_with(Default::default);
+                    if let Some(text) = params.get("text").and_then(|it| it.as_text()) {
+                        note.text = String::from(text);
+                    }
+                    if let Some(on) = params.get("collapsed").and_then(|it| it.as_bool()) {
+                        note.is_collapsed = on;
+                    }
+                    if note.text.is_empty() {
+                        session.note = None;
+                    }
+                }
+                let text = params.text("text");
+                self.set_in_board("note", id, "text", &text);
+                if params.get("visible").and_then(|it| it.as_bool()).map_or(false, |it| it != self.has_board("note", id)) {
+                    self.toggle_board(crate::boards::Kind::Note, id);
+                }
+            }
+            "session.annotate" => {
+                let range = params.get("range").ok_or(invalid("range is missing"))?;
+                let (from, to) = (read_point(range.get("start")).ok_or(invalid("range has no start"))?, read_point(range.get("end")).ok_or(invalid("range has no end"))?);
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let end = if to.0 == from.0 { to.1 } else { session.screen.columns };
+                    session.screen.tag(from.0, from.1, end, Note::Annotation { text: params.text("text"), is_open: false });
+                    session.screen.touch(from.0);
+                }
+                self.stale_session(id);
+            }
+            "session.get_coprocess" => return some(map([("command", self.sessions.get(&id).and_then(|it| it.coprocess.as_ref()).map_or(Json::Null, |it| it.command.as_str().into()))])),
+            "session.run_coprocess" => {
+                let is_free = self.sessions.get(&id).map_or(false, |it| it.coprocess.is_none());
+                if is_free {
+                    self.start_coprocess(id, &params.text("command"), false);
+                }
+                return some(map([("started", Json::Bool(is_free))]));
+            }
+            "session.stop_coprocess" => {
+                let has_one = self.sessions.get(&id).map_or(false, |it| it.coprocess.is_some());
+                self.stop_coprocess(id);
+                return some(map([("stopped", Json::Bool(has_one))]));
+            }
+            other => return Err(("unsupported", format!("there is no method “{}”", other))),
+        }
+        done()
+    }
+
+    fn text_method(&mut self, client: u64, method: &str, params: &Json) -> Outcome {
+        let id = self.session_param(params, client)?;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Err(missing("session", ""));
+        };
+        let read = |json: &Json| -> Option<Selection> {
+            let range = json.get("range")?;
+            let (from, to) = (read_point(range.get("start"))?, read_point(range.get("end"))?);
+            let grain = match json.text("mode").as_str() {
+                "word" => Grain::Words,
+                "line" | "whole_line" => Grain::Lines,
+                "smart" => Grain::Smart,
+                "box" => Grain::Block,
+                _ => Grain::Letters,
+            };
+            // Letters and blocks end before the last place, and words and lines with what it is on.
+            let last = if matches!(grain, Grain::Letters | Grain::Block) { to } else { (to.0, to.1.saturating_sub(1)) };
+            Some(Selection::new(grain, from, last))
+        };
+        let wanted: Vec<Selection> = params.get("selections").map_or(&[][..], |it| it.items()).iter().filter_map(read).collect();
+        match method {
+            "selection.get" => {
+                let mut all: Vec<&Selection> = session.also.iter().collect();
+                all.extend(session.selection.iter());
+                let one = |it: &Selection| {
+                    let (from, to) = if it.anchor <= it.head { (it.anchor, it.head) } else { (it.head, it.anchor) };
+                    let mode = match it.grain {
+                        Grain::Words => "word",
+                        Grain::Lines => "line",
+                        Grain::Smart => "smart",
+                        Grain::Block => "box",
+                        _ => "character",
+                    };
+                    map([("range", map([("start", point(from)), ("end", point(if matches!(it.grain, Grain::Letters | Grain::Block) { to } else { (to.0, to.1 + 1) }))])), ("mode", mode.into()), ("columns", Json::Null), ("connected", Json::Bool(false))])
+                };
+                some(map([("selections", list(all.into_iter().map(one))), ("text", session.selected_text().unwrap_or_default().into())]))
+            }
+            "selection.set" => {
+                session.also = wanted;
+                session.selection = session.also.pop();
+                self.stale_session(id);
+                done()
+            }
+            "selection.text" => {
+                let (old, also) = (session.selection.take(), std::mem::take(&mut session.also));
+                let mut texts = Vec::new();
+                for own in wanted {
+                    session.selection = Some(own);
+                    texts.extend(session.selected_text());
+                }
+                (session.selection, session.also) = (old, also);
+                some(map([("text", texts.join("\n").into())]))
+            }
+            "prompt.list" => {
+                let all: Vec<String> = session.commands().iter().map(|it| it.1.to_string()).collect();
+                let place = |name: &str| all.iter().position(|it| *it == params.text(name));
+                let (from, to) = (place("first").unwrap_or(0), place("last").map_or(all.len(), |it| it + 1));
+                some(map([("prompts", list(all.get(from..to.max(from)).unwrap_or(&[]).iter().map(|it| it.as_str().into())))]))
+            }
+            "prompt.get" => {
+                let wanted = params.text("id").parse::<u32>().ok().or(session.commands().last().map(|it| it.1));
+                let json = wanted.and_then(|it| prompt_json(session, it)).unwrap_or(Json::Null);
+                some(map([("prompt", json)]))
+            }
+            other => Err(("unsupported", format!("there is no method “{}”", other))),
+        }
+    }
+
+    /// Checks all of a new order of panes before anything changes, and then makes it.
+    fn apply_layout(&mut self, params: &Json) -> Outcome {
+        fn read(app: &App, json: &Json, at: &str, to: &mut Vec<u64>, new: &mut Vec<Json>) -> Result<Node, Failure> {
+            let wrong = |why: &str| Err(invalid(&format!("{}: {}", at, why)));
+            if let Some(name) = json.get("session_id").and_then(|it| it.as_text()) {
+                let Some(id) = app.session_by_name(name) else {
+                    return Err(missing("session", name));
+                };
+                if to.contains(&id) {
+                    return wrong("this session is there twice");
+                }
+                to.push(id);
+                return Ok(Node::Pane(id));
+            }
+            if let Some(own) = json.get("new_session") {
+                new.push(own.clone());
+                // Those that don't exist yet count down from the highest number.
+                return Ok(Node::Pane(u64::MAX - new.len() as u64 + 1));
+            }
+            let children = json.get("children").map_or(&[][..], |it| it.items());
+            if children.len() < 2 {
+                return wrong("a split needs two children");
+            }
+            let is_beside = json.is_on("vertical");
+            let mut nodes = Vec::new();
+            for (number, child) in children.iter().enumerate() {
+                if child.get("children").is_some() && child.is_on("vertical") == is_beside {
+                    return wrong(&format!("children[{}] has the same direction", number));
+                }
+                nodes.push(read(app, child, &format!("{}.children[{}]", at, number), to, new)?);
+            }
+            let mut whole = nodes.pop().unwrap_or(Node::Pane(0));
+            let mut count = 1.0;
+            while let Some(node) = nodes.pop() {
+                count += 1.0;
+                whole = Node::Split { is_beside, share: 1.0 / count, parts: Box::new((node, whole)) };
+            }
+            Ok(whole)
+        }
+        let names = |name: &str| -> Vec<String> { params.get(name).map_or(&[][..], |it| it.items()).iter().map(|it| it.plain()).collect() };
+        let mut closing: Vec<u64> = Vec::new();
+        for name in names("close_sessions") {
+            closing.push(self.session_by_name(&name).ok_or(missing("session", &name))?);
+        }
+        for name in names("close_tabs") {
+            let (index, at) = name.parse().ok().and_then(|it| self.tab_place(it)).ok_or(missing("tab", &name))?;
+            closing.extend(panes_of(&self.windows[index].tabs[at]));
+        }
+        for name in names("close_windows") {
+            let index = name.parse().ok().and_then(|it| self.window(it)).ok_or(missing("window", &name))?;
+            closing.extend(self.windows[index].tabs.iter().flat_map(panes_of));
+        }
+        let (mut used, mut new, mut tabs) = (Vec::new(), Vec::new(), Vec::new());
+        for (number, tab) in params.get("tabs").map_or(&[][..], |it| it.items()).iter().enumerate() {
+            let name = tab.text("tab_id");
+            let id = name.parse::<u64>().ok().filter(|it| self.tab_place(*it).is_some()).ok_or(missing("tab", &name))?;
+            let root = tab.get("root").ok_or(invalid(&format!("tabs[{}].root is missing", number)))?;
+            tabs.push((id, read(self, root, &format!("tabs[{}].root", number), &mut used, &mut new)?));
+        }
+        // Nothing may get lost: whoever leaves a tab that isn't in the list has to close.
+        for window in self.windows.iter() {
+            for tab in window.tabs.iter() {
+                let is_listed = tabs.iter().any(|it| it.0 == tab.id);
+                for id in panes_of(tab) {
+                    if !is_listed && used.contains(&id) {
+                        return Err(invalid(&format!("the tab {} loses a session, but isn't in “tabs”", tab.id)));
+                    }
+                    if is_listed && !used.contains(&id) && !closing.contains(&id) {
+                        return Err(invalid(&format!("a session of the tab {} has no place", tab.id)));
+                    }
+                }
+            }
+        }
+        let mut made = Vec::new();
+        for own in new.iter() {
+            let base = self.profile_param(&own.text("profile"))?;
+            let settings = self.own_settings(own)?;
+            let profile = self.config.with_own(&base, &settings);
+            let index = tabs.first().and_then(|it| self.tab_place(it.0)).map_or(0, |it| it.0);
+            let folder = self.folder_for(&profile, None, "pane");
+            self.next_own = settings;
+            made.push(self.start_session(index, &folder, &profile));
+            self.next_own.clear();
+        }
+        for (id, mut root) in tabs {
+            root.exchange(&|it| if it > u64::MAX / 2 { made.get((u64::MAX - it) as usize).copied().unwrap_or(it) } else { it });
+            if let Some((index, at)) = self.tab_place(id) {
+                let tab = &mut self.windows[index].tabs[at];
+                let panes = root.panes();
+                tab.floats.retain(|it| !panes.contains(&it.id));
+                if !panes.contains(&tab.active) {
+                    tab.active = panes[0];
+                }
+                tab.root = Some(root);
+                tab.is_zoomed = false;
+                self.arrange(index);
+                self.refresh_title(index);
+            }
+        }
+        closing.into_iter().filter(|it| !used.contains(it)).collect::<Vec<u64>>().into_iter().for_each(|it| self.close_pane(it));
+        self.menus_changed();
+        done()
+    }
+
+    // ---- Functions of scripts ----
+
+    fn invoke(&mut self, client: u64, params: &Json) -> Outcome {
+        let about = if params.get("session").is_some() {
+            About::Session(self.session_param(params, client)?)
+        } else if params.get("tab").is_some() {
+            let (index, at) = self.tab_param(params)?;
+            About::Tab(self.windows[index].tabs[at].id)
+        } else if params.get("window").is_some() {
+            About::Window(self.windows[self.window_param(params)?].id)
+        } else {
+            About::App
+        };
+        let text = params.text("invocation");
+        // A function of a script answers later, and then so do we.
+        let known = expr::read_call(&text, &mut Scope { app: self, about, extra: Vec::new(), may_act: true });
+        if let Some((name, arguments)) = known.filter(|it| !it.0.starts_with("iterm2.") && !it.0.starts_with("openterm2.")) {
+            let at = self.find_function(&name, &arguments).ok_or(missing("function", &name))?;
+            let request = self.server.asking.take().map_or(Json::Null, |it| it.1);
+            return self.call_function(at, about, &arguments, Answer::Client(client, request)).map(|_| None).map_err(|why| ("failed", why));
+        }
+        match self.call(about, &text, Vec::new()) {
+            Ok(result) => some(map([("result", result)])),
+            Err(why) => Err(("failed", why)),
+        }
+    }
+
+    /// The values for a function's parameters: those that are given, and the defaults for the others.
+    pub fn arguments_of(&mut self, at: usize, about: About, given: &[(String, Json)]) -> Result<Vec<(String, Json)>, String> {
+        let function = self.scripts.functions[at].clone();
+        let mut all = given.to_vec();
+        for (name, source) in function.defaults.iter().filter(|it| !given.iter().any(|own| own.0 == it.0)) {
+            let (path, is_optional) = source.strip_suffix('?').map_or((source.as_str(), false), |it| (it, true));
+            let value = expr::evaluate(path, &mut Scope { app: self, about, extra: Vec::new(), may_act: false });
+            all.push((name.clone(), match value {
+                Ok(value) => value,
+                Err(_) if is_optional => Json::Null,
+                Err(why) => return Err(why),
+            }));
+        }
+        Ok(all)
+    }
+
+    pub fn call_function(&mut self, at: usize, about: About, given: &[(String, Json)], answer: Answer) -> Result<(), String> {
+        let arguments = self.arguments_of(at, about, given)?;
+        let function = &self.scripts.functions[at];
+        let (client, name, until) = (function.client, function.name.clone(), self.now() + function.timeout.max(0.1));
+        let session = match about {
+            About::Session(id) => Some(id),
+            About::Tab(id) => self.tab_place(id).map(|(index, at)| self.windows[index].tabs[at].active),
+            About::Window(id) => self.window(id).and_then(|it| self.active_id(it)),
+            About::App => None,
+        };
+        self.server.last += 1;
+        let call = self.server.last;
+        self.server.waiting.push(Waiting { call, answer, by: client, until, board: 0 });
+        let mut json = map([("call", Json::from(call as usize)), ("name", name.into()), ("params", Json::Map(arguments))]);
+        if let Some(id) = session {
+            for (name, value) in self.ids_json(id).pairs() {
+                json.set(name, value.clone());
+            }
+        }
+        self.send_client(client, &json);
+        Ok(())
+    }
+
+    /// A question to the user for a script. Returns whether a client waits for the answer, which then comes later.
+    pub fn ask_for_script(&mut self, board: u64) -> Option<u64> {
+        let (client, request) = self.server.asking.take()?;
+        self.server.last += 1;
+        let call = self.server.last;
+        self.server.waiting.push(Waiting { call, answer: Answer::Client(client, request), by: 0, until: f64::MAX, board });
+        Some(call)
+    }
+
+    /// The call that a panel's answer is for.
+    pub fn alert_closed(&mut self, board: u64, answer: usize) {
+        if let Some(call) = self.server.waiting.iter().find(|it| it.board == board && board != 0).map(|it| it.call) {
+            // The first button has this number for iTerm2's scripts.
+            self.answer_script(call, Json::from(1000 + answer));
+        }
+    }
+
+    /// A function has answered, or the user has.
+    pub fn answer_script(&mut self, call: u64, value: Json) {
+        let Some(at) = self.server.waiting.iter().position(|it| it.call == call) else {
+            return;
+        };
+        match self.server.waiting.remove(at).answer {
+            Answer::Nobody => {}
+            Answer::Client(client, id) => self.send_client(client, &map([("id", id), ("result", map([("result", value)]))])),
+            Answer::Shown(id, session) => {
+                if let Some(entry) = self.scripts.functions.iter_mut().find(|it| it.id == id).and_then(|it| it.shown.get_mut(&session)) {
+                    entry.0 = value;
+                }
+                self.refresh_texts(session);
+                self.session_changed(session);
+            }
+        }
+    }
+
+    /// The answer of tmux to a client's command.
+    pub fn answer_tmux(&mut self, client: u64, id: Json, text: &str, is_ok: bool) {
+        let json = if is_ok { map([("id", id), ("result", map([("output", text.into())]))]) } else { map([("id", id), ("error", text.into()), ("code", "failed".into())]) };
+        self.send_client(client, &json);
+    }
+
+    fn call_failed(&mut self, call: u64, why: &str) {
+        let Some(at) = self.server.waiting.iter().position(|it| it.call == call) else {
+            return;
+        };
+        match self.server.waiting.remove(at).answer {
+            Answer::Client(client, id) => self.send_client(client, &map([("id", id), ("error", why.into()), ("code", "failed".into())])),
+            _ => self.log_problem(&format!("A script's function failed: {}", why)),
+        }
+    }
+
+    /// When a function has had its time, or a transaction.
+    pub fn server_due(&self) -> Option<f64> {
+        let has_watchers = self.server.clients.iter().any(|it| it.subscriptions.iter().any(|it| matches!(it.event.as_str(), "layout" | "broadcast" | "focus" | "variable" | "screen")));
+        let due = self.server.waiting.iter().map(|it| it.until).chain(self.server.transaction.map(|it| it.1)).filter(|it| *it < f64::MAX).reduce(f64::min);
+        // Changes are told soon, but not one by one.
+        if has_watchers { Some(due.unwrap_or(f64::MAX).min(self.now() + 0.05)) } else { due }
+    }
+
+    // ---- Events ----
+
+    /// Tells the clients that want to know. `params` always has the session, if there is one.
+    pub fn server_event(&mut self, name: &str, params: &[(&str, Json)]) {
+        let name = if name == "session_ended" { "session.end" } else { name };
+        let get = |name: &str| params.iter().find(|it| it.0 == name).map_or(String::new(), |it| it.1.plain());
+        let (session, id, kind) = (get("session"), get("id"), get("kind"));
+        let front = self.front_session().map_or(String::new(), |it| self.name_of_session(it).plain());
+        let mut to = Vec::new();
+        for client in self.server.clients.iter() {
+            for own in client.subscriptions.iter().filter(|it| it.event == name) {
+                let is_there = match own.about.text("session").as_str() {
+                    "" | "all" => true,
+                    "active" => session == front,
+                    wanted => wanted.rsplit(':').next().unwrap_or("").eq_ignore_ascii_case(&session),
+                };
+                let kinds = own.about.get("kinds").map_or(&[][..], |it| it.items());
+                let is_kind = kinds.is_empty() || kinds.iter().any(|it| it.as_text() == Some(&kind));
+                let is_secret = name != "custom" || own.about.text("id") == id;
+                if is_there && is_kind && is_secret {
+                    to.push((client.id, own.id));
+                }
+            }
+        }
+        for (client, subscription) in to {
+            let all = Json::Map(params.iter().map(|it| (String::from(it.0), it.1.clone())).collect());
+            self.send_client(client, &map([("event", name.into()), ("subscription", Json::from(subscription as usize)), ("params", all)]));
+        }
+    }
+
+    /// Something about a prompt of a session: "prompt", "command" or "end".
+    pub fn prompt_event(&mut self, id: u64, kind: &str) {
+        if self.server.clients.iter().all(|it| it.subscriptions.is_empty()) {
+            return;
+        }
+        let uuid = self.name_of_session(id);
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let last = session.commands().last().map_or(0, |it| it.1);
+        let command = session.command(last).cloned().unwrap_or_default();
+        let number = Json::from(last.to_string());
+        let mut all = vec![("session", uuid), ("kind", Json::from(kind))];
+        match kind {
+            "prompt" => all.push(("prompt", prompt_json(session, last).unwrap_or(Json::Null))),
+            "command" => all.extend([("id", number), ("command", command.text.into())]),
+            _ => all.extend([("id", number), ("status", Json::from(command.status.unwrap_or(0)))]),
+        }
+        self.server_event("prompt", &all);
+    }
+
+    /// How something is now that a subscription is about: a text to compare, and what to tell.
+    fn state_for(&self, event: &str, about: &Json) -> (String, Json) {
+        let front = self.front_index();
+        let json = match event {
+            "layout" => self.tree(),
+            "broadcast" => map([("domains", self.domains())]),
+            "focus" => match front.filter(|it| self.windows[*it].has_focus) {
+                Some(index) => {
+                    let tab = self.windows[index].tabs.get(self.windows[index].active);
+                    map([("window", id_of(self.windows[index].id)), ("tab", tab.map_or(Json::Null, |it| id_of(it.id))), ("session", tab.map_or(Json::Null, |it| self.name_of_session(it.active)))])
+                }
+                None => Json::Null,
+            },
+            "variable" => {
+                let (scope, name, id) = (about.text("scope"), about.text("name"), about.text("id"));
+                let places: Vec<(String, About)> = match scope.as_str() {
+                    "app" => vec![(String::new(), About::App)],
+                    "window" => self.windows.iter().map(|it| (it.id.to_string(), About::Window(it.id))).collect(),
+                    "tab" => self.windows.iter().flat_map(|it| it.tabs.iter()).map(|it| (it.id.to_string(), About::Tab(it.id))).collect(),
+                    _ => self.sessions.values().map(|it| (it.uuid.clone(), About::Session(it.id))).collect(),
+                };
+                let active = match (scope.as_str(), front) {
+                    ("window", Some(index)) => self.windows[index].id.to_string(),
+                    ("tab", Some(index)) => self.windows[index].tabs.get(self.windows[index].active).map_or(String::new(), |it| it.id.to_string()),
+                    _ => self.front_session().map_or(String::new(), |it| self.name_of_session(it).plain()),
+                };
+                let is_wanted = |it: &String| match id.as_str() {
+                    "" | "all" => true,
+                    "active" => *it == active,
+                    own => own == it,
+                };
+                Json::Map(places.into_iter().filter(|it| is_wanted(&it.0)).map(|(id, about)| (id, self.variable(about, &name).unwrap_or(Json::Null))).collect())
+            }
+            "screen" => Json::Map(self.sessions.values().map(|it| (it.uuid.clone(), Json::from(it.printed as usize))).collect()),
+            _ => Json::Null,
+        };
+        (json.write(), json)
+    }
+
+    /// Tells clients about what has changed, and gives up on functions that take too long. Returns when to come back.
+    pub fn look_at_server(&mut self, now: f64) -> Option<f64> {
+        if self.server.transaction.map_or(false, |it| now > it.1) {
+            if let Some((client, _)) = self.server.transaction {
+                self.end_transaction(client);
+            }
+        }
+        let late: Vec<u64> = self.server.waiting.iter().filter(|it| it.until < now).map(|it| it.call).collect();
+        late.into_iter().for_each(|it| self.call_failed(it, "the script didn't answer in time"));
+        let mut to: Vec<(u64, u64, String, Json)> = Vec::new();
+        for at in 0..self.server.clients.len() {
+            for own in 0..self.server.clients[at].subscriptions.len() {
+                let subscription = &self.server.clients[at].subscriptions[own];
+                if !matches!(subscription.event.as_str(), "layout" | "broadcast" | "focus" | "variable" | "screen") {
+                    continue;
+                }
+                let (text, json) = self.state_for(&subscription.event, &subscription.about);
+                if text == subscription.told {
+                    continue;
+                }
+                let (client, id, event) = (self.server.clients[at].id, subscription.id, subscription.event.clone());
+                let old = Json::read(&subscription.told).unwrap_or(Json::Null);
+                let about = subscription.about.clone();
+                let mut tell = |params: Json| to.push((client, id, event.clone(), params));
+                match event.as_str() {
+                    "focus" => {
+                        if (old == Json::Null) != (json == Json::Null) {
+                            tell(map([("app", Json::Bool(json != Json::Null))]));
+                        }
+                        if json != Json::Null && old.text("window") != json.text("window") {
+                            tell(map([("window", json.text("window").into()), ("reason", "key".into())]));
+                        }
+                        for name in ["tab", "session"] {
+                            if json != Json::Null && old.text(name) != json.text(name) {
+                                tell(map([(name, json.text(name).into())]));
+                            }
+                        }
+                    }
+                    "variable" | "screen" => {
+                        for (name, value) in json.pairs().iter().filter(|it| old.get(&it.0) != Some(&it.1)) {
+                            if event == "variable" {
+                                tell(map([("scope", about.text("scope").into()), ("id", or_null(name)), ("name", about.text("name").into()), ("value", value.clone())]));
+                            } else if matches!(about.text("session").as_str(), "" | "all") || about.text("session").ends_with(name.as_str()) || about.text("session") == "active" && self.front_session().map(|it| self.name_of_session(it).plain()).as_ref() == Some(name) {
+                                tell(map([("session", name.as_str().into())]));
+                            }
+                        }
+                    }
+                    _ => tell(json),
+                }
+                self.server.clients[at].subscriptions[own].told = text;
+            }
+        }
+        for (client, id, event, params) in to {
+            self.send_client(client, &map([("event", event.into()), ("subscription", Json::from(id as usize)), ("params", params)]));
+        }
+        self.server.waiting.iter().map(|it| it.until).chain(self.server.transaction.map(|it| it.1)).filter(|it| *it < f64::MAX).min_by(|a, b| a.total_cmp(b))
+    }
+
+    /// A key was pressed. Returns whether a script wants it for itself.
+    pub fn server_key(&mut self, id: u64, sym: u32, held: u32, text: &str) -> bool {
+        if self.server.clients.iter().all(|it| it.subscriptions.is_empty() && it.filters.is_empty()) {
+            return false;
+        }
+        let mut modifiers: Vec<&str> = Vec::new();
+        for (bit, name) in [(CONTROL, "control"), (ALT, "alt"), (LOGO, "super"), (SHIFT, "shift")] {
+            if held & bit != 0 {
+                modifiers.push(name);
+            }
+        }
+        let plain = char::from_u32(sym).filter(|it| !it.is_control() && (*it as u32) < 0xff00).map_or(String::new(), String::from);
+        let uuid = self.name_of_session(id).plain();
+        let code = crate::keys::mac_code(sym);
+        let fits = |pattern: &Json| {
+            let has = |name: &str, value: &str| pattern.get(name).map_or(&[][..], |it| it.items()).iter().any(|it| it.as_text() == Some(value));
+            let required = pattern.get("required").map_or(&[][..], |it| it.items()).iter().all(|it| it.as_text().map_or(false, |it| modifiers.contains(&it)));
+            let is_code = code.map_or(false, |own| pattern.get("keycodes").map_or(&[][..], |it| it.items()).iter().any(|it| it.as_number() == Some(own as f64)));
+            required && !modifiers.iter().any(|it| has("forbidden", it)) && (has("characters", text) || has("plain", &plain) || is_code)
+        };
+        let is_taken = self.server.clients.iter().flat_map(|it| it.filters.iter()).any(|it| (it.session.is_empty() || it.session.ends_with(&uuid)) && it.patterns.iter().any(fits));
+        let params = [
+            ("session", Json::from(uuid)),
+            ("kind", "down".into()),
+            ("characters", text.into()),
+            ("plain", plain.into()),
+            ("keycode", Json::from(code.unwrap_or(0) as usize)),
+            ("modifiers", list(modifiers.iter().map(|it| (*it).into()))),
+        ];
+        self.server_event("keystroke", &params);
+        is_taken
+    }
+
+    /// Asks the user for a text, for a script that waits for it.
+    pub fn ask_text_for_script(&mut self, title: &str, value: &str) -> Option<u64> {
+        let call = self.ask_for_script(0)?;
+        self.ask_text(Ask::Script(call), title, value);
+        Some(call)
+    }
+}
+
+fn read_session(session: &Session, params: &Json) -> Json {
+    let screen = &session.screen;
+    let (first, last) = screen.span();
+    let from = params.number("first").map_or(screen.dropped + screen.first() as u64, |it| it.max(0.0) as u64).max(first);
+    let count = params.number("count").map_or(screen.rows as u64, |it| it.max(0.0) as u64);
+    let mut lines = Vec::new();
+    for number in from..from.saturating_add(count).min(last) {
+        let Some(row) = screen.line(number) else {
+            break;
+        };
+        let mut json = map([("text", session.text_between(number, number + 1).trim_end().into()), ("wrapped", Json::Bool(row.wraps))]);
+        if params.is_on("cells") {
+            let end = row.cells.iter().rposition(|it| it.letter != ' ').map_or(0, |it| it + 1);
+            let text = |it: &crate::screen::Cell| if it.flags & TAIL != 0 { String::new() } else if it.accent == '\0' { String::from(it.letter) } else { format!("{}{}", it.letter, it.accent) };
+            json.set("cells", list(row.cells[..end].iter().map(|it| text(it).into())));
+        }
+        lines.push(json);
+    }
+    map([
+        ("first", Json::from(from as usize)),
+        ("lines", Json::List(lines)),
+        ("cursor", point((screen.cursor_line(), screen.cursor.x))),
+        ("columns", Json::from(screen.columns)),
+        ("rows", Json::from(screen.rows)),
+        ("scrollback", Json::from(screen.first())),
+        ("overflow", Json::from(screen.dropped as usize)),
+    ])
+}
+
+fn prompt_json(session: &Session, id: u32) -> Option<Json> {
+    let command = session.command(id)?;
+    let line = session.screen.find_tag(id)?.0;
+    let state = if command.status.is_some() { "finished" } else if command.started > 0.0 { "running" } else { "editing" };
+    let range = |from: u64, to: u64| map([("start", point((from, 0))), ("end", point((to, 0)))]);
+    let output = session.output_lines(id).map_or(range(line + 1, line + 1), |it| range(it.0, it.1));
+    Some(map([
+        ("id", id.to_string().into()),
+        ("state", state.into()),
+        ("command", or_null(&command.text)),
+        ("folder", or_null(&command.folder)),
+        ("status", command.status.map_or(Json::Null, Json::from)),
+        ("prompt_range", range(line, line + 1)),
+        ("command_range", range(line, line + 1)),
+        ("output_range", output),
+    ]))
+}

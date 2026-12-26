@@ -1,0 +1,208 @@
+//! Reads GIF images, also moving ones. A cut one is shown as far as it goes.
+
+use crate::image::{self, Frames, ROOM};
+
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        self.at += 1;
+        self.data.get(self.at - 1).copied()
+    }
+
+    fn number(&mut self) -> Option<usize> {
+        Some(self.byte()? as usize | (self.byte()? as usize) << 8)
+    }
+
+    fn take(&mut self, size: usize) -> Option<&'a [u8]> {
+        self.at += size;
+        self.data.get(self.at - size..self.at)
+    }
+
+    /// The colours of a table, whose size is in the byte that tells whether there is one.
+    fn colors(&mut self, about: u8) -> Option<Vec<u32>> {
+        let bytes = self.take(if about & 0x80 != 0 { 3 << ((about & 7) + 1) } else { 0 })?;
+        Some(bytes.chunks_exact(3).map(|it| image::pixel(it[0] as u32, it[1] as u32, it[2] as u32, 255)).collect())
+    }
+
+    /// Data comes in pieces of up to 255 bytes, and an empty one is the end. If it is cut, this has what there is.
+    fn pieces(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(size) = self.byte().filter(|size| *size > 0) {
+            let end = (self.at + size as usize).min(self.data.len());
+            out.extend_from_slice(self.data.get(self.at..end).unwrap_or(&[]));
+            self.at += size as usize;
+        }
+        out
+    }
+}
+
+/// How a frame is shown, which comes before it.
+#[derive(Clone, Copy)]
+struct Turn {
+    time: u32,
+    after: u8,
+    clear: Option<u8>,
+}
+
+pub fn decode(data: &[u8]) -> Option<Frames> {
+    if !data.starts_with(b"GIF87a") && !data.starts_with(b"GIF89a") {
+        return None;
+    }
+    let mut it = Reader { data, at: 6 };
+    let (mut width, mut height) = (it.number()?, it.number()?);
+    let about = it.byte()?;
+    it.take(2)?;
+    let colors = it.colors(about)?;
+    let mut canvas: Vec<u32> = Vec::new();
+    let mut frames = Vec::new();
+    let mut loops = 1;
+    const PLAIN: Turn = Turn { time: 0, after: 0, clear: None };
+    let mut turn = PLAIN;
+    while let Some(kind) = it.byte() {
+        match kind {
+            b'!' => {
+                let name = it.byte()?;
+                let body = it.pieces();
+                if let (0xf9, [about, low, high, clear, ..]) = (name, &body[..]) {
+                    let time = (*low as u32 | (*high as u32) << 8) * 10;
+                    // As in browsers, since many images that ask for no time at all were made for slow computers.
+                    let time = if time <= 10 { 100 } else { time };
+                    turn = Turn { time, after: about >> 2 & 7, clear: if about & 1 == 1 { Some(*clear) } else { None } };
+                }
+                // The number is how often it plays again after the first time.
+                if let (0xff, Some([1, low, high, ..])) = (name, body.strip_prefix(b"NETSCAPE2.0")) {
+                    let again = *low as u32 | (*high as u32) << 8;
+                    loops = if again == 0 { 0 } else { again + 1 };
+                }
+            }
+            b',' => {
+                let Some((x, y, wide, tall, about)) =
+                    (|| Some((it.number()?, it.number()?, it.number()?, it.number()?, it.byte()?)))()
+                else {
+                    break;
+                };
+                if canvas.is_empty() {
+                    // Some have a wrong size or none, but their first frame has the right one.
+                    (width, height) = (width.max(x + wide), height.max(y + tall));
+                    if !image::is_likely(width, height, data.len()) {
+                        return None;
+                    }
+                    canvas = vec![0; width * height];
+                } else if (frames.len() + 1) * canvas.len() > ROOM {
+                    break;
+                }
+                let own = it.colors(about);
+                let (Some(own), Some(size)) = (own, it.byte()) else {
+                    break;
+                };
+                let packed = it.pieces();
+                let Some(indices) = unpack(&packed, size as u32, wide * tall) else {
+                    break;
+                };
+                let before = if turn.after == 3 { canvas.clone() } else { Vec::new() };
+                let table = if own.is_empty() { &colors } else { &own };
+                let shown = (wide.min(width.saturating_sub(x)), tall.min(height.saturating_sub(y)));
+                for (index, line) in indices.chunks(wide.max(1)).enumerate() {
+                    let row = if about & 0x40 != 0 { laced(index, tall) } else { index };
+                    if shown.0 == 0 || row >= shown.1 {
+                        continue;
+                    }
+                    let start = (y + row) * width + x;
+                    for (to, index) in canvas[start..start + shown.0].iter_mut().zip(line.iter()) {
+                        if turn.clear != Some(*index) {
+                            *to = table.get(*index as usize).copied().unwrap_or(0xff000000);
+                        }
+                    }
+                }
+                frames.push((turn.time, canvas.clone()));
+                match turn.after {
+                    2 if shown.0 > 0 => image::clear_area(&mut canvas, width, x, y, shown.0, shown.1),
+                    3 => canvas = before,
+                    _ => {}
+                }
+                turn = PLAIN;
+            }
+            b';' => break,
+            // Some have zeros between their blocks.
+            _ => {}
+        }
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    if let [(time, _)] = &mut frames[..] {
+        *time = 0;
+    }
+    Some(Frames { width, height, frames, loops })
+}
+
+/// Which row the `index`th one of an interlaced frame is: first every eighth, then those in their middles, and so on.
+fn laced(index: usize, tall: usize) -> usize {
+    let mut rest = index;
+    for (start, step) in [(0, 8), (4, 8), (2, 4), (1, 2)] {
+        let count = tall.saturating_sub(start).div_ceil(step);
+        if rest < count {
+            return start + rest * step;
+        }
+        rest -= count;
+    }
+    tall
+}
+
+/// Unpacks up to `most` numbers of `size` bits. Each code stands for one of them, or for the numbers of an earlier code
+/// and one more. Codes get longer as there are more of them.
+fn unpack(packed: &[u8], size: u32, most: usize) -> Option<Vec<u8>> {
+    if !(1..=11).contains(&size) {
+        return None;
+    }
+    let (clear, end) = (1usize << size, (1usize << size) + 1);
+    let mut out: Vec<u8> = Vec::new();
+    // For each code, where its numbers were written last, and how many there are.
+    let mut known = [(0usize, 0usize); 4096];
+    let (mut count, mut length) = (end + 1, size + 1);
+    let mut before: Option<(usize, usize)> = None;
+    let (mut held, mut bits) = (0u32, 0u32);
+    for byte in packed.iter() {
+        held |= (*byte as u32) << bits;
+        bits += 8;
+        while bits >= length {
+            let code = (held & ((1 << length) - 1)) as usize;
+            held >>= length;
+            bits -= length;
+            if code == clear {
+                (count, length, before) = (end + 1, size + 1, None);
+                continue;
+            }
+            if code == end || out.len() >= most {
+                return Some(out);
+            }
+            let start = out.len();
+            if code < clear {
+                out.push(code as u8);
+            } else if code < count || (code == count && before.is_some()) {
+                // The newest code is the one before and its own first number, which that one is followed by here.
+                let (from, size) = if code < count { known[code] } else { before.map(|it| (it.0, it.1 + 1))? };
+                for index in from..from + size {
+                    out.push(out[index]);
+                }
+            } else {
+                return if out.is_empty() { None } else { Some(out) };
+            }
+            if let Some((from, size)) = before {
+                if count < 4096 {
+                    known[count] = (from, size + 1);
+                    count += 1;
+                    if count == 1 << length && length < 12 {
+                        length += 1;
+                    }
+                }
+            }
+            before = Some((start, out.len() - start));
+        }
+    }
+    Some(out)
+}

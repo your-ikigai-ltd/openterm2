@@ -1,0 +1,478 @@
+//! iTerm2's expressions and interpolated strings: `\(user.gitBranch) on \(hostname)`. Badges, titles, the status bar,
+//! triggers, snippets and key bindings have them. Values are those of JSON.
+
+use crate::json::Json::{self, *};
+
+/// Where names and functions come from. A path has points and numbers in it, like `matches[1]`.
+pub trait Context {
+    fn variable(&self, path: &str) -> Option<Json>;
+
+    /// Calls a function with named arguments.
+    fn call(&mut self, name: &str, arguments: &[(String, Json)]) -> Result<Json, String>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    Value(Json),
+    Text(Vec<Piece>),
+    List(Vec<Node>),
+    /// A variable, and whether it may be missing.
+    Path(String, bool),
+    At(Box<Node>, Box<Node>),
+    Call(String, Vec<(String, Node)>),
+    Not(Box<Node>),
+    Minus(Box<Node>),
+    Two(&'static str, Box<(Node, Node)>),
+    If(Box<(Node, Node, Node)>),
+    /// The name of a variable, for a function that changes it.
+    Name(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Piece {
+    Plain(String),
+    Part(Node),
+    /// What can't be read, and why.
+    Wrong(String),
+}
+
+/// An interpolated string that has been read once and can be used often.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Template {
+    pub source: String,
+    pieces: Vec<Piece>,
+}
+
+/// What a reference to nothing becomes.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Missing {
+    Empty,
+    /// `[undef: name]`, as in the status bar.
+    Told,
+}
+
+struct Reader {
+    text: Vec<char>,
+    at: usize,
+    depth: usize,
+}
+
+type Read<T> = Result<T, String>;
+
+const LEVELS: [&[&str]; 6] = [&["||"], &["&&"], &["==", "!="], &["<=", ">=", "<", ">"], &["+", "-"], &["*", "/"]];
+
+impl Reader {
+    fn space(&mut self) {
+        while self.text.get(self.at).map_or(false, |it| it.is_whitespace()) {
+            self.at += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.text.get(self.at).copied()
+    }
+
+    fn eat(&mut self, word: &str) -> bool {
+        self.space();
+        let count = word.chars().count();
+        let is_it = self.text[self.at.min(self.text.len())..].iter().take(count).copied().eq(word.chars());
+        self.at += if is_it { count } else { 0 };
+        is_it
+    }
+
+    fn whole(&mut self) -> Read<Node> {
+        self.depth += 1;
+        if self.depth > 100 {
+            return Err(String::from("too many brackets"));
+        }
+        let test = self.level(0)?;
+        let node = if self.eat("?") {
+            let yes = self.whole()?;
+            if !self.eat(":") {
+                return Err(String::from("“:” is missing after “?”"));
+            }
+            Node::If(Box::new((test, yes, self.whole()?)))
+        } else {
+            test
+        };
+        self.depth -= 1;
+        Ok(node)
+    }
+
+    fn level(&mut self, level: usize) -> Read<Node> {
+        let Some(signs) = LEVELS.get(level) else {
+            return self.unary();
+        };
+        let mut left = self.level(level + 1)?;
+        while let Some(sign) = signs.iter().find(|it| self.eat(it)) {
+            let right = self.level(level + 1)?;
+            left = Node::Two(sign, Box::new((left, right)));
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Read<Node> {
+        self.depth += 1;
+        if self.depth > 300 {
+            return Err(String::from("too many signs"));
+        }
+        let node = if self.eat("!") {
+            Node::Not(Box::new(self.unary()?))
+        } else if self.eat("-") {
+            Node::Minus(Box::new(self.unary()?))
+        } else {
+            self.single()?
+        };
+        self.depth -= 1;
+        Ok(node)
+    }
+
+    fn single(&mut self) -> Read<Node> {
+        self.space();
+        let Some(letter) = self.peek() else {
+            return Err(String::from("something is missing at the end"));
+        };
+        if letter == '(' {
+            self.at += 1;
+            let node = self.whole()?;
+            return if self.eat(")") { Ok(node) } else { Err(String::from("a “)” is missing")) };
+        }
+        if letter == '"' {
+            self.at += 1;
+            return Ok(Node::Text(self.pieces(true)?));
+        }
+        if letter == '[' {
+            self.at += 1;
+            let mut items = Vec::new();
+            while !self.eat("]") {
+                if !items.is_empty() && !self.eat(",") {
+                    return Err(String::from("a “]” is missing"));
+                }
+                items.push(self.whole()?);
+            }
+            return Ok(Node::List(items));
+        }
+        if letter == '&' {
+            self.at += 1;
+            return Ok(Node::Name(self.path()?));
+        }
+        if letter.is_ascii_digit() || letter == '.' {
+            let start = self.at;
+            while self.peek().map_or(false, |it| it.is_ascii_digit() || it == '.') {
+                self.at += 1;
+            }
+            if self.peek().map_or(false, |it| it == 'e' || it == 'E') {
+                self.at += 1;
+                self.at += self.peek().map_or(0, |it| (it == '-' || it == '+') as usize);
+                while self.peek().map_or(false, |it| it.is_ascii_digit()) {
+                    self.at += 1;
+                }
+            }
+            let text: String = self.text[start..self.at].iter().collect();
+            return text.parse::<f64>().map(|it| Node::Value(Number(it))).map_err(|_| format!("“{}” isn't a number", text));
+        }
+        let path = self.path()?;
+        match path.as_str() {
+            "true" => return Ok(Node::Value(Bool(true))),
+            "false" => return Ok(Node::Value(Bool(false))),
+            "null" => return Ok(Node::Value(Null)),
+            _ => {}
+        }
+        // A function's bracket and an optional variable's question mark come right after the name.
+        match self.peek() {
+            Some('(') => {
+                self.at += 1;
+                let mut arguments = Vec::new();
+                while !self.eat(")") {
+                    if !arguments.is_empty() && !self.eat(",") {
+                        return Err(format!("a “)” is missing after “{}(”", path));
+                    }
+                    self.space();
+                    let name = self.path()?;
+                    if !self.eat(":") {
+                        return Err(format!("the argument “{}” has no “:”", name));
+                    }
+                    arguments.push((name, self.whole()?));
+                }
+                Ok(Node::Call(path, arguments))
+            }
+            Some('[') => {
+                self.at += 1;
+                let index = self.whole()?;
+                if !self.eat("]") {
+                    return Err(String::from("a “]” is missing"));
+                }
+                Ok(Node::At(Box::new(Node::Path(path, false)), Box::new(index)))
+            }
+            Some('?') => {
+                self.at += 1;
+                Ok(Node::Path(path, true))
+            }
+            _ => Ok(Node::Path(path, false)),
+        }
+    }
+
+    fn path(&mut self) -> Read<String> {
+        self.space();
+        let start = self.at;
+        while self.peek().map_or(false, |it| it.is_alphanumeric() || it == '_' || it == '.') {
+            self.at += 1;
+        }
+        if start == self.at {
+            return Err(match self.peek() {
+                Some(letter) => format!("“{}” isn't expected", letter),
+                None => String::from("something is missing at the end"),
+            });
+        }
+        Ok(self.text[start..self.at].iter().collect())
+    }
+
+    /// Text with `\(…)` in it, up to a quote or the end.
+    fn pieces(&mut self, is_quoted: bool) -> Read<Vec<Piece>> {
+        let mut pieces = Vec::new();
+        let mut plain = String::new();
+        loop {
+            let Some(letter) = self.peek() else {
+                if is_quoted {
+                    return Err(String::from("a quote is missing"));
+                }
+                break;
+            };
+            self.at += 1;
+            if letter == '"' && is_quoted {
+                break;
+            }
+            if letter != '\\' {
+                plain.push(letter);
+                continue;
+            }
+            let Some(escaped) = self.peek() else {
+                plain.push('\\');
+                break;
+            };
+            self.at += 1;
+            match escaped {
+                '(' => {
+                    let start = self.at;
+                    let read = self.whole().and_then(|node| if self.eat(")") { Ok(node) } else { Err(String::from("a “)” is missing")) });
+                    if !plain.is_empty() {
+                        pieces.push(Piece::Plain(std::mem::take(&mut plain)));
+                    }
+                    match read {
+                        Ok(node) => pieces.push(Piece::Part(node)),
+                        Err(why) if is_quoted => return Err(why),
+                        Err(why) => {
+                            // The rest can still be good.
+                            self.depth = 0;
+                            self.at = start + self.text[start..].iter().position(|it| *it == ')').map_or(self.text.len() - start, |it| it + 1);
+                            pieces.push(Piece::Wrong(why));
+                        }
+                    }
+                }
+                'n' => plain.push('\n'),
+                'a' => plain.push('\x07'),
+                't' => plain.push('\t'),
+                'r' => plain.push('\r'),
+                'b' => plain.push('\x08'),
+                'f' => plain.push('\x0c'),
+                'e' => plain.push('\x1b'),
+                '\\' | '"' | '/' => plain.push(escaped),
+                'u' => {
+                    let digits: String = self.text[self.at..].iter().take(4).collect();
+                    match u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32) {
+                        Some(letter) if digits.len() == 4 => {
+                            self.at += 4;
+                            plain.push(letter);
+                        }
+                        _ => plain.push_str("\\u"),
+                    }
+                }
+                other => {
+                    plain.push('\\');
+                    plain.push(other);
+                }
+            }
+        }
+        if !plain.is_empty() {
+            pieces.push(Piece::Plain(plain));
+        }
+        Ok(pieces)
+    }
+}
+
+fn number(value: &Json) -> Option<f64> {
+    match value {
+        Text(text) => text.trim().parse::<f64>().ok(),
+        other => other.as_number(),
+    }
+}
+
+/// Numbers in text count as numbers if the other side is one too.
+fn alike(one: &Json, two: &Json) -> Option<(f64, f64)> {
+    Some((number(one)?, number(two)?))
+}
+
+fn truth(value: &Json) -> Read<bool> {
+    match value {
+        Null => Ok(false),
+        value => value.as_number().map(|it| it != 0.0).ok_or(String::from("text is neither true nor false. Compare it with something")),
+    }
+}
+
+fn two(sign: &str, one: &Json, two: &Json) -> Read<Json> {
+    let truth_of = |on: bool| Number(on as u8 as f64);
+    if sign == "==" || sign == "!=" {
+        let is_same = alike(one, two).map_or(one == two, |(a, b)| a == b);
+        return Ok(truth_of(is_same == (sign == "==")));
+    }
+    if sign == "&&" || sign == "||" {
+        let (a, b) = (truth(one)?, truth(two)?);
+        return Ok(truth_of(if sign == "&&" { a && b } else { a || b }));
+    }
+    if let Some((a, b)) = alike(one, two) {
+        return Ok(match sign {
+            "+" => Number(a + b),
+            "-" => Number(a - b),
+            "*" => Number(a * b),
+            "/" if b == 0.0 => return Err(String::from("that divides by zero")),
+            "/" => Number(a / b),
+            "<" => truth_of(a < b),
+            ">" => truth_of(a > b),
+            "<=" => truth_of(a <= b),
+            _ => truth_of(a >= b),
+        });
+    }
+    match (sign, one, two) {
+        ("<" | ">" | "<=" | ">=", Text(a), Text(b)) => Ok(truth_of(match sign {
+            "<" => a < b,
+            ">" => a > b,
+            "<=" => a <= b,
+            _ => a >= b,
+        })),
+        ("+", _, _) => Err(String::from("“+” adds numbers. Text is joined as in “\\(a)\\(b)”")),
+        _ => Err(format!("“{}” needs two numbers", sign)),
+    }
+}
+
+impl Node {
+    fn value(&self, context: &mut dyn Context) -> Read<Json> {
+        Ok(match self {
+            Node::Value(value) => value.clone(),
+            Node::Text(pieces) => Text(join(pieces, context, None)?),
+            Node::List(items) => List(items.iter().map(|it| it.value(context)).collect::<Read<Vec<Json>>>()?),
+            Node::Path(path, is_optional) => match context.variable(path) {
+                Some(value) => value,
+                None if *is_optional => Null,
+                None => return Err(format!("there is no “{}”", path)),
+            },
+            Node::At(list, index) => {
+                let list = list.value(context)?;
+                let index = number(&index.value(context)?).ok_or("an index has to be a number")?;
+                list.items().get(index.max(0.0) as usize).filter(|_| index >= 0.0).cloned().ok_or(format!("the list has no item {}", index))?
+            }
+            Node::Call(name, arguments) => {
+                let mut values = Vec::new();
+                for (name, value) in arguments.iter() {
+                    values.push((name.clone(), value.value(context)?));
+                }
+                context.call(name, &values)?
+            }
+            Node::Not(node) => Number(!truth(&node.value(context)?)? as u8 as f64),
+            Node::Minus(node) => Number(-number(&node.value(context)?).ok_or("“-” needs a number")?),
+            Node::Two(sign, parts) => {
+                let (one, other) = (parts.0.value(context)?, parts.1.value(context)?);
+                two(sign, &one, &other)?
+            }
+            Node::If(parts) => {
+                if truth(&parts.0.value(context)?)? { parts.1.value(context)? } else { parts.2.value(context)? }
+            }
+            Node::Name(path) => Text(path.clone()),
+        })
+    }
+}
+
+/// `missing` is what a part that is only a variable without a value becomes. Without it, that is an error.
+fn join(pieces: &[Piece], context: &mut dyn Context, missing: Option<Missing>) -> Read<String> {
+    let mut text = String::new();
+    for piece in pieces.iter() {
+        match piece {
+            Piece::Plain(plain) => text.push_str(plain),
+            Piece::Wrong(why) if missing.is_none() => return Err(why.clone()),
+            Piece::Wrong(_) => {}
+            Piece::Part(node) => match (node.value(context), missing) {
+                (Ok(value), _) => text.push_str(&value.plain()),
+                (Err(_), Some(Missing::Empty)) => {}
+                (Err(_), Some(Missing::Told)) => match node {
+                    Node::Path(path, _) => text.push_str(&format!("[undef: {}]", path)),
+                    _ => {}
+                },
+                (Err(why), None) => return Err(why),
+            },
+        }
+    }
+    Ok(text)
+}
+
+impl Template {
+    pub fn new(source: &str) -> Template {
+        let pieces = if source.contains('\\') {
+            let mut reader = Reader { text: source.chars().collect(), at: 0, depth: 0 };
+            reader.pieces(false).unwrap_or_default()
+        } else {
+            vec![Piece::Plain(String::from(source))]
+        };
+        Template { source: String::from(source), pieces }
+    }
+
+    /// Whether it is the same whatever the variables are.
+    pub fn is_plain(&self) -> bool {
+        self.pieces.iter().all(|it| matches!(it, Piece::Plain(_)))
+    }
+
+    pub fn text(&self, context: &mut dyn Context, missing: Missing) -> String {
+        join(&self.pieces, context, Some(missing)).unwrap_or(String::new())
+    }
+
+    /// The same, but anything that is missing is an error.
+    pub fn exact(&self, context: &mut dyn Context) -> Result<String, String> {
+        join(&self.pieces, context, None)
+    }
+}
+
+pub fn fill(source: &str, context: &mut dyn Context) -> String {
+    Template::new(source).text(context, Missing::Empty)
+}
+
+/// If the text is a single call of a function, its name and the values of its arguments.
+pub fn read_call(source: &str, context: &mut dyn Context) -> Option<(String, Vec<(String, Json)>)> {
+    let mut reader = Reader { text: source.chars().collect(), at: 0, depth: 0 };
+    let Node::Call(name, arguments) = reader.whole().ok()? else {
+        return None;
+    };
+    reader.space();
+    if reader.at < reader.text.len() {
+        return None;
+    }
+    let mut all = Vec::new();
+    for (name, node) in arguments.iter() {
+        all.push((name.clone(), node.value(context).ok()?));
+    }
+    Some((name, all))
+}
+
+/// The value of an expression, or of the last of some calls with `;` between them.
+pub fn evaluate(source: &str, context: &mut dyn Context) -> Result<Json, String> {
+    let mut reader = Reader { text: source.chars().collect(), at: 0, depth: 0 };
+    loop {
+        let node = reader.whole()?;
+        let goes_on = reader.eat(";");
+        reader.space();
+        if !goes_on && reader.at < reader.text.len() {
+            return Err(format!("“{}” isn't expected", reader.text[reader.at]));
+        }
+        let last = node.value(context)?;
+        if !goes_on || reader.at >= reader.text.len() {
+            return Ok(last);
+        }
+    }
+}

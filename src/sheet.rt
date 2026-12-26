@@ -1,0 +1,1879 @@
+//! Panels for a desktop without a toolkit: boards.rt describes what is in one, and this lays it out, draws it, and says what
+//! a click or a key in it does. ui/panels-gtk.h and ui/panels-qt.h do the same with widgets.
+
+use std::collections::BTreeMap;
+
+use crate::actions::{self, Action};
+use crate::app::{App, Drag, Request, ARROW};
+use crate::draw::{self, Label};
+use crate::icons;
+use crate::keys::{self, ALT, CONTROL, LOGO, SHIFT};
+use crate::menus::MenuItem;
+use crate::paint::Picture;
+use crate::panel::{color_of, rect, wrap, Pen, Rect, SMALL, TEXT};
+use crate::theme::Palette;
+use crate::ui::unlines;
+
+const ROW: f32 = 32.0;
+const LINE: f32 = 18.0;
+const PAD: f32 = 12.0;
+const HEAD: f32 = 32.0;
+/// A menu opens with what is chosen in sight, and about this many entries.
+const MENU_ROWS: usize = 18;
+/// The value of a menu's entry that can't be chosen now. That of a line between groups is `-`.
+const OFF: &str = "!off";
+/// The scroll of everything, if it is higher than its panel.
+const ALL: &str = "!all";
+
+/// What the app is told: a name and a value, as `ot_panel_set` has them.
+pub type Told = Vec<(String, String)>;
+
+#[derive(Clone, PartialEq, Default)]
+struct Row {
+    key: String,
+    text: String,
+    below: String,
+    marks: String,
+}
+
+impl Row {
+    fn mark(&self, name: &str) -> Option<&str> {
+        self.marks.split('|').find_map(|it| it.split_once('=').filter(|it| it.0 == name).map(|it| it.1))
+    }
+
+    fn height(&self) -> f32 {
+        if self.below.is_empty() { 26.0 } else { 42.0 }
+    }
+}
+
+#[derive(Clone, PartialEq, Default)]
+struct Part {
+    kind: String,
+    name: String,
+    value: String,
+    is_on: bool,
+    label: String,
+    more: String,
+    about: String,
+    rows: Vec<Row>,
+}
+
+impl Part {
+    fn is(&self, kinds: &[&str]) -> bool {
+        kinds.contains(&self.kind.as_str())
+    }
+
+    fn is_field(&self) -> bool {
+        self.is(&["text", "file", "folder", "password", "search", "area", "number"])
+    }
+
+    fn is_tall(&self) -> bool {
+        self.is(&["rows", "area", "code"])
+    }
+
+    /// Whether its label stands before it, and not on it.
+    fn has_label(&self) -> bool {
+        !self.label.is_empty() && self.is(&["text", "file", "folder", "password", "number", "choice", "radio", "slider", "color", "maybe", "fact"])
+    }
+
+    fn options(&self) -> Vec<(String, String)> {
+        let split = |part: &str| part.split_once('=').map_or((String::from(part), String::from(part)), |it| (String::from(it.0), String::from(it.1)));
+        self.more.split('|').filter(|it| !it.is_empty()).map(split).collect()
+    }
+
+    fn range(&self) -> (f32, f32) {
+        let part = |at: usize| self.more.split('|').nth(at).and_then(|it| it.parse::<f32>().ok()).unwrap_or(0.0);
+        (part(0), part(1).max(part(0)))
+    }
+}
+
+/// How things stand: below each other, beside each other, or as something that was said and scrolls by itself.
+#[derive(Clone)]
+enum Block {
+    One(Part),
+    Bar(Vec<Part>),
+    Columns(Vec<Vec<Block>>),
+    Talk(Vec<Part>),
+}
+
+#[derive(Clone, PartialEq)]
+enum Does {
+    Tell(String, String),
+    /// Takes the keyboard for a field.
+    Edit(String),
+    /// A row of a list, by its key.
+    Choose(String, String),
+    Menu(String, Vec<(String, String)>, String),
+    Slide(String, f32, f32, Rect),
+    Head,
+    Nothing,
+}
+
+/// A field that has the keyboard.
+struct Field {
+    name: String,
+    text: Vec<char>,
+    caret: usize,
+    /// The other end of what is selected.
+    anchor: usize,
+}
+
+impl Field {
+    fn new(name: &str, text: &str) -> Field {
+        let text: Vec<char> = text.chars().collect();
+        Field { name: String::from(name), caret: text.len(), anchor: 0, text }
+    }
+
+    fn whole(&self) -> String {
+        self.text.iter().collect()
+    }
+
+    fn selected(&self) -> (usize, usize) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    fn put(&mut self, text: &str) {
+        let (from, to) = self.selected();
+        let new: Vec<char> = text.chars().collect();
+        self.caret = from + new.len();
+        self.anchor = self.caret;
+        self.text.splice(from..to, new);
+    }
+
+    /// The start of the word before, or the end of the one after.
+    fn word(&self, is_back: bool) -> usize {
+        let mut at = self.caret;
+        let is_word = |at: usize| self.text.get(at).map_or(false, |it| it.is_alphanumeric());
+        if is_back {
+            while at > 0 && !is_word(at - 1) {
+                at -= 1;
+            }
+            while at > 0 && is_word(at - 1) {
+                at -= 1;
+            }
+        } else {
+            while at < self.text.len() && !is_word(at) {
+                at += 1;
+            }
+            while at < self.text.len() && is_word(at) {
+                at += 1;
+            }
+        }
+        at
+    }
+
+    /// The same column in the line above or below.
+    fn line(&self, is_up: bool) -> usize {
+        let start = |at: usize| self.text[..at].iter().rposition(|it| *it == '\n').map_or(0, |it| it + 1);
+        let own = start(self.caret);
+        let column = self.caret - own;
+        if is_up {
+            if own == 0 {
+                return 0;
+            }
+            return (start(own - 1) + column).min(own - 1);
+        }
+        let Some(next) = self.text[self.caret..].iter().position(|it| *it == '\n').map(|it| self.caret + it + 1) else {
+            return self.text.len();
+        };
+        let end = self.text[next..].iter().position(|it| *it == '\n').map_or(self.text.len(), |it| next + it);
+        (next + column).min(end)
+    }
+
+    fn go(&mut self, to: usize, extends: bool) {
+        self.caret = to.min(self.text.len());
+        if !extends {
+            self.anchor = self.caret;
+        }
+    }
+}
+
+struct Menu {
+    /// What is told once something is chosen. For a list's menu, the key of its row is the value, and the option in the name.
+    name: String,
+    key: Option<String>,
+    options: Vec<(String, String)>,
+    chosen: String,
+    at: Rect,
+    first: usize,
+    hovered: Option<usize>,
+}
+
+pub struct Sheet {
+    pub id: u64,
+    pub window: u64,
+    /// `over`, `side`, `window` or `sheet`.
+    pub kind: String,
+    pub title: String,
+    pub is_quiet: bool,
+    /// Its place in the window, in points.
+    pub place: Rect,
+    /// The window's size, for menus, which may reach over the panel's edges.
+    pub room: (f32, f32),
+    pub is_stale: bool,
+    is_movable: bool,
+    /// The height that it asked for, or 0 for what it needs.
+    wants: f32,
+    parts: Vec<Part>,
+    field: Option<Field>,
+    scrolls: BTreeMap<String, f32>,
+    menu: Option<Menu>,
+    spots: Vec<(Rect, Does)>,
+    /// What scrolls, and how far it can.
+    rooms: Vec<(Rect, String, f32)>,
+    /// Lists and what was said, for menus of the right button: where, what is told, and the options.
+    menus: Vec<(Rect, String, String, Vec<(String, String)>)>,
+    drag: Option<(Does, (f32, f32))>,
+    /// The entries of a menu at the pointer, which is all that there is then.
+    items: Vec<MenuItem>,
+    pointer: (f32, f32),
+    picture: Picture,
+    /// The same with an open menu.
+    whole: Picture,
+    pub scale: f32,
+}
+
+impl Sheet {
+    pub fn new(id: u64, window: u64) -> Sheet {
+        Sheet {
+            id,
+            window,
+            kind: String::new(),
+            title: String::new(),
+            is_quiet: false,
+            place: Rect::default(),
+            room: (0.0, 0.0),
+            is_stale: true,
+            is_movable: false,
+            wants: 0.0,
+            parts: Vec::new(),
+            field: None,
+            scrolls: BTreeMap::new(),
+            menu: None,
+            spots: Vec::new(),
+            rooms: Vec::new(),
+            menus: Vec::new(),
+            drag: None,
+            items: Vec::new(),
+            pointer: (-1.0, -1.0),
+            picture: Picture::new(1, 1),
+            whole: Picture::new(1, 1),
+            scale: 1.0,
+        }
+    }
+
+    /// A menu at the pointer.
+    pub fn of_menu(id: u64, window: u64, items: Vec<MenuItem>, x: f32, y: f32) -> Sheet {
+        let mut sheet = Sheet::new(id, window);
+        sheet.kind = String::from("context");
+        sheet.items = items;
+        sheet.open_level(0, rect(x, y, 0.0, 0.0));
+        sheet
+    }
+
+    /// Shows the entries from `start` to the end of their menu. Menus in it are opened in its place.
+    fn open_level(&mut self, start: usize, at: Rect) {
+        let depth = self.items.get(start).map_or(0, |it| it.depth);
+        let mut options = Vec::new();
+        if start > 0 {
+            options.push((String::from("@0"), String::from("‹ Back")));
+            options.push((String::from("-"), String::new()));
+        }
+        for (index, item) in self.items.iter().enumerate().skip(start).take_while(|it| it.1.depth >= depth).filter(|it| it.1.depth == depth) {
+            let has_more = self.items.get(index + 1).map_or(false, |it| it.depth > depth);
+            let sign = if item.checked == Some(true) { "✓ " } else { "" };
+            let keys = if has_more { String::from("›") } else { signs(&actions::spell(item.keys)) };
+            let value = if item.label == "-" { String::from("-") } else if has_more { format!("@{}", index + 1) } else if item.is_on { item.number.to_string() } else { String::from(OFF) };
+            options.push((value, format!("{}{}\t{}", sign, item.label, keys)));
+        }
+        self.menu = Some(Menu { name: String::from("choose"), key: None, options, chosen: String::from("\n"), at, first: 0, hovered: None });
+        self.is_stale = true;
+    }
+
+    /// Whether it has a window of its own.
+    pub fn is_window(&self) -> bool {
+        matches!(self.kind.as_str(), "window" | "sheet")
+    }
+
+    pub fn has_field(&self) -> bool {
+        self.field.is_some()
+    }
+
+    pub fn has_menu(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// Reads a description. Returns false if there is nothing in it.
+    pub fn describe(&mut self, text: &str) -> bool {
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+        if head.len() < 6 {
+            return false;
+        }
+        let is_new = self.kind.is_empty();
+        self.kind = String::from(head[1]);
+        let numbers: Vec<f32> = head[3].split(',').map(|it| it.parse().unwrap_or(0.0)).collect();
+        if self.drag.is_none() || is_new {
+            let part = |at: usize| numbers.get(at).copied().unwrap_or(0.0);
+            self.wants = part(3);
+            // A window has the size that the desktop gave it.
+            if is_new || !self.is_window() {
+                self.place = rect(part(0), part(1), part(2), part(3));
+            }
+        }
+        self.title = String::from(head[4]);
+        self.is_movable = head[5].split(' ').any(|it| it == "movable");
+        self.is_quiet = head[5].split(' ').any(|it| it == "quiet") || self.kind == "side";
+
+        let old = std::mem::take(&mut self.parts);
+        for line in lines {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 7 {
+                continue;
+            }
+            let own = |at: usize| String::from(fields[at]);
+            if fields[0] == "row" {
+                if let Some(list) = self.parts.last_mut().filter(|it| it.kind == "rows") {
+                    list.rows.push(Row { key: own(1), text: own(4), below: own(5), marks: own(6) });
+                }
+                continue;
+            }
+            self.parts.push(Part { kind: own(0), name: own(1), value: own(2), is_on: fields[3] == "1", label: own(4), more: own(5), about: own(6), rows: Vec::new() });
+        }
+
+        // The field with the keyboard keeps what was typed, unless the app has changed it.
+        if let Some(field) = &mut self.field {
+            let find = |all: &[Part]| all.iter().find(|it| it.name == field.name && it.is_field()).map(|it| unlines(&it.value));
+            match (find(&old), find(&self.parts)) {
+                (_, None) => self.field = None,
+                (before, Some(now)) => {
+                    if before.as_ref() != Some(&now) && now != field.whole() {
+                        let name = field.name.clone();
+                        *field = Field::new(&name, &now);
+                        field.anchor = field.caret;
+                    }
+                }
+            }
+        }
+        if is_new && !self.is_quiet {
+            self.focus_first();
+        }
+        // A chosen row that wasn't chosen before has to be in sight, and so does the last thing that was said.
+        for part in self.parts.iter().filter(|it| it.kind == "rows") {
+            let before = old.iter().find(|it| it.name == part.name && it.kind == "rows");
+            if before.map_or(true, |it| it.value != part.value) {
+                self.reveal(&part.name.clone());
+                break;
+            }
+        }
+        let said = |all: &[Part]| all.iter().filter(|it| it.kind == "say").map(|it| it.value.len() + 1).sum::<usize>();
+        if said(&old) != said(&self.parts) {
+            self.scrolls.insert(String::from("!talk"), f32::MAX);
+        }
+        self.is_stale = true;
+        true
+    }
+
+    pub fn focus_first(&mut self) {
+        let first = self.parts.iter().find(|it| it.about == "focus" && it.is_field()).or(self.parts.iter().find(|it| it.is_field() && it.is_on));
+        if let Some(part) = first {
+            let mut field = Field::new(&part.name, &unlines(&part.value));
+            // A short text is replaced by typing, and a long one is gone on with.
+            field.anchor = if part.kind == "area" { field.caret } else { 0 };
+            self.field = Some(field);
+        }
+        self.is_stale = true;
+    }
+
+    pub fn blur(&mut self) {
+        self.field = None;
+        self.menu = None;
+        self.is_stale = true;
+    }
+
+    /// Scrolls a list so that its chosen row shows.
+    fn reveal(&mut self, name: &str) {
+        let Some(part) = self.parts.iter().find(|it| it.name == name && it.kind == "rows") else {
+            return;
+        };
+        let mut top = 0.0;
+        for row in part.rows.iter() {
+            if row.key == part.value && !part.value.is_empty() {
+                let high = self.rooms.iter().find(|it| it.1 == name).map_or(120.0, |it| it.0.height);
+                let scroll = self.scrolls.entry(String::from(name)).or_insert(0.0);
+                *scroll = scroll.min(top).max(top + row.height() + 8.0 - high).max(0.0);
+                return;
+            }
+            top += row.height();
+        }
+    }
+
+    // ---- What was typed ----
+
+    fn edited(&mut self) -> Told {
+        self.is_stale = true;
+        let Some(field) = &self.field else {
+            return Told::new();
+        };
+        // A number is used once it is complete.
+        let is_number = self.parts.iter().any(|it| it.name == field.name && it.kind == "number");
+        if is_number { Told::new() } else { vec![(field.name.clone(), field.whole())] }
+    }
+
+    /// A number is told when the keyboard goes somewhere else.
+    fn finish(&mut self) -> Told {
+        let Some(field) = &self.field else {
+            return Told::new();
+        };
+        let part = self.parts.iter().find(|it| it.name == field.name && it.kind == "number" && it.value != field.whole());
+        part.map_or(Told::new(), |it| {
+            let (least, most) = it.range();
+            let value = field.whole().trim().parse::<f32>().unwrap_or(it.value.parse().unwrap_or(least)).max(least).min(most);
+            vec![(it.name.clone(), format!("{}", value))]
+        })
+    }
+
+    /// The other row of a list, over headings.
+    fn step(&self, by: isize) -> Told {
+        let Some(list) = self.parts.iter().find(|it| it.kind == "rows") else {
+            return Told::new();
+        };
+        let mut at = list.rows.iter().position(|it| it.key == list.value).map_or(if by > 0 { -1 } else { list.rows.len() as isize }, |it| it as isize);
+        loop {
+            at += by;
+            match usize::try_from(at).ok().and_then(|it| list.rows.get(it)) {
+                Some(row) if row.mark("head").is_some() => {}
+                Some(row) => return vec![(list.name.clone(), row.key.clone())],
+                None => return Told::new(),
+            }
+        }
+    }
+
+    /// The button for Return.
+    fn default_button(&self) -> Told {
+        let button = self.parts.iter().find(|it| it.kind == "button" && it.about == "default" && it.is_on);
+        button.map_or(Told::new(), |it| vec![(it.name.clone(), it.value.clone())])
+    }
+
+    fn enter(&mut self, held: u32) -> Told {
+        let Some((name, text)) = self.field.as_ref().map(|it| (it.name.clone(), it.whole())) else {
+            let list = self.parts.iter().find(|it| it.kind == "rows" && !it.value.is_empty());
+            let button = self.default_button();
+            return if button.is_empty() { list.map_or(Told::new(), |it| vec![(format!("{}!", it.name), it.value.clone())]) } else { button };
+        };
+        let mut told = self.finish();
+        let kind = self.parts.iter().find(|it| it.name == name).map_or(String::new(), |it| it.kind.clone());
+        match kind.as_str() {
+            "search" => told.push((format!("{}!", name), String::from(if held & SHIFT != 0 { "shift" } else { "" }))),
+            _ => {
+                told.push((format!("{}!", name), text));
+                told.extend(self.default_button());
+            }
+        }
+        told
+    }
+
+    /// In a chat, Return sends the text, and with Shift it is only a line. Elsewhere it is the other way around.
+    fn area_sends(&self, held: u32) -> bool {
+        let area = self.field.as_ref().and_then(|own| self.parts.iter().find(|it| it.name == own.name));
+        let is_chat = area.map_or(false, |it| it.more.starts_with("Write to"));
+        if is_chat { held & SHIFT == 0 } else { held & (SHIFT | CONTROL | LOGO) != 0 }
+    }
+
+    pub fn key(&mut self, sym: u32, held: u32, text: &str) -> Told {
+        self.is_stale = true;
+        if let Some(menu) = &mut self.menu {
+            let choosable: Vec<usize> = (0..menu.options.len()).filter(|it| !matches!(menu.options[*it].0.as_str(), "-" | OFF)).collect();
+            let at = menu.hovered.and_then(|own| choosable.iter().position(|it| *it == own));
+            match sym {
+                keys::ESCAPE => self.menu = None,
+                keys::DOWN => menu.hovered = choosable.get(at.map_or(0, |it| it + 1)).copied().or(menu.hovered),
+                keys::UP => menu.hovered = at.and_then(|it| it.checked_sub(1)).and_then(|it| choosable.get(it)).copied().or(menu.hovered),
+                keys::RETURN | keys::PAD_RETURN => return menu.hovered.map_or(Told::new(), |it| self.pick(it)),
+                _ => {}
+            }
+            return Told::new();
+        }
+        let is_area = self.field.as_ref().map_or(false, |own| self.parts.iter().any(|it| it.name == own.name && it.kind == "area"));
+        let is_search = self.field.as_ref().map_or(true, |own| self.parts.iter().any(|it| it.name == own.name && it.kind == "search"));
+        let (extends, by_word) = (held & SHIFT != 0, held & (CONTROL | ALT) != 0);
+        match sym {
+            keys::ESCAPE => return vec![(String::from("!close"), String::new())],
+            keys::TAB | keys::BACK_TAB => {
+                if is_search && self.field.is_some() {
+                    return vec![(String::from("tab"), String::new())];
+                }
+                return self.next_field(held & SHIFT != 0 || sym == keys::BACK_TAB);
+            }
+            keys::RETURN | keys::PAD_RETURN if !is_area || self.area_sends(held) => return self.enter(held),
+            keys::DOWN if !is_area && is_search => return self.step(1),
+            keys::UP if !is_area && is_search => return self.step(-1),
+            _ => {}
+        }
+        let Some(field) = &mut self.field else {
+            return Told::new();
+        };
+        match sym {
+            keys::RETURN | keys::PAD_RETURN => field.put("\n"),
+            keys::BACKSPACE | keys::DELETE => {
+                let is_back = sym == keys::BACKSPACE;
+                if field.caret == field.anchor {
+                    field.anchor = if by_word { field.word(is_back) } else if is_back { field.caret.saturating_sub(1) } else { (field.caret + 1).min(field.text.len()) };
+                }
+                field.put("");
+            }
+            keys::LEFT | keys::RIGHT => {
+                let is_back = sym == keys::LEFT;
+                let (from, to) = field.selected();
+                let next = if held & LOGO != 0 {
+                    if is_back { 0 } else { field.text.len() }
+                } else if by_word {
+                    field.word(is_back)
+                } else if from != to && !extends {
+                    if is_back { from } else { to }
+                } else if is_back {
+                    field.caret.saturating_sub(1)
+                } else {
+                    field.caret + 1
+                };
+                field.go(next, extends);
+                return Told::new();
+            }
+            keys::UP | keys::DOWN => {
+                let next = field.line(sym == keys::UP);
+                field.go(next, extends);
+                return Told::new();
+            }
+            keys::HOME | keys::END => {
+                let next = if sym == keys::HOME { 0 } else { field.text.len() };
+                field.go(next, extends);
+                return Told::new();
+            }
+            _ if held & (CONTROL | LOGO) != 0 => {
+                if sym == 0x61 {
+                    (field.anchor, field.caret) = (0, field.text.len());
+                }
+                return Told::new();
+            }
+            _ if !text.is_empty() && !text.chars().any(|it| it.is_control()) => field.put(text),
+            _ => return Told::new(),
+        }
+        self.edited()
+    }
+
+    /// Text from an input method or the clipboard.
+    pub fn text(&mut self, text: &str) -> Told {
+        let is_area = self.field.as_ref().map_or(false, |own| self.parts.iter().any(|it| it.name == own.name && it.kind == "area"));
+        let Some(field) = &mut self.field else {
+            return Told::new();
+        };
+        let clean: String = text.chars().filter(|it| !it.is_control() || is_area && *it == '\n').collect();
+        field.put(&clean);
+        self.edited()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let field = self.field.as_ref()?;
+        let is_hidden = self.parts.iter().any(|it| it.name == field.name && it.kind == "password");
+        let (from, to) = field.selected();
+        if from == to || is_hidden { None } else { Some(field.text[from..to].iter().collect()) }
+    }
+
+    fn next_field(&mut self, is_back: bool) -> Told {
+        let told = self.finish();
+        let all: Vec<usize> = (0..self.parts.len()).filter(|it| self.parts[*it].is_field() && self.parts[*it].is_on).collect();
+        if all.is_empty() {
+            return told;
+        }
+        let at = self.field.as_ref().and_then(|own| all.iter().position(|it| self.parts[*it].name == own.name));
+        let next = match at {
+            None => 0,
+            Some(at) if is_back => (at + all.len() - 1) % all.len(),
+            Some(at) => (at + 1) % all.len(),
+        };
+        let part = &self.parts[all[next]];
+        self.field = Some(Field::new(&part.name, &unlines(&part.value)));
+        told
+    }
+
+    // ---- The pointer. Its place is from the panel's corner. ----
+
+    /// Whether something of it is here. A menu may reach over its edges.
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        rect(0.0, 0.0, self.place.width, self.place.height).has(x, y) || self.menu.is_some() || self.drag.is_some()
+    }
+
+    fn spot(&self) -> Option<Does> {
+        self.spots.iter().rev().find(|it| it.0.has(self.pointer.0, self.pointer.1)).map(|it| it.1.clone())
+    }
+
+    /// Returns the pointer's shape, and what changed.
+    pub fn moved(&mut self, x: f32, y: f32) -> (i32, Told) {
+        self.pointer = (x, y);
+        if let Some((does, grip)) = self.drag.clone() {
+            self.is_stale = true;
+            return (0, match does {
+                Does::Head => {
+                    // It stays in its window.
+                    let (left, top) = (self.place.x + x - grip.0, self.place.y + y - grip.1);
+                    self.place.x = left.min(self.room.0 - 60.0).max(0.0);
+                    self.place.y = top.min(self.room.1 - HEAD).max(0.0);
+                    Told::new()
+                }
+                Does::Slide(name, least, most, track) => {
+                    let share = ((x - track.x) / track.width).max(0.0).min(1.0);
+                    vec![(name, format!("{:.0}", least + share * (most - least)))]
+                }
+                _ => Told::new(),
+            });
+        }
+        if let Some((_, rows)) = self.menu_rows() {
+            let hovered = rows.iter().find(|it| it.0.has(x, y)).map(|it| it.1);
+            if let Some(menu) = self.menu.as_mut().filter(|it| it.hovered != hovered) {
+                menu.hovered = hovered;
+                self.is_stale = true;
+            }
+            return (0, Told::new());
+        }
+        (matches!(self.spot(), Some(Does::Edit(_))) as i32, Told::new())
+    }
+
+    pub fn released(&mut self) -> Told {
+        let was_moved = matches!(self.drag.take(), Some((Does::Head, _)));
+        let place = &self.place;
+        if was_moved { vec![(String::from("!place"), format!("{:.0},{:.0},{:.0},{:.0}", place.x, place.y, place.width, self.wants))] } else { Told::new() }
+    }
+
+    fn pick(&mut self, at: usize) -> Told {
+        self.is_stale = true;
+        let Some(menu) = self.menu.take() else {
+            return Told::new();
+        };
+        let Some((value, _)) = menu.options.get(at).filter(|it| !matches!(it.0.as_str(), "-" | OFF)) else {
+            return Told::new();
+        };
+        if let Some(level) = value.strip_prefix('@').and_then(|it| it.parse::<usize>().ok()).filter(|_| self.kind == "context") {
+            self.open_level(level, menu.at);
+            return Told::new();
+        }
+        match menu.key {
+            Some(key) => vec![(format!("{}:{}", menu.name, value), key)],
+            None => vec![(menu.name, value.clone())],
+        }
+    }
+
+    pub fn pressed(&mut self, button: u32, clicks: u32, x: f32, y: f32) -> Told {
+        self.pointer = (x, y);
+        self.is_stale = true;
+        if let Some((_, rows)) = self.menu_rows() {
+            // A click beside a menu closes it, and does nothing else.
+            let chosen = rows.iter().find(|it| it.0.has(x, y)).map(|it| it.1);
+            return match chosen {
+                Some(at) => self.pick(at),
+                None => {
+                    self.menu = None;
+                    Told::new()
+                }
+            };
+        }
+        let does = self.spot();
+        if button == 2 {
+            let found = self.menus.iter().rev().find(|it| it.0.has(x, y)).cloned();
+            let Some((_, name, key, options)) = found else {
+                return Told::new();
+            };
+            self.menu = Some(Menu { name: name.clone(), key: Some(key.clone()), options, chosen: String::new(), at: rect(x, y, 0.0, 0.0), first: 0, hovered: None });
+            return if matches!(does, Some(Does::Choose(..))) { vec![(name, key)] } else { Told::new() };
+        }
+        if button != 0 {
+            return Told::new();
+        }
+        let is_same = matches!((&does, &self.field), (Some(Does::Edit(name)), Some(field)) if *name == field.name);
+        let mut told = if is_same { Told::new() } else { self.finish() };
+        match does {
+            Some(Does::Tell(name, value)) => told.push((name, value)),
+            Some(Does::Edit(name)) => {
+                if is_same {
+                    // Once more puts the caret behind everything, and twice selects all.
+                    if let Some(field) = &mut self.field {
+                        field.caret = field.text.len();
+                        field.anchor = if clicks >= 2 { 0 } else { field.caret };
+                    }
+                } else if let Some(part) = self.parts.iter().find(|it| it.name == name) {
+                    let mut field = Field::new(&name, &unlines(&part.value));
+                    field.anchor = if part.kind == "area" { field.caret } else { 0 };
+                    self.field = Some(field);
+                }
+            }
+            Some(Does::Choose(name, key)) => {
+                if clicks == 2 {
+                    told.push((format!("{}!", name), key));
+                } else {
+                    let list = self.parts.iter().find(|it| it.name == name).map_or(String::new(), |it| it.value.clone());
+                    if list != key {
+                        told.push((name, key));
+                    }
+                }
+            }
+            Some(Does::Menu(name, options, chosen)) => {
+                let at = self.spots.iter().rev().find(|it| it.0.has(x, y)).map(|it| it.0).unwrap_or_default();
+                let first = options.iter().position(|it| it.0 == chosen).map_or(0, |it| it.saturating_sub(MENU_ROWS / 2)).min(options.len().saturating_sub(MENU_ROWS));
+                self.menu = Some(Menu { name, key: None, options, chosen, at, first, hovered: None });
+            }
+            Some(does @ Does::Slide(..)) => {
+                self.drag = Some((does, (x, y)));
+                told.extend(self.moved(x, y).1);
+            }
+            Some(Does::Head) => self.drag = Some((Does::Head, (x, y))),
+            Some(Does::Nothing) | None => {}
+        }
+        told
+    }
+
+    pub fn scrolled(&mut self, dy: f32) {
+        self.is_stale = true;
+        if let Some(menu) = &mut self.menu {
+            let most = menu.options.len().saturating_sub(((self.room.1 - 20.0) / 24.0).max(1.0) as usize);
+            menu.first = menu.first.saturating_add_signed((dy / 24.0).round() as isize).min(most);
+            return;
+        }
+        let (x, y) = self.pointer;
+        // The innermost that can still move, so that a list at its end lets the whole go on.
+        for (_, name, most) in self.rooms.iter().rev().filter(|it| it.0.has(x, y)) {
+            let old = self.scrolls.get(name).copied().unwrap_or(0.0).min(*most);
+            let new = (old + dy).max(0.0).min(*most);
+            if new != old {
+                self.scrolls.insert(name.clone(), new);
+                return;
+            }
+        }
+    }
+
+    // ---- Laying out ----
+
+    fn blocks(&self) -> Vec<Block> {
+        let mut stack: Vec<Vec<Block>> = vec![Vec::new()];
+        let mut columns: Vec<Vec<Block>> = Vec::new();
+        let mut bar: Option<Vec<Part>> = None;
+        let close = |stack: &mut Vec<Vec<Block>>, columns: &mut Vec<Vec<Block>>| {
+            if stack.len() > 1 {
+                columns.extend(stack.pop());
+            }
+        };
+        for part in self.parts.iter() {
+            match part.kind.as_str() {
+                "column" => {
+                    close(&mut stack, &mut columns);
+                    stack.push(Vec::new());
+                }
+                "end" => {
+                    close(&mut stack, &mut columns);
+                    stack[0].push(Block::Columns(std::mem::take(&mut columns)));
+                }
+                "bar" => bar = Some(Vec::new()),
+                "endbar" => {
+                    if let (Some(all), Some(to)) = (bar.take(), stack.last_mut()) {
+                        to.push(Block::Bar(all));
+                    }
+                }
+                _ => {
+                    if let Some(bar) = &mut bar {
+                        bar.push(part.clone());
+                    } else if let Some(to) = stack.last_mut() {
+                        match to.last_mut() {
+                            Some(Block::Talk(all)) if part.kind == "say" => all.push(part.clone()),
+                            _ if part.kind == "say" => to.push(Block::Talk(vec![part.clone()])),
+                            _ => to.push(Block::One(part.clone())),
+                        }
+                    }
+                }
+            }
+        }
+        close(&mut stack, &mut columns);
+        let mut all = stack.swap_remove(0);
+        if !columns.is_empty() {
+            all.push(Block::Columns(columns));
+        }
+        all
+    }
+
+    /// The height that something needs, and whether it can use more.
+    fn need(&self, label: &Label, block: &Block, width: f32) -> (f32, bool) {
+        match block {
+            Block::Bar(all) => (if all.iter().any(|it| it.is_tall()) { 90.0 } else { ROW + 2.0 }, false),
+            Block::Columns(all) => {
+                let own = (width - PAD * (all.len().max(1) - 1) as f32) / all.len().max(1) as f32;
+                let needs: Vec<(f32, bool)> = all.iter().map(|it| self.need_all(label, it, own)).collect();
+                (needs.iter().map(|it| it.0).fold(0.0, f32::max), needs.iter().any(|it| it.1))
+            }
+            Block::Talk(_) => (120.0, self.wants > 0.0),
+            Block::One(part) => match part.kind.as_str() {
+                "title" | "section" => (26.0, false),
+                "note" => (wrapped(label, &part.label, SMALL, width).len() as f32 * 16.0 + 8.0, false),
+                "label" => (wrapped(label, &part.label, TEXT, width).len() as f32 * LINE + 6.0, false),
+                "fact" => (LINE + 6.0, false),
+                "rows" => {
+                    let head = if part.label.is_empty() { 0.0 } else { 22.0 };
+                    let all: f32 = part.rows.iter().map(|it| it.height()).sum();
+                    (head + (all + 8.0).max(76.0).min(150.0), true)
+                }
+                "area" => (64.0 + if part.label.is_empty() { 0.0 } else { 20.0 }, true),
+                "code" => (100.0 + if part.label.is_empty() { 0.0 } else { 20.0 }, true),
+                "fill" => (0.0, true),
+                _ => (ROW, false),
+            },
+        }
+    }
+
+    fn need_all(&self, label: &Label, blocks: &[Block], width: f32) -> (f32, bool) {
+        let needs: Vec<(f32, bool)> = blocks.iter().map(|it| self.need(label, it, width)).collect();
+        (needs.iter().map(|it| it.0 + 4.0).sum(), needs.iter().any(|it| it.1))
+    }
+
+    fn has_head(&self) -> bool {
+        self.kind == "over" && !self.title.is_empty()
+    }
+
+    /// The height of the whole panel, if it only takes what it needs.
+    pub fn natural_height(&self, label: &Label) -> f32 {
+        let inner = self.place.width - 2.0 * PAD;
+        self.need_all(label, &self.blocks(), inner).0 + 2.0 * PAD + if self.has_head() { HEAD - PAD } else { 0.0 }
+    }
+
+    /// Gives it the height that it asks for. `most` is how high it can be.
+    pub fn fit(&mut self, label: &Label, most: f32) {
+        let wanted = if self.wants > 0.0 { self.wants } else { self.natural_height(label) };
+        self.place.height = wanted.min(most).max(40.0).round();
+    }
+
+    // ---- Drawing ----
+
+    pub fn draw(&mut self, label: &Label, bold: &Label, palette: &Palette, scale: f32) -> &Picture {
+        let (width, height) = ((self.place.width * scale).round().max(1.0) as usize, (self.place.height * scale).round().max(1.0) as usize);
+        if self.is_stale || self.picture.width != width || self.picture.height != height || self.scale != scale {
+            self.is_stale = false;
+            self.scale = scale;
+            self.spots.clear();
+            self.rooms.clear();
+            self.menus.clear();
+            if self.kind == "context" {
+                self.picture = Picture::new(1, 1);
+                return &self.picture;
+            }
+            let mut pen = Pen { on: Picture::new(width, height), scale, palette, label, bold };
+            let whole = rect(0.0, 0.0, self.place.width, self.place.height);
+            if self.kind == "over" {
+                pen.round(whole, 10.0, palette.window | 0xff000000);
+                pen.outline(whole, 10.0, pen.shade(0x38));
+            } else {
+                pen.round(whole, 0.0, palette.window | 0xff000000);
+                if self.kind == "side" {
+                    pen.round(rect(0.0, 0.0, 1.0, whole.height), 0.0, pen.shade(0x20));
+                }
+            }
+            self.spots.push((whole, Does::Nothing));
+            let mut top = PAD;
+            if self.has_head() {
+                if self.is_movable {
+                    self.spots.push((rect(0.0, 0.0, whole.width, HEAD), Does::Head));
+                }
+                let title = label.shorten(&self.title, TEXT, whole.width - 60.0);
+                pen.bold.draw(&mut pen.on, &title, TEXT, scale, PAD, 21.0, palette.text);
+                let cross = rect(whole.width - 30.0, 6.0, 20.0, 20.0);
+                self.sign(&mut pen, "window-close", cross, palette.faint_text | 0xff000000);
+                self.spots.push((cross, Does::Tell(String::from("!close"), String::new())));
+                top = HEAD;
+            }
+            let blocks = self.blocks();
+            let inside = rect(PAD, top, whole.width - 2.0 * PAD, whole.height - top - PAD);
+            let need = self.need_all(label, &blocks, inside.width).0;
+            if need > inside.height + 1.0 {
+                // The scroll bar has room of its own.
+                self.clipped(&mut pen, inside, ALL, need, |sheet, pen, at| sheet.flow(pen, &blocks, rect(at.x, at.y, at.width - 11.0, at.height)));
+            } else {
+                self.flow(&mut pen, &blocks, inside);
+            }
+            self.picture = pen.on;
+        }
+        &self.picture
+    }
+
+    /// Draws something high in a part of the panel that scrolls. What it draws gets a rectangle that begins higher up.
+    fn clipped(&mut self, pen: &mut Pen, at: Rect, name: &str, long: f32, draw: impl FnOnce(&mut Sheet, &mut Pen, Rect)) {
+        let s = pen.scale;
+        let most = (long - at.height).max(0.0);
+        let scroll = self.scrolls.get(name).copied().unwrap_or(0.0).min(most).max(0.0);
+        if self.scrolls.contains_key(name) {
+            self.scrolls.insert(String::from(name), scroll);
+        }
+        let own = Picture::new((at.width * s).round().max(1.0) as usize, (at.height * s).round().max(1.0) as usize);
+        let whole = std::mem::replace(&mut pen.on, own);
+        let (spots, rooms, menus) = (std::mem::take(&mut self.spots), std::mem::take(&mut self.rooms), std::mem::take(&mut self.menus));
+        draw(self, pen, rect(0.0, -scroll, at.width, long.max(at.height)));
+        if most > 0.0 {
+            let high = (at.height * at.height / long).max(24.0);
+            pen.round(rect(at.width - 6.0, 2.0 + scroll / most * (at.height - high - 4.0), 4.0, high), 2.0, pen.shade(0x48));
+        }
+        let inner = std::mem::replace(&mut pen.on, whole);
+        draw::put(&mut pen.on, &inner, (at.x * s).round() as i32, (at.y * s).round() as i32);
+        // What is in it moves along, and what is cut off can't be clicked.
+        let cut = |it: Rect| -> Option<Rect> {
+            let (from, to) = ((it.y + at.y).max(at.y), (it.y + at.y + it.height).min(at.y + at.height));
+            if to > from { Some(rect(it.x + at.x, from, it.width, to - from)) } else { None }
+        };
+        let new = std::mem::replace(&mut self.spots, spots);
+        self.spots.extend(new.into_iter().filter_map(|(area, does)| {
+            let does = match does {
+                Does::Slide(name, least, most, track) => Does::Slide(name, least, most, rect(track.x + at.x, track.y + at.y, track.width, track.height)),
+                does => does,
+            };
+            Some((cut(area)?, does))
+        }));
+        let new = std::mem::replace(&mut self.rooms, rooms);
+        self.rooms.push((at, String::from(name), most));
+        self.rooms.extend(new.into_iter().filter_map(|(area, name, most)| Some((cut(area)?, name, most))));
+        let new = std::mem::replace(&mut self.menus, menus);
+        self.menus.extend(new.into_iter().filter_map(|(area, name, key, options)| Some((cut(area)?, name, key, options))));
+    }
+
+    fn flow(&mut self, pen: &mut Pen, blocks: &[Block], at: Rect) {
+        let needs: Vec<(f32, bool)> = blocks.iter().map(|it| self.need(pen.label, it, at.width)).collect();
+        let used: f32 = needs.iter().map(|it| it.0 + 4.0).sum();
+        let tall = needs.iter().filter(|it| it.1).count();
+        let extra = if tall > 0 { ((at.height - used) / tall as f32).max(0.0) } else { 0.0 };
+        // Labels stand below each other, and what they are for begins behind the widest one.
+        let labels = blocks.iter().filter_map(|it| if let Block::One(part) = it { Some(part) } else { None }).filter(|it| it.has_label());
+        let indent = labels.map(|it| pen.label.width(&it.label, TEXT) + 12.0).fold(0.0, f32::max).min(at.width * 0.5);
+        let mut y = at.y;
+        for (block, (need, is_tall)) in blocks.iter().zip(needs) {
+            let place = rect(at.x, y, at.width, need + if is_tall { extra } else { 0.0 });
+            y += place.height + 4.0;
+            match block {
+                Block::Bar(all) => self.draw_bar(pen, all, place),
+                Block::Columns(all) => {
+                    let own = (at.width - PAD * (all.len().max(1) - 1) as f32) / all.len().max(1) as f32;
+                    for (index, column) in all.iter().enumerate() {
+                        self.flow(pen, column, rect(at.x + index as f32 * (own + PAD), place.y, own, place.height));
+                    }
+                }
+                Block::Talk(all) => self.draw_talk(pen, all, place),
+                Block::One(part) => self.draw_part(pen, part, place, indent),
+            }
+        }
+    }
+
+    /// Things beside each other. Fields and empty room share what the others leave.
+    fn draw_bar(&mut self, pen: &mut Pen, all: &[Part], at: Rect) {
+        let own = |part: &Part| -> Option<f32> {
+            let label = if part.has_label() { pen.label.width(&part.label, TEXT) + 8.0 } else { 0.0 };
+            let width = match part.kind.as_str() {
+                "fill" | "text" | "search" | "password" | "file" | "folder" | "rows" | "area" => return None,
+                "button" => pen.label.width(&part.label, TEXT) + 26.0,
+                "menu" => pen.label.width(sign_free(&part.label), TEXT) + 40.0,
+                "tool" => 28.0,
+                "check" => pen.label.width(&part.label, TEXT) + 24.0,
+                "choice" | "radio" => part.options().iter().map(|it| pen.label.width(&it.1, TEXT)).fold(50.0, f32::max).min(200.0) + 40.0,
+                "number" => 104.0 + pen.label.width(part.more.split('|').nth(2).unwrap_or(""), TEXT),
+                "slider" => 150.0,
+                "color" => 44.0,
+                "maybe" => 70.0,
+                "fact" => pen.label.width(&part.value, TEXT) + 6.0,
+                "title" | "section" => pen.bold.width(&part.label, TEXT) + 6.0,
+                _ => pen.label.width(&part.label, TEXT) + 6.0,
+            };
+            Some(width + label)
+        };
+        let widths: Vec<Option<f32>> = all.iter().map(own).collect();
+        let gaps = 6.0 * all.len().saturating_sub(1) as f32;
+        let fixed: f32 = widths.iter().flatten().sum::<f32>() + gaps;
+        let shares = widths.iter().filter(|it| it.is_none()).count().max(1) as f32;
+        let share = ((at.width - fixed) / shares).max(0.0);
+        // Too much for the room gets narrower together.
+        let squeeze = if fixed > at.width { (at.width - gaps).max(1.0) / (fixed - gaps).max(1.0) } else { 1.0 };
+        let mut x = at.x;
+        for (part, width) in all.iter().zip(widths) {
+            let wide = width.map_or(share, |it| it * squeeze);
+            let indent = if part.has_label() { pen.label.width(&part.label, TEXT) + 8.0 } else { 0.0 };
+            if part.kind != "fill" {
+                self.draw_part(pen, part, rect(x, at.y, wide, at.height), indent);
+            }
+            x += wide + 6.0;
+        }
+    }
+
+    fn draw_part(&mut self, pen: &mut Pen, part: &Part, at: Rect, indent: f32) {
+        let middle = at.y + if part.is_tall() { at.height / 2.0 } else { at.height.min(ROW + 2.0) / 2.0 };
+        let base = middle + 4.6;
+        let color = if part.is_on { pen.palette.text } else { pen.palette.faint_text & 0xffffff | 0x60000000 };
+        let faint = pen.palette.faint_text;
+        let mut cell = rect(at.x, middle - 13.0, at.width, 26.0);
+        if part.has_label() {
+            let text = pen.label.shorten(&part.label, TEXT, indent.max(20.0));
+            pen.text(&text, TEXT, at.x, base, color);
+            (cell.x, cell.width) = (at.x + indent, (at.width - indent).max(20.0));
+        }
+        let tell = |value: &str| Does::Tell(part.name.clone(), String::from(value));
+        match part.kind.as_str() {
+            "title" | "section" => {
+                let text = pen.label.shorten(&part.label, TEXT, at.width);
+                pen.bold.draw(&mut pen.on, &text, TEXT, pen.scale, at.x, base, pen.palette.text);
+            }
+            "note" | "label" => {
+                let (size, step) = if part.kind == "note" { (SMALL, 16.0) } else { (TEXT, LINE) };
+                let lines = wrapped(pen.label, &part.label, size, at.width);
+                // Beside other things, one line stands in the middle.
+                let mut y = if lines.len() == 1 && at.height >= ROW { base - 13.0 } else { at.y };
+                for line in lines {
+                    pen.text(&line, size, at.x, y + 13.0, if part.kind == "note" { faint } else { color });
+                    y += step;
+                }
+            }
+            "fact" => {
+                let text = pen.label.shorten(&part.value, TEXT, cell.width);
+                pen.text(&text, TEXT, cell.x, base, pen.palette.text);
+            }
+            "web" => {
+                // There is no browser to put here, so it opens in the desktop's own.
+                let is_page = part.more != "html";
+                let button = Part { kind: String::from("button"), label: if part.label.is_empty() { String::from("Open Page") } else { part.label.clone() }, is_on: is_page, about: String::new(), ..part.clone() };
+                self.draw_part(pen, &button, at, 0.0);
+            }
+            "button" | "menu" => {
+                let is_menu = part.kind == "menu";
+                let shown = if is_menu { sign_free(&part.label) } else { &part.label };
+                let wide = (pen.label.width(shown, TEXT) + if is_menu { 40.0 } else { 26.0 }).max(30.0).min(at.width);
+                let face = rect(at.x, middle - 13.0, wide, 26.0);
+                let is_default = part.about == "default" && part.is_on;
+                pen.button(face, part.is_on);
+                if is_default {
+                    pen.round(face, 6.0, pen.palette.accent);
+                }
+                let text = pen.label.shorten(shown, TEXT, wide - 12.0);
+                let left = if is_menu { at.x + 12.0 } else { at.x + (wide - pen.label.width(&text, TEXT)) / 2.0 };
+                pen.text(&text, TEXT, left, base, if is_default { 0xffffffff } else { color });
+                if is_menu {
+                    pen.chevrons(at.x + wide - 14.0, middle, part.is_on);
+                }
+                if part.is_on {
+                    self.spots.push((face, if is_menu { Does::Menu(part.name.clone(), part.options(), String::from("\n")) } else { tell(&part.value) }));
+                }
+            }
+            "tool" => {
+                let face = rect(at.x, middle - 13.0, 26.0, 26.0);
+                if part.value == "yes" {
+                    pen.round(face, 6.0, pen.palette.accent & 0xffffff | 0x50000000);
+                }
+                self.sign(pen, &part.more, rect(at.x + 4.0, middle - 9.0, 18.0, 18.0), color | if part.is_on { 0xff000000 } else { 0 });
+                if part.is_on {
+                    self.spots.push((face, tell(match part.value.as_str() {
+                        "yes" => "no",
+                        "no" => "yes",
+                        _ => "",
+                    })));
+                }
+            }
+            "check" => {
+                pen.check(at.x, middle, part.value == "yes", part.is_on, false);
+                let text = pen.label.shorten(&part.label, TEXT, at.width - 21.0);
+                pen.text(&text, TEXT, at.x + 21.0, base, color);
+                if part.is_on {
+                    self.spots.push((cell, tell(if part.value == "yes" { "no" } else { "yes" })));
+                }
+            }
+            "choice" | "radio" => {
+                let options = part.options();
+                let widest = options.iter().map(|it| pen.label.width(&it.1, TEXT)).fold(50.0, f32::max) + 40.0;
+                let face = rect(cell.x, cell.y, widest.min(cell.width), 26.0);
+                pen.button(face, part.is_on);
+                let label = options.iter().find(|it| it.0 == part.value).map_or(part.value.as_str(), |it| it.1.as_str());
+                let text = pen.label.shorten(label, TEXT, face.width - 34.0);
+                pen.text(&text, TEXT, face.x + 11.0, base, color);
+                pen.chevrons(face.x + face.width - 14.0, middle, part.is_on);
+                if part.is_on {
+                    self.spots.push((face, Does::Menu(part.name.clone(), options, part.value.clone())));
+                }
+            }
+            "number" => {
+                let (least, most) = part.range();
+                let value = part.value.parse::<f32>().unwrap_or(least);
+                self.draw_field(pen, part, rect(cell.x, cell.y, 70.0, 26.0));
+                for (way, top) in [(1.0, middle - 13.0), (-1.0, middle)] {
+                    let step = rect(cell.x + 74.0, top, 18.0, 13.0);
+                    pen.button(step, part.is_on);
+                    let (cx, cy) = (step.x + 9.0, step.y + 6.5);
+                    pen.path(&[(cx - 2.8, cy + 1.4 * way), (cx, cy - 1.4 * way), (cx + 2.8, cy + 1.4 * way)], 1.2, color);
+                    if part.is_on {
+                        self.spots.push((step, tell(&format!("{}", (value + way).max(least).min(most)))));
+                    }
+                }
+                let unit = pen.label.shorten(part.more.split('|').nth(2).unwrap_or(""), TEXT, (cell.width - 98.0).max(10.0));
+                pen.text(&unit, TEXT, cell.x + 98.0, base, color);
+            }
+            "slider" => {
+                let (least, most) = part.range();
+                let share = ((part.value.parse::<f32>().unwrap_or(least) - least) / (most - least).max(1.0)).max(0.0).min(1.0);
+                let track = rect(cell.x + 8.0, middle - 2.0, (cell.width - 16.0).max(20.0).min(240.0), 4.0);
+                let knob = track.x + share * track.width;
+                pen.round(track, 2.0, pen.shade(0x28));
+                pen.round(rect(track.x, track.y, knob - track.x, 4.0), 2.0, pen.palette.accent);
+                pen.round(rect(knob - 8.0, middle - 8.0, 16.0, 16.0), 8.0, 0xffffffff);
+                pen.outline(rect(knob - 8.0, middle - 8.0, 16.0, 16.0), 8.0, 0x30000000);
+                self.spots.push((rect(cell.x, cell.y, track.width + 16.0, 26.0), Does::Slide(part.name.clone(), least, most, track)));
+            }
+            "color" | "maybe" => {
+                // The usual colours in a menu are quicker than a picker here, and the settings have one.
+                let is_set = part.kind == "color" || part.more == "1";
+                let well = rect(cell.x, middle - 10.0, 40.0, 20.0);
+                pen.round(well, 5.0, color_of(&part.value) & 0xffffff | if is_set { 0xff000000 } else { 0x60000000 });
+                pen.outline(well, 5.0, pen.shade(0x40));
+                let named = COLORS.iter().map(|it| (String::from(it.0), String::from(it.1))).collect();
+                self.spots.push((well, Does::Menu(part.name.clone(), named, part.value.clone())));
+                if part.kind == "maybe" {
+                    pen.check(cell.x + 48.0, middle, is_set, part.is_on, false);
+                    self.spots.push((rect(cell.x + 44.0, cell.y, 24.0, 26.0), tell(if is_set { "" } else { &part.value })));
+                }
+            }
+            "rows" => self.draw_rows(pen, part, at),
+            "area" | "code" => self.draw_area(pen, part, at),
+            _ if part.is_field() => self.draw_field(pen, part, cell),
+            _ => {}
+        }
+    }
+
+    /// The ground of a field. Returns whether it has the keyboard.
+    fn draw_ground(&mut self, pen: &mut Pen, part: &Part, at: Rect, radius: f32) -> bool {
+        let is_own = self.field.as_ref().map_or(false, |it| it.name == part.name);
+        pen.round(at, radius, if pen.palette.is_dark { 0x40000000 } else { 0xffffffff });
+        let ring = if is_own { pen.palette.accent } else { pen.shade(0x28) };
+        pen.outline(at, radius, ring);
+        if part.is_on && part.is_field() {
+            self.spots.push((at, Does::Edit(part.name.clone())));
+        }
+        is_own
+    }
+
+    fn draw_field(&mut self, pen: &mut Pen, part: &Part, at: Rect) {
+        let is_search = part.kind == "search";
+        let is_own = self.draw_ground(pen, part, at, if is_search { 13.0 } else { 6.0 });
+        let hide = |text: String| if part.kind == "password" { "•".repeat(text.chars().count()) } else { text };
+        let mut left = at.x + 9.0;
+        if is_search {
+            // A magnifying glass.
+            let (x, y) = (at.x + 15.0, at.y + 12.0);
+            pen.outline(rect(x - 5.0, y - 5.0, 9.0, 9.0), 4.5, pen.palette.faint_text | 0xff000000);
+            pen.path(&[(x + 3.0, y + 3.0), (x + 6.5, y + 6.5)], 1.3, pen.palette.faint_text | 0xff000000);
+            left += 18.0;
+        }
+        let right = at.x + at.width - 9.0;
+        let room = (right - left).max(4.0);
+        let base = at.y + at.height / 2.0 + 4.6;
+        let color = if part.is_on { pen.palette.text } else { pen.palette.faint_text & 0xffffff | 0x60000000 };
+        let faint = pen.palette.faint_text & 0xffffff | 0x70000000;
+        let Some(field) = self.field.as_ref().filter(|_| is_own) else {
+            let is_empty = part.value.is_empty();
+            let hint = if part.is(&["file", "number"]) { "" } else { &part.more };
+            let shown = if is_empty { String::from(hint) } else { hide(part.value.clone()) };
+            pen.text(&pen.label.shorten(&shown, TEXT, room), TEXT, left, base, if is_empty { faint } else { color });
+            return;
+        };
+        let part_of = |from: usize, to: usize| hide(field.text[from..to].iter().collect());
+        // The caret stays in sight: the text begins as far on as it has to.
+        let mut first = 0;
+        while first < field.caret && pen.label.width(&part_of(first, field.caret), TEXT) > room - 2.0 {
+            first += 1;
+        }
+        let mut last = field.text.len();
+        while last > field.caret && pen.label.width(&part_of(first, last), TEXT) > room {
+            last -= 1;
+        }
+        let place = |at: usize| left + pen.label.width(&part_of(first, at.max(first).min(last)), TEXT);
+        let (from, to) = field.selected();
+        let (start, end, caret) = (place(from), place(to), place(field.caret));
+        if to > from {
+            pen.round(rect(start, at.y + 5.0, end - start, at.height - 10.0), 2.0, pen.palette.accent & 0xffffff | 0x70000000);
+        }
+        if field.text.is_empty() {
+            pen.text(&pen.label.shorten(&part.more, TEXT, room), TEXT, left, base, faint);
+        }
+        pen.text(&part_of(first, last), TEXT, left, base, color);
+        pen.round(rect(caret - 0.5, at.y + 6.0, 1.5, at.height - 12.0), 0.0, pen.palette.accent);
+    }
+
+    /// Text with several lines, to write or only to read.
+    fn draw_area(&mut self, pen: &mut Pen, part: &Part, mut at: Rect) {
+        if !part.label.is_empty() {
+            pen.text(&part.label, TEXT, at.x, at.y + 14.0, pen.palette.text);
+            (at.y, at.height) = (at.y + 20.0, at.height - 20.0);
+        }
+        let is_own = self.draw_ground(pen, part, at, 6.0);
+        let text: Vec<char> = match self.field.as_ref().filter(|_| is_own) {
+            Some(field) => field.text.clone(),
+            None => unlines(&part.value).chars().collect(),
+        };
+        let inside = rect(at.x + 8.0, at.y + 5.0, at.width - 14.0, at.height - 10.0);
+        if text.is_empty() && !is_own {
+            for (index, line) in wrapped(pen.label, &part.more, TEXT, inside.width).iter().enumerate() {
+                pen.text(line, TEXT, inside.x, inside.y + 13.0 + index as f32 * LINE, pen.palette.faint_text & 0xffffff | 0x70000000);
+            }
+            return;
+        }
+        let lines = break_lines(pen.label, &text, inside.width - 8.0);
+        let caret = self.field.as_ref().filter(|_| is_own).map(|it| (it.caret, it.selected()));
+        let line_of = |at: usize| lines.iter().rposition(|it| it.0 <= at).unwrap_or(0);
+        let long = lines.len() as f32 * LINE;
+        let name = format!("{}.lines", part.name);
+        if let Some((caret, _)) = caret {
+            // Typing keeps its line in sight.
+            let top = line_of(caret) as f32 * LINE;
+            let scroll = self.scrolls.entry(name.clone()).or_insert(0.0);
+            *scroll = scroll.min(top).max(top + LINE - inside.height).max(0.0);
+        }
+        self.clipped(pen, inside, &name, long, |_, pen, own| {
+            for (index, (from, to)) in lines.iter().enumerate() {
+                let y = own.y + index as f32 * LINE;
+                if y + LINE < 0.0 || y > inside.height {
+                    continue;
+                }
+                let width = |to: usize| pen.label.width(&text[*from..to].iter().collect::<String>(), TEXT);
+                if let Some((caret, (start, end))) = caret {
+                    let (start, end) = (start.max(*from).min(*to), end.max(*from).min(*to));
+                    let (left, right, here) = (width(start), width(end), width(caret.max(*from).min(*to)));
+                    if end > start {
+                        pen.round(rect(left, y + 1.0, right - left, LINE - 2.0), 2.0, pen.palette.accent & 0xffffff | 0x70000000);
+                    }
+                    if line_of(caret) == index {
+                        pen.round(rect(here, y + 2.0, 1.5, LINE - 4.0), 0.0, pen.palette.accent);
+                    }
+                }
+                pen.text(&text[*from..*to].iter().collect::<String>(), TEXT, 0.0, y + 13.0, pen.palette.text);
+            }
+        });
+    }
+
+    fn draw_rows(&mut self, pen: &mut Pen, part: &Part, mut at: Rect) {
+        if !part.label.is_empty() {
+            pen.bold.draw(&mut pen.on, &part.label, TEXT, pen.scale, at.x, at.y + 14.0, pen.palette.text);
+            (at.y, at.height) = (at.y + 22.0, at.height - 22.0);
+        }
+        pen.round(at, 7.0, if pen.palette.is_dark { 0x30000000 } else { 0xffffffff });
+        pen.outline(at, 7.0, pen.shade(0x20));
+        let inside = rect(at.x + 4.0, at.y + 4.0, at.width - 8.0, at.height - 8.0);
+        let long: f32 = part.rows.iter().map(|it| it.height()).sum();
+        let options = part.options();
+        let chosen: Vec<&str> = part.value.split('\x1f').collect();
+        self.clipped(pen, inside, &part.name, long, |sheet, pen, own| {
+            let mut y = own.y;
+            for row in part.rows.iter() {
+                let line = rect(0.0, y, inside.width, row.height());
+                y += line.height;
+                // Only what shows is drawn, since a list may be very long.
+                if y < 0.0 || line.y > inside.height {
+                    continue;
+                }
+                sheet.draw_row(pen, part, row, line, chosen.contains(&row.key.as_str()) && !part.value.is_empty());
+                if row.mark("head").is_none() {
+                    if !options.is_empty() {
+                        sheet.menus.push((line, part.name.clone(), row.key.clone(), options.clone()));
+                    }
+                }
+            }
+        });
+    }
+
+    fn draw_row(&mut self, pen: &mut Pen, part: &Part, row: &Row, line: Rect, is_chosen: bool) {
+        let is_head = row.mark("head").is_some();
+        if is_chosen {
+            pen.round(line, 5.0, pen.palette.accent);
+        }
+        let is_dim = row.mark("dim").is_some();
+        let faint = if is_chosen { 0xc0ffffff } else { pen.palette.faint_text };
+        let color = if is_chosen { 0xffffffff } else if is_dim || is_head { pen.palette.faint_text } else { pen.palette.text };
+        if !is_head {
+            self.spots.push((line, Does::Choose(part.name.clone(), row.key.clone())));
+        }
+        let middle = line.y + 13.0;
+        let mut x = line.x + 7.0 + 14.0 * row.mark("depth").and_then(|it| it.parse::<f32>().ok()).unwrap_or(0.0);
+        if let Some(check) = row.mark("check") {
+            pen.check(x, middle, check == "1", true, false);
+            self.spots.push((rect(x - 4.0, line.y, 22.0, 26.0), Does::Tell(format!("{}:check", part.name), row.key.clone())));
+            x += 21.0;
+        }
+        if let Some(dot) = row.mark("dot") {
+            pen.round(rect(x + 1.0, middle - 4.0, 8.0, 8.0), 4.0, color_of(dot));
+            x += 15.0;
+        }
+        if let Some(icon) = row.mark("icon") {
+            self.sign(pen, icon, rect(x, middle - 8.0, 16.0, 16.0), color | 0xff000000);
+            x += 23.0;
+        }
+        let mut right = line.x + line.width - 9.0;
+        for mark in ["key", "right"] {
+            if let Some(text) = row.mark(mark).filter(|it| !it.is_empty()) {
+                let text = pen.label.shorten(text, SMALL + 0.5, line.width * 0.5);
+                right -= pen.label.width(&text, SMALL + 0.5);
+                pen.text(&text, SMALL + 0.5, right, middle + 4.2, faint);
+                right -= 9.0;
+            }
+        }
+        let text = pen.label.shorten(&row.text, TEXT, (right - x).max(10.0));
+        let face = if is_head || row.mark("bold").is_some() { pen.bold } else { pen.label };
+        face.draw(&mut pen.on, &text, if is_head { SMALL } else { TEXT }, pen.scale, x, middle + 4.6, color);
+        if !row.below.is_empty() {
+            let text = pen.label.shorten(&row.below, SMALL, (right - x).max(10.0));
+            pen.text(&text, SMALL, x, line.y + 34.0, faint);
+        }
+    }
+
+    /// What was said, one thing below the other, with the last one in sight.
+    fn draw_talk(&mut self, pen: &mut Pen, all: &[Part], at: Rect) {
+        let own = at.width - 10.0;
+        let told: Vec<(&Part, Vec<(String, bool)>)> = all.iter().map(|it| (it, said_lines(pen.label, &unlines(&it.value), own - 20.0))).collect();
+        let high = |it: &(&Part, Vec<(String, bool)>)| it.1.len() as f32 * LINE + if it.0.label.is_empty() { 16.0 } else { 34.0 };
+        let long: f32 = told.iter().map(|it| high(it) + 6.0).sum();
+        self.clipped(pen, at, "!talk", long, |sheet, pen, whole| {
+            let mut y = whole.y;
+            for it in told.iter() {
+                let (part, lines) = it;
+                let card = rect(0.0, y, own, high(it));
+                y += card.height + 6.0;
+                if y < 0.0 || card.y > at.height {
+                    continue;
+                }
+                match part.about.as_str() {
+                    "user" => pen.round(card, 8.0, pen.palette.accent & 0xffffff | 0x38000000),
+                    "tool" => pen.outline(card, 8.0, pen.shade(0x28)),
+                    "error" => pen.round(card, 8.0, 0x38ff4040),
+                    _ => {}
+                }
+                let mut line = card.y + 8.0;
+                if !part.label.is_empty() {
+                    pen.bold.draw(&mut pen.on, &part.label, SMALL + 0.5, pen.scale, 10.0, line + 11.0, pen.palette.faint_text);
+                    line += 18.0;
+                }
+                let color = if part.about == "dim" { pen.palette.faint_text } else { pen.palette.text };
+                for (text, is_bold) in lines {
+                    let face = if *is_bold { pen.bold } else { pen.label };
+                    face.draw(&mut pen.on, text, TEXT, pen.scale, 10.0, line + 13.0, color);
+                    line += LINE;
+                }
+                if !part.more.is_empty() {
+                    sheet.menus.push((card, part.name.clone(), part.name.clone(), part.options()));
+                }
+            }
+        });
+    }
+
+    /// An icon by its name: one of ours, or one of the usual ones on Linux as a few lines.
+    fn sign(&self, pen: &mut Pen, name: &str, at: Rect, color: u32) {
+        if let Some(own) = name.strip_prefix("ot-") {
+            let icon = icons::draw(own, (at.width * pen.scale).round() as usize, color | 0xff000000);
+            return draw::put(&mut pen.on, &icon, (at.x * pen.scale).round() as i32, (at.y * pen.scale).round() as i32);
+        }
+        // Lines in a square with sides of 16.
+        let lines: &[&[(f32, f32)]] = match name.trim_end_matches("-symbolic") {
+            "go-up" => &[&[(3.5, 10.5), (8.0, 6.0), (12.5, 10.5)]],
+            "go-down" => &[&[(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)]],
+            "go-previous" => &[&[(10.0, 3.5), (5.5, 8.0), (10.0, 12.5)]],
+            "go-next" => &[&[(6.0, 3.5), (10.5, 8.0), (6.0, 12.5)]],
+            "window-close" => &[&[(4.5, 4.5), (11.5, 11.5)], &[(11.5, 4.5), (4.5, 11.5)]],
+            "list-add" => &[&[(8.0, 3.0), (8.0, 13.0)], &[(3.0, 8.0), (13.0, 8.0)]],
+            "list-remove" => &[&[(3.0, 8.0), (13.0, 8.0)]],
+            "folder" => &[&[(2.0, 12.5), (2.0, 3.5), (6.0, 3.5), (7.5, 5.5), (14.0, 5.5), (14.0, 12.5), (2.0, 12.5)]],
+            "user-trash" => &[&[(3.0, 4.5), (13.0, 4.5)], &[(6.5, 4.0), (6.5, 2.5), (9.5, 2.5), (9.5, 4.0)], &[(4.3, 4.5), (5.0, 13.5), (11.0, 13.5), (11.7, 4.5)]],
+            "utilities-terminal" => &[&[(2.0, 3.0), (14.0, 3.0), (14.0, 13.0), (2.0, 13.0), (2.0, 3.0)], &[(4.5, 6.0), (6.8, 8.0), (4.5, 10.0)], &[(8.0, 10.2), (11.0, 10.2)]],
+            "view-dual" => &[&[(2.0, 3.0), (14.0, 3.0), (14.0, 13.0), (2.0, 13.0), (2.0, 3.0)], &[(8.0, 3.0), (8.0, 13.0)]],
+            "accessories-text-editor" => &[&[(3.0, 13.0), (3.8, 10.0), (11.0, 2.8), (13.2, 5.0), (6.0, 12.2), (3.0, 13.0)]],
+            "document-open-recent" => &[&[(8.0, 4.5), (8.0, 8.0), (10.5, 9.5)], &[(8.0, 2.0), (12.2, 3.8), (14.0, 8.0), (12.2, 12.2), (8.0, 14.0), (3.8, 12.2), (2.0, 8.0), (3.8, 3.8), (8.0, 2.0)]],
+            "network-server" => &[&[(2.5, 2.5), (13.5, 2.5), (13.5, 7.0), (2.5, 7.0), (2.5, 2.5)], &[(2.5, 9.0), (13.5, 9.0), (13.5, 13.5), (2.5, 13.5), (2.5, 9.0)]],
+            "changes-prevent" => &[&[(3.5, 7.5), (12.5, 7.5), (12.5, 13.5), (3.5, 13.5), (3.5, 7.5)], &[(5.3, 7.5), (5.3, 4.5), (8.0, 2.5), (10.7, 4.5), (10.7, 7.5)]],
+            "utilities-system-monitor" => &[&[(1.5, 9.0), (4.5, 9.0), (6.5, 3.5), (9.0, 12.5), (11.0, 7.0), (12.0, 9.0), (14.5, 9.0)]],
+            "web-browser" => &[&[(8.0, 2.0), (12.2, 3.8), (14.0, 8.0), (12.2, 12.2), (8.0, 14.0), (3.8, 12.2), (2.0, 8.0), (3.8, 3.8), (8.0, 2.0)], &[(2.0, 8.0), (14.0, 8.0)], &[(8.0, 2.0), (8.0, 14.0)]],
+            "starred" => &[&[(8.0, 2.0), (9.8, 6.2), (14.2, 6.5), (10.8, 9.4), (11.9, 13.8), (8.0, 11.4), (4.1, 13.8), (5.2, 9.4), (1.8, 6.5), (6.2, 6.2), (8.0, 2.0)]],
+            "weather-clear-night" => &[&[(6.0, 2.5), (5.6, 6.5), (7.8, 9.8), (13.2, 10.4), (10.2, 13.3), (6.0, 13.2), (3.0, 10.2), (3.0, 6.0), (6.0, 2.5)]],
+            _ => &[&[(8.0, 3.0), (13.0, 8.0), (8.0, 13.0), (3.0, 8.0), (8.0, 3.0)]],
+        };
+        let s = at.width / 16.0;
+        for line in lines {
+            let points: Vec<(f32, f32)> = line.iter().map(|it| (at.x + it.0 * s, at.y + it.1 * s)).collect();
+            pen.path(&points, 1.4, color);
+        }
+    }
+
+    /// A panel that has a window of its own, with its menu.
+    pub fn draw_window(&mut self, label: &Label, bold: &Label, palette: &Palette) -> &Picture {
+        let scale = self.scale;
+        self.draw(label, bold, palette, scale);
+        let Some((menu, x, y)) = self.draw_menu(label, bold, palette) else {
+            return &self.picture;
+        };
+        let mut whole = self.picture.copy();
+        draw::put(&mut whole, &menu, (x * scale).round() as i32, (y * scale).round() as i32);
+        self.whole = whole;
+        &self.whole
+    }
+
+    // ---- The menu, which has a picture of its own ----
+
+    /// Where the menu is, and each entry that shows, from the panel's corner.
+    fn menu_rows(&self) -> Option<(Rect, Vec<(Rect, usize)>)> {
+        let menu = self.menu.as_ref()?;
+        let high = |it: usize| if menu.options[it].0 == "-" { 11.0 } else { 24.0 };
+        // As many as the window has room for.
+        let mut left = self.room.1 - 20.0;
+        let count = (menu.first..menu.options.len()).take_while(|it| {
+            left -= high(*it);
+            left >= 0.0
+        });
+        let shown = menu.first..menu.first + count.count().max(1).min(menu.options.len() - menu.first);
+        let tall = shown.clone().map(high).sum::<f32>() + 10.0;
+        // Without the fonts here, a letter counts as wide as the widest usual ones.
+        let wide = menu.options.iter().map(|it| it.1.chars().count()).max().unwrap_or(0) as f32 * 7.4 + 46.0;
+        let wide = wide.max(menu.at.width).max(120.0).min(self.room.0 - 8.0);
+        // It is kept in the window, which may be larger than the panel.
+        let (left, top) = if self.is_window() { (0.0, 0.0) } else { (self.place.x, self.place.y) };
+        let x = menu.at.x.min(self.room.0 - left - wide - 4.0).max(4.0 - left);
+        let y = (menu.at.y + menu.at.height + 3.0).min(self.room.1 - top - tall - 4.0).max(4.0 - top);
+        let mut line = y + 5.0;
+        let mut rows = Vec::new();
+        for at in shown {
+            rows.push((rect(x + 5.0, line, wide - 10.0, high(at)), at));
+            line += high(at);
+        }
+        Some((rect(x, y, wide, tall), rows))
+    }
+
+    /// The open menu, and its place from the panel's corner in points.
+    pub fn draw_menu(&self, label: &Label, bold: &Label, palette: &Palette) -> Option<(Picture, f32, f32)> {
+        let (area, rows) = self.menu_rows()?;
+        let menu = self.menu.as_ref()?;
+        let s = self.scale;
+        let on = Picture::new((area.width * s).ceil() as usize, (area.height * s).ceil() as usize);
+        let mut pen = Pen { on, scale: s, palette, label, bold };
+        let whole = rect(0.0, 0.0, area.width, area.height);
+        pen.round(whole, 8.0, palette.menu | 0xff000000);
+        pen.outline(whole, 8.0, palette.menu_line);
+        for (row, at) in rows {
+            let row = rect(row.x - area.x, row.y - area.y, row.width, row.height);
+            let (value, text) = &menu.options[at];
+            if value == "-" {
+                pen.round(rect(row.x + 8.0, row.y + 5.0, row.width - 16.0, 1.0), 0.0, palette.menu_line);
+                continue;
+            }
+            let is_under = menu.hovered == Some(at);
+            let is_under = is_under && value != OFF;
+            if is_under {
+                pen.round(row, 5.0, palette.accent);
+            }
+            let color = if is_under { 0xffffffff } else { palette.text };
+            let mut x = row.x + 9.0;
+            if menu.key.is_none() && menu.chosen != "\n" {
+                if *value == menu.chosen {
+                    let middle = row.y + 12.0;
+                    pen.path(&[(x - 2.0, middle + 0.5), (x + 0.8, middle + 3.4), (x + 5.6, middle - 3.6)], 1.6, color);
+                }
+                x += 13.0;
+            }
+            if value.starts_with('#') {
+                pen.round(rect(x, row.y + 6.0, 12.0, 12.0), 3.0, color_of(value));
+                x += 18.0;
+            }
+            let color = if value == OFF { palette.faint_text & 0xffffff | 0x60000000 } else { color };
+            // A shortcut stands at the right.
+            let (text, keys) = text.split_once('\t').unwrap_or((text, ""));
+            let end = row.x + row.width - 9.0 - label.width(keys, TEXT);
+            pen.text(keys, TEXT, end, row.y + 16.6, if is_under { 0xffffffff } else { palette.faint_text });
+            let text = label.shorten(text, TEXT, end - x - 6.0);
+            pen.text(&text, TEXT, x, row.y + 16.6, color);
+        }
+        Some((pen.on, area.x, area.y))
+    }
+}
+
+/// A menu's button has arrows of its own, so a label that is only an arrow isn't shown.
+fn sign_free(label: &str) -> &str {
+    if label == "⌄" { "" } else { label }
+}
+
+/// A shortcut as menus have it on a Mac: Shift+Super+D is ⇧⌘D.
+fn signs(keys: &str) -> String {
+    let name = keys.rsplit('+').next().unwrap_or("");
+    let has = |part: &str| keys.split('+').any(|it| it == part);
+    let held: String = [("Ctrl", '⌃'), ("Alt", '⌥'), ("Shift", '⇧'), ("Super", '⌘')].iter().filter(|it| has(it.0)).map(|it| it.1).collect();
+    if keys.ends_with("++") { held + "+" } else { held + name }
+}
+
+/// Colours to choose from in a panel.
+const COLORS: [(&str, &str); 10] = [
+    ("#ff5f57", "Red"), ("#ff9f0a", "Orange"), ("#ffd60a", "Yellow"), ("#32d74b", "Green"), ("#40c8e0", "Teal"),
+    ("#0a84ff", "Blue"), ("#bf5af2", "Purple"), ("#ff6482", "Pink"), ("#98989d", "Grey"), ("#ffffff", "White"),
+];
+
+/// Text in lines that fit. Its own ends of lines stay.
+fn wrapped(label: &Label, text: &str, size: f32, room: f32) -> Vec<String> {
+    let whole = unlines(text);
+    whole.split('\n').flat_map(|it| wrap(label, it, size, room)).collect()
+}
+
+/// The start and the end of each line of a field, broken at spaces where it can be.
+fn break_lines(label: &Label, text: &[char], room: f32) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let (mut start, mut space, mut width) = (0, None, 0.0);
+    let mut at = 0;
+    while at < text.len() {
+        if text[at] == '\n' {
+            lines.push((start, at));
+            (start, space, width) = (at + 1, None, 0.0);
+            at += 1;
+            continue;
+        }
+        width += label.width(&text[at].to_string(), TEXT);
+        if width > room && at > start {
+            let end = space.map_or(at, |it: usize| it + 1);
+            lines.push((start, end));
+            (start, space, width) = (end, None, 0.0);
+            at = end;
+            continue;
+        }
+        if text[at] == ' ' {
+            space = Some(at);
+        }
+        at += 1;
+    }
+    lines.push((start, text.len()));
+    lines
+}
+
+/// Markdown as plain lines, and whether each is a heading. Signs that only say how something looks are left out.
+fn said_lines(label: &Label, text: &str, room: f32) -> Vec<(String, bool)> {
+    let mut lines = Vec::new();
+    let mut is_code = false;
+    for line in text.trim_end().split('\n') {
+        if line.trim_start().starts_with("```") {
+            is_code = !is_code;
+            continue;
+        }
+        let is_head = !is_code && line.starts_with('#');
+        let plain = if is_code { format!("    {}", line) } else { line.trim_start_matches('#').trim_start_matches(' ').replace("**", "").replace('`', "") };
+        let plain = if let (false, Some(rest)) = (is_code, plain.strip_prefix("- ").or(plain.strip_prefix("* "))) { format!("• {}", rest) } else { plain };
+        lines.extend(wrap(label, &plain, TEXT, room).into_iter().map(|it| (it, is_head)));
+    }
+    lines
+}
+
+impl App {
+    pub fn draw_panels(&mut self) {
+        (self.has_boards, self.draws_panels) = (true, true);
+        self.bold = Some(Label::load_bold(""));
+    }
+
+    /// Something in a panel is new, or the panel is.
+    pub fn panel_changed(&mut self, id: u64, window: u64) {
+        if !self.draws_panels {
+            return self.requests.push(Request::Panel(id, window));
+        }
+        let text = self.panel_text(id);
+        let at = self.sheets.iter().position(|it| it.id == id);
+        let mut sheet = at.map_or_else(|| Sheet::new(id, window), |at| self.sheets.remove(at));
+        if !sheet.describe(&text) {
+            return;
+        }
+        let is_window = sheet.is_window();
+        if at.is_none() && is_window {
+            sheet.fit(&self.label, 900.0);
+            sheet.room = (sheet.place.width, sheet.place.height);
+            self.requests.push(Request::Open(id, sheet.place.width as i32, sheet.place.height as i32));
+            let title = if sheet.title.is_empty() { String::from("openTerm2") } else { sheet.title.clone() };
+            self.requests.push(Request::Title(id, title));
+        } else if at.is_none() && !sheet.is_quiet {
+            self.typed_sheet = Some(id);
+        }
+        // A new one is in front of the others.
+        self.sheets.insert(at.unwrap_or(self.sheets.len()), sheet);
+        if is_window { self.requests.push(Request::Redraw(id)) } else { self.place_sheets(window) }
+    }
+
+    /// The menu for the right button.
+    pub fn open_context(&mut self, window: u64, x: f32, y: f32) {
+        self.sheets.retain(|it| it.kind != "context");
+        let id = self.next_id();
+        let items = self.popup.clone();
+        if items.is_empty() {
+            return;
+        }
+        self.sheets.push(Sheet::of_menu(id, window, items, x, y));
+        self.typed_sheet = Some(id);
+        self.place_sheets(window);
+    }
+
+    pub fn panel_gone(&mut self, id: u64) {
+        if !self.draws_panels {
+            return self.requests.push(Request::PanelGone(id));
+        }
+        let Some(at) = self.sheets.iter().position(|it| it.id == id) else {
+            return;
+        };
+        let sheet = self.sheets.remove(at);
+        self.typed_sheet = self.typed_sheet.filter(|it| *it != id);
+        self.front_sheet = self.front_sheet.filter(|it| *it != id);
+        if sheet.is_window() { self.requests.push(Request::Close(id)) } else { self.place_sheets(sheet.window) }
+    }
+
+    /// Puts the panels of a window where they belong. Those at the side take room from the terminal.
+    pub fn place_sheets(&mut self, id: u64) {
+        let Some(index) = self.window(id).filter(|_| self.draws_panels) else {
+            return;
+        };
+        let own = |it: &&mut Sheet| it.window == id && !it.is_window();
+        let side: f32 = self.sheets.iter_mut().filter(own).filter(|it| it.kind == "side").map(|it| it.place.width).sum();
+        let window = &mut self.windows[index];
+        let whole = window.width + window.side;
+        if side != window.side {
+            (window.side, window.width) = (side, (whole - side).max(1.0));
+            self.arrange(index);
+        }
+        let (width, height) = (self.windows[index].width, self.windows[index].height);
+        let mut left = width;
+        for sheet in self.sheets.iter_mut().filter(own) {
+            sheet.room = (whole, height);
+            if sheet.kind == "context" {
+                continue;
+            }
+            if sheet.kind == "side" {
+                (sheet.place.x, sheet.place.y, sheet.place.height) = (left, 0.0, height);
+                left += sheet.place.width;
+            } else {
+                sheet.fit(&self.label, height - 8.0);
+                sheet.place.x = sheet.place.x.min(width - sheet.place.width).max(0.0);
+                sheet.place.y = sheet.place.y.min(height - sheet.place.height).max(0.0);
+            }
+        }
+        self.redraw(index);
+    }
+
+    pub fn resize_sheet(&mut self, id: u64, width: i32, height: i32, scale: f32) -> bool {
+        let Some(sheet) = self.sheets.iter_mut().find(|it| it.id == id) else {
+            return false;
+        };
+        sheet.scale = scale.max(0.5).min(8.0);
+        (sheet.place.width, sheet.place.height) = (width.max(1) as f32, height.max(1) as f32);
+        sheet.room = (sheet.place.width, sheet.place.height);
+        sheet.is_stale = true;
+        self.requests.push(Request::Redraw(id));
+        true
+    }
+
+    /// Lets a panel do something, and uses what the user changed in it.
+    pub fn with_sheet(&mut self, id: u64, act: impl FnOnce(&mut Sheet) -> Told) {
+        let Some(sheet) = self.sheets.iter_mut().find(|it| it.id == id) else {
+            return;
+        };
+        let told = act(sheet);
+        let (window, is_window) = (sheet.window, sheet.is_window());
+        if sheet.kind == "context" {
+            // It goes away with its menu.
+            if !sheet.has_menu() {
+                self.sheets.retain(|it| it.id != id);
+                self.typed_sheet = self.typed_sheet.filter(|it| *it != id);
+            }
+            for (_, value) in told {
+                self.choose(window, value.parse().unwrap_or(0));
+            }
+            if let Some(index) = self.window(window) {
+                self.redraw(index);
+            }
+            return;
+        }
+        for (name, value) in told {
+            self.board_set(id, &name, &value);
+        }
+        if is_window {
+            // It may have closed.
+            if self.sheets.iter().any(|it| it.id == id) {
+                self.requests.push(Request::Redraw(id));
+            }
+        } else if let Some(index) = self.window(window) {
+            self.redraw(index);
+        }
+    }
+
+    /// The panel that gets what is typed in a window.
+    pub fn typed_in(&self, window: u64) -> Option<u64> {
+        let own = self.sheets.iter().find(|it| it.id == window);
+        own.or_else(|| self.sheets.iter().find(|it| Some(it.id) == self.typed_sheet && it.window == window && !it.is_window())).map(|it| it.id)
+    }
+
+    pub fn sheet_key(&mut self, id: u64, sym: u32, held: u32, text: &str) -> bool {
+        if keys::is_modifier(sym) {
+            return false;
+        }
+        // Shortcuts work as ever, except those that a field knows itself.
+        let action = actions::for_key(sym, held, self.has_mac_keys, &self.config.keys);
+        if let Some(action) = action.filter(|it| *it != Action::SelectAll) {
+            let index = self.window(self.front).unwrap_or(0);
+            self.act(index, action);
+            return true;
+        }
+        self.with_sheet(id, |it| it.key(sym, held, text));
+        true
+    }
+
+    /// Copying, pasting and closing are for the panel that has the keyboard. Returns whether that was it.
+    pub fn act_in_sheet(&mut self, action: Action) -> bool {
+        let Some(id) = self.front_sheet.or_else(|| self.typed_in(self.front)) else {
+            return false;
+        };
+        let Some(sheet) = self.sheets.iter().find(|it| it.id == id) else {
+            return false;
+        };
+        let is_window = sheet.is_window();
+        match action {
+            Action::Paste => self.requests.push(Request::Paste(if is_window { id } else { sheet.window }, 0)),
+            Action::Copy => {
+                if let Some(text) = sheet.selected_text() {
+                    self.requests.push(Request::Copy(0, text));
+                }
+            }
+            Action::SelectAll => self.with_sheet(id, |it| it.key(0x61, LOGO, "")),
+            Action::ClosePane | Action::CloseTab | Action::CloseWindow if is_window => self.board_set(id, "!close", ""),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The panel at a place in a window, and that place from the panel's own corner.
+    fn sheet_at(&self, window: u64, x: f32, y: f32) -> Option<(u64, f32, f32)> {
+        if self.sheets.iter().any(|it| it.id == window) {
+            return Some((window, x, y));
+        }
+        // What was begun in the terminal goes on there.
+        let index = self.window(window)?;
+        if !matches!(self.windows[index].drag, Drag::None) {
+            return None;
+        }
+        let own = |it: &&Sheet| it.window == window && !it.is_window();
+        let holds = self.sheets.iter().filter(own).find(|it| it.has_menu() || it.drag.is_some());
+        let found = holds.or_else(|| self.sheets.iter().rev().filter(own).find(|it| it.has(x - it.place.x, y - it.place.y)));
+        found.map(|it| (it.id, x - it.place.x, y - it.place.y))
+    }
+
+    pub fn move_over_sheets(&mut self, window: u64, x: f32, y: f32) -> bool {
+        let Some((id, x, y)) = self.sheet_at(window, x, y) else {
+            return false;
+        };
+        let mut shape = ARROW;
+        let Some(sheet) = self.sheets.iter_mut().find(|it| it.id == id) else {
+            return false;
+        };
+        let was_stale = sheet.is_stale;
+        let (at, told) = sheet.moved(x, y);
+        shape = shape.max(at);
+        if !told.is_empty() || sheet.is_stale && !was_stale {
+            self.with_sheet(id, |_| told);
+        }
+        if let Some(index) = self.window(window) {
+            // So that the terminal sets its own again.
+            self.windows[index].pointer_shape = -1;
+            let scale = self.windows[index].scale as f64;
+            self.windows[index].pointer = (-1.0 * scale, -1.0 * scale);
+        }
+        self.requests.push(Request::Pointer(window, shape));
+        true
+    }
+
+    pub fn press_sheets(&mut self, window: u64, button: u32, is_pressed: bool, clicks: u32, x: f32, y: f32) -> bool {
+        let Some((id, x, y)) = self.sheet_at(window, x, y) else {
+            // A click on the terminal takes the keyboard back.
+            if let Some(old) = self.typed_in(window).filter(|_| is_pressed) {
+                self.typed_sheet = None;
+                self.with_sheet(old, |it| {
+                    let told = it.finish();
+                    it.blur();
+                    told
+                });
+            }
+            return false;
+        };
+        if !is_pressed {
+            self.with_sheet(id, |it| it.released());
+            return true;
+        }
+        if id != window {
+            if let Some(old) = self.typed_sheet.filter(|it| *it != id) {
+                self.with_sheet(old, |it| {
+                    let told = it.finish();
+                    it.blur();
+                    told
+                });
+            }
+            self.typed_sheet = Some(id);
+            // What is clicked comes to the front.
+            if let Some(at) = self.sheets.iter().position(|it| it.id == id) {
+                let sheet = self.sheets.remove(at);
+                self.sheets.push(sheet);
+            }
+        }
+        self.with_sheet(id, |it| it.pressed(button, clicks, x, y));
+        true
+    }
+
+    pub fn scroll_sheets(&mut self, window: u64, dy: f32) -> bool {
+        let under = self.sheets.iter().rev().filter(|it| it.id == window || it.window == window && !it.is_window()).find(|it| it.has(it.pointer.0, it.pointer.1)).map(|it| it.id);
+        let Some(id) = under else {
+            return false;
+        };
+        self.with_sheet(id, |it| {
+            it.scrolled(dy);
+            Told::new()
+        });
+        true
+    }
+
+    /// Brings a window's picture up to date, with the panels on it. Returns its size, its pixels, and the rows that changed.
+    pub fn draw(&mut self, id: u64) -> Option<(usize, usize, &[u32], usize, usize)> {
+        if self.panel.as_ref().map_or(false, |it| it.id == id) {
+            let (panel, bold) = (self.panel.as_mut()?, self.bold.as_ref()?);
+            let (width, height, pixels) = panel.draw(&self.label, bold, &self.palette);
+            return Some((width, height, pixels, 0, height));
+        }
+        if let Some(at) = self.sheets.iter().position(|it| it.id == id) {
+            let (sheet, bold) = (&mut self.sheets[at], self.bold.as_ref()?);
+            let whole = sheet.draw_window(&self.label, bold, &self.palette);
+            return Some((whole.width, whole.height, &whole.pixels, 0, whole.height));
+        }
+        let index = self.window(id)?;
+        if !self.sheets.iter().any(|it| it.window == id && !it.is_window()) {
+            if self.windows[index].whole.take().is_some() {
+                self.windows[index].is_stale = true;
+            }
+            return self.draw_window(id);
+        }
+        let (width, height) = {
+            let own = self.draw_window(id)?;
+            (own.0, own.1)
+        };
+        let window = &mut self.windows[index];
+        let (scale, side) = (window.scale, (window.side * window.scale).round() as usize);
+        let mut whole = Picture::new(width + side, height);
+        for (to, from) in whole.pixels.chunks_exact_mut(width + side).zip(window.picture.pixels.chunks_exact(width)) {
+            to[..width].copy_from_slice(from);
+        }
+        let bold = self.bold.as_ref()?;
+        let mut menus = Vec::new();
+        for sheet in self.sheets.iter_mut().filter(|it| it.window == id && !it.is_window()) {
+            let place = (sheet.place.x * scale, sheet.place.y * scale);
+            if sheet.kind == "over" {
+                whole.shadow(place.0, place.1 + 4.0 * scale, sheet.place.width * scale, sheet.place.height * scale, 10.0 * scale, 14.0 * scale, 0x60000000);
+            }
+            let corner = sheet.place;
+            let picture = sheet.draw(&self.label, bold, &self.palette, scale);
+            draw::put(&mut whole, picture, place.0.round() as i32, place.1.round() as i32);
+            menus.extend(sheet.draw_menu(&self.label, bold, &self.palette).map(|it| (it.0, it.1 + corner.x, it.2 + corner.y)));
+        }
+        for (picture, x, y) in menus.iter() {
+            whole.shadow(x * scale, (y + 3.0) * scale, picture.width as f32, picture.height as f32, 8.0 * scale, 12.0 * scale, 0x50000000);
+            draw::put(&mut whole, picture, (x * scale).round() as i32, (y * scale).round() as i32);
+        }
+        let whole = self.windows[index].whole.insert(whole);
+        Some((whole.width, whole.height, &whole.pixels, 0, whole.height))
+    }
+}

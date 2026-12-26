@@ -1,0 +1,398 @@
+//! Triggers: something to do when a program prints text that a regular expression finds, or when something happens.
+//! And the rules of smart selection, which are regular expressions too.
+
+use crate::json::{Json, map};
+use crate::regex::{self, Regex};
+
+/// What a trigger can do: its name in the settings, its label, and what it needs, or nothing.
+pub const ACTIONS: [(&str, &str, &str); 34] = [
+    ("annotate", "Annotate…", "Text of the annotation"),
+    ("attention", "Request Attention", ""),
+    ("buffer", "Buffer Input…", "start or stop"),
+    ("capture", "Capture Output", "Command to run with a double click"),
+    ("style", "Change Style…", "bold italic underline strike blink inverse"),
+    ("enter_workgroup", "Enter Workgroup…", "Name of the workgroup"),
+    ("exit_workgroup", "Exit Workgroup", ""),
+    ("fold", "Fold to Named Mark…", "Name of the mark"),
+    ("highlight_line", "Highlight Line…", "{#rrggbb,#rrggbb}"),
+    ("highlight", "Highlight Text…", "{#rrggbb,#rrggbb}"),
+    ("inject", "Inject Data…", "Text or control sequences"),
+    ("function", "Invoke Script Function…", "function(argument: \"\\1\")"),
+    ("link", "Make Hyperlink…", "https://example.com/\\1"),
+    ("passwords", "Open Password Manager…", "Account to select"),
+    ("notify", "Post Notification…", "Message"),
+    ("prompt", "Prompt Detected", ""),
+    ("folder", "Report Directory", "Directory"),
+    ("host", "Report User & Host", "user@host"),
+    ("bell", "Ring Bell", ""),
+    ("run", "Run Command…", "Command"),
+    ("coprocess", "Run Coprocess…", "Command"),
+    ("silent_coprocess", "Run Silent Coprocess…", "Command"),
+    ("send", "Send Text…", "Text, with \\n for Return"),
+    ("mark", "Set Mark", "stop, to stop scrolling"),
+    ("named_mark", "Set Named Mark…", "Name of the mark"),
+    ("setting", "Set Profile Setting…", "name = value"),
+    ("status", "Set Tab Status…", "working #ff9500"),
+    ("title", "Set Title…", "Title"),
+    ("variable", "Set User Variable…", "name=value"),
+    ("alert", "Show Alert…", "Message"),
+    ("stop", "Stop Processing Triggers", ""),
+    ("deed", "Run Action…", "An action as in key bindings"),
+    ("stop_capture", "Clear Captured Output", ""),
+    ("chat", "Notify AI Chat…", "Message"),
+];
+
+/// Actions that only make sense for text.
+pub const ONLY_TEXT: [&str; 7] = ["annotate", "style", "highlight_line", "highlight", "link", "capture", "fold"];
+
+/// When a trigger acts: for text, or at one of these. The third is what the filter is about, or nothing.
+pub const EVENTS: [(&str, &str, &str); 17] = [
+    ("text", "Regular Expression", "Regular expression"),
+    ("prompt", "Prompt Detected", ""),
+    ("command", "Command Finished", "Exit code: any, zero, nonzero or a number"),
+    ("folder", "Directory Changed", "Regular expression for the directory"),
+    ("host", "Host Changed", "Regular expression for the host"),
+    ("user", "User Changed", "Regular expression for the user"),
+    ("idle", "Idle (Silence)", "Seconds, usually 30"),
+    ("active", "Activity After Idle", "Seconds that count as idle, usually 30"),
+    ("ended", "Session Ended", ""),
+    ("bell", "Bell Received", ""),
+    ("long", "Long-Running Command", "Seconds, usually 60, and a regular expression"),
+    ("escape", "Custom Escape Sequence", "Regular expression for the identifier"),
+    ("notification", "Notification Posted", "Regular expression for the message"),
+    ("progress", "Progress Bar Changed", "appeared, disappeared or either"),
+    ("job", "Job Started", "Name of the job"),
+    ("job_ended", "Job Ended", "Name of the job"),
+    ("variable", "Variable Changed", "Name of the variable, and a regular expression"),
+];
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Trigger {
+    pub event: String,
+    pub filter: String,
+    pub action: String,
+    pub with: String,
+    /// As soon as it is there, and not only once the line is complete.
+    pub is_instant: bool,
+    /// Only while a program with this name runs.
+    pub job: String,
+    pub name: String,
+    pub is_on: bool,
+}
+
+/// A trigger of a terminal, ready to use.
+#[derive(Clone, Debug)]
+pub struct Armed {
+    pub trigger: Trigger,
+    pub regex: Option<Regex>,
+    /// The line where it acted at once, so that it doesn't again when that is complete.
+    pub seen: Option<u64>,
+    /// It has told about this idle time or command.
+    pub is_told: bool,
+}
+
+impl Trigger {
+    pub fn read(json: &Json) -> Option<Trigger> {
+        let get = |name: &str| json.text(name);
+        // iTerm2's own files name things in another way.
+        let action = if json.get("action").and_then(|it| it.as_text()).map_or(false, |it| it.ends_with("Trigger")) { of_iterm(&get("action")) } else { get("action") };
+        if !ACTIONS.iter().any(|it| it.0 == action) {
+            return None;
+        }
+        let with = json.get("with").or(json.get("parameter")).map_or(String::new(), |it| it.plain());
+        let or = |one: String, two: &str| if one.is_empty() { String::from(two) } else { one };
+        Some(Trigger {
+            event: or(get("event"), "text"),
+            filter: or(get("filter"), &get("regex")),
+            action,
+            with,
+            is_instant: json.is_on("instant") || json.is_on("partial"),
+            job: get("job"),
+            name: get("name"),
+            is_on: !json.is_on("off") && !json.is_on("disabled"),
+        })
+    }
+
+    pub fn write(&self) -> Json {
+        let mut json = map([("event", self.event.as_str().into()), ("filter", self.filter.as_str().into()), ("action", self.action.as_str().into())]);
+        if let Json::Map(pairs) = &mut json {
+            let mut add = |name: &str, value: &str| {
+                if !value.is_empty() {
+                    pairs.push((String::from(name), value.into()));
+                }
+            };
+            add("with", &self.with);
+            add("job", &self.job);
+            add("name", &self.name);
+            if self.is_instant {
+                pairs.push((String::from("instant"), true.into()));
+            }
+            if !self.is_on {
+                pairs.push((String::from("off"), true.into()));
+            }
+        }
+        json
+    }
+
+    pub fn arm(self) -> Armed {
+        let words = match self.event.as_str() {
+            "long" | "variable" => self.filter.split_once(' ').map_or("", |it| it.1),
+            "text" | "folder" | "host" | "user" | "escape" | "notification" => self.filter.as_str(),
+            _ => "",
+        };
+        let regex = if words.is_empty() { None } else { Regex::new(words, false).ok() };
+        Armed { regex, trigger: self, seen: None, is_told: false }
+    }
+
+    pub fn action_label(&self) -> &'static str {
+        ACTIONS.iter().find(|it| it.0 == self.action).map_or("", |it| it.1.trim_end_matches('…'))
+    }
+
+    /// For menus and lists.
+    pub fn label(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        let event = EVENTS.iter().find(|it| it.0 == self.event).map_or("", |it| it.1);
+        let what = if self.event == "text" { self.filter.clone() } else if self.filter.is_empty() { String::from(event) } else { format!("{} ({})", event, self.filter) };
+        format!("{} → {}", what, self.action_label())
+    }
+
+    /// The number before the words of a filter.
+    pub fn seconds(&self, usual: f64) -> f64 {
+        self.filter.split(' ').next().and_then(|it| it.parse::<f64>().ok()).filter(|it| *it > 0.0).unwrap_or(usual)
+    }
+}
+
+/// The names that iTerm2's files have for some actions.
+fn of_iterm(name: &str) -> String {
+    String::from(match name.trim_start_matches("iTerm") {
+        "AnnotateTrigger" | "AddTriggerTrigger" => "annotate",
+        "BounceTrigger" => "attention",
+        "CaptureTrigger" | "Capture OutputTrigger" => "capture",
+        "HighlightLineTrigger" => "highlight_line",
+        "HighlightTrigger" => "highlight",
+        "InjectTrigger" => "inject",
+        "RPCTrigger" => "function",
+        "HyperlinkTrigger" => "link",
+        "PasswordTrigger" => "passwords",
+        "UserNotificationTrigger" | "GrowlTrigger" => "notify",
+        "ShellPromptTrigger" => "prompt",
+        "SetDirectoryTrigger" => "folder",
+        "SetHostnameTrigger" => "host",
+        "BellTrigger" => "bell",
+        "ScriptTrigger" => "run",
+        "CoprocessTrigger" => "coprocess",
+        "MuteCoprocessTrigger" => "silent_coprocess",
+        "SendTextTrigger" => "send",
+        "MarkTrigger" => "mark",
+        "SetNamedMarkTrigger" => "named_mark",
+        "SetTitleTrigger" => "title",
+        "SetUserVariableTrigger" => "variable",
+        "AlertTrigger" => "alert",
+        "StopTrigger" => "stop",
+        _ => "",
+    })
+}
+
+/// Text that a program or a file may have for people who write `\n`, `\e`, `\x1b` and groups like `\1`.
+pub fn fill(text: &str, groups: &[String]) -> String {
+    let letters: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < letters.len() {
+        if letters[at] != '\\' || at + 1 >= letters.len() {
+            out.push(letters[at]);
+            at += 1;
+            continue;
+        }
+        let letter = letters[at + 1];
+        at += 2;
+        match letter {
+            '0'..='9' => out.push_str(groups.get(letter as usize - '0' as usize).map_or("", |it| it.as_str())),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'e' => out.push('\x1b'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            'x' => {
+                let digits: String = letters[at..].iter().take(2).take_while(|it| it.is_ascii_hexdigit()).collect();
+                match u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32) {
+                    Some(letter) => {
+                        out.push(letter);
+                        at += digits.len();
+                    }
+                    None => out.push('x'),
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Text for keys, in vim's way: `\C-x`, `\<M-x>`, `\033` and the usual ones.
+pub fn vim_text(text: &str) -> Vec<u8> {
+    let letters: Vec<char> = text.chars().collect();
+    let mut out: Vec<u8> = Vec::new();
+    let mut at = 0;
+    let push = |out: &mut Vec<u8>, letter: char| out.extend_from_slice(letter.encode_utf8(&mut [0; 4]).as_bytes());
+    while at < letters.len() {
+        if letters[at] != '\\' || at + 1 >= letters.len() {
+            push(&mut out, letters[at]);
+            at += 1;
+            continue;
+        }
+        let rest = &letters[at + 1..];
+        let number = |most: usize, base: u32, from: usize| -> (u32, usize) {
+            let digits: String = rest[from.min(rest.len())..].iter().take(most).take_while(|it| it.is_digit(base)).collect();
+            (u32::from_str_radix(&digits, base).unwrap_or(0), digits.len())
+        };
+        let mut used = 1;
+        match rest[0] {
+            '0'..='7' => {
+                let (code, count) = number(3, 8, 0);
+                out.push(code as u8);
+                used = count;
+            }
+            'x' => {
+                let (code, count) = number(2, 16, 1);
+                out.push(code as u8);
+                used = 1 + count;
+            }
+            'u' => {
+                let (code, count) = number(4, 16, 1);
+                push(&mut out, char::from_u32(code).unwrap_or('\u{fffd}'));
+                used = 1 + count;
+            }
+            'b' => out.push(8),
+            'e' => out.push(27),
+            'f' => out.push(12),
+            'n' => out.push(10),
+            'r' => out.push(13),
+            't' => out.push(9),
+            'a' => out.push(7),
+            '<' if rest.len() > 4 && rest[2] == '-' && rest[4] == '>' => {
+                match rest[1] {
+                    'C' | 'c' => out.push(rest[3] as u8 & 31),
+                    _ => {
+                        out.push(27);
+                        push(&mut out, rest[3]);
+                    }
+                }
+                used = 5;
+            }
+            other => push(&mut out, other),
+        }
+        at += 1 + used.max(1);
+    }
+    out
+}
+
+/// "{#ff0000,#00ff00}", or two words, or one: colours for letters and for what is behind them.
+pub fn colors(text: &str) -> (u32, u32) {
+    let clean = text.trim().trim_start_matches('{').trim_end_matches('}');
+    let (one, two) = clean.split_once([',', ' ']).unwrap_or((clean, ""));
+    let read = |text: &str| crate::parser::parse_color(text.trim()).map_or(0, |it| crate::screen::RGB | it & 0xffffff);
+    (read(one), read(two))
+}
+
+// ---- Smart selection ----
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Rule {
+    pub name: String,
+    pub regex: String,
+    /// From 0, very low, to 4, very high.
+    pub precision: u32,
+    /// What the context menu offers: a label, a kind and what that needs.
+    pub actions: Vec<(String, String, String)>,
+}
+
+pub const PRECISIONS: [&str; 5] = ["Very Low", "Low", "Normal", "High", "Very High"];
+
+/// Kinds of actions on what was selected.
+pub const SMART_ACTIONS: [(&str, &str); 7] = [
+    ("open_file", "Open File"),
+    ("open_url", "Open URL"),
+    ("run_command", "Run Command"),
+    ("coprocess", "Run Coprocess"),
+    ("send_text", "Send Text"),
+    ("run_window", "Run Command in Window"),
+    ("copy", "Copy"),
+];
+
+impl Rule {
+    pub fn read(json: &Json) -> Option<Rule> {
+        let regex = json.text("regex");
+        if regex.is_empty() {
+            return None;
+        }
+        let one = |it: &Json| (it.text("title"), it.text("action"), it.text("with"));
+        let actions = json.get("actions").map_or(Vec::new(), |it| it.items().iter().map(one).collect());
+        Some(Rule { name: json.text("name"), regex, precision: json.number("precision").unwrap_or(2.0).max(0.0).min(4.0) as u32, actions })
+    }
+
+    pub fn write(&self) -> Json {
+        let one = |it: &(String, String, String)| map([("title", it.0.as_str().into()), ("action", it.1.as_str().into()), ("with", it.2.as_str().into())]);
+        map([
+            ("name", self.name.as_str().into()),
+            ("regex", self.regex.as_str().into()),
+            ("precision", (self.precision as usize).into()),
+            ("actions", Json::List(self.actions.iter().map(one).collect())),
+        ])
+    }
+}
+
+/// What smart selection knows without rules of the user.
+pub fn usual_rules() -> Vec<Rule> {
+    let rule = |name: &str, regex: &str, precision: u32| Rule { name: String::from(name), regex: String::from(regex), precision, actions: Vec::new() };
+    vec![
+        rule("Word", r"\S+", 0),
+        rule("Name with colons", r"\b[^\W\d]\w*(?:::[^\W\d]\w*)+", 2),
+        rule("Path", r"(?:~/|~|/)?(?:[\w.@+\-]+/)+[\w.@+\-]*", 2),
+        rule("Text in double quotes", r#""[^"\\]*(?:\\.[^"\\]*)*""#, 2),
+        rule("Text in single quotes", r"'[^'\\]*(?:\\.[^'\\]*)*'", 2),
+        rule("Name with dots", r"\b[^\W\d]\w*(?:\.[^\W\d]\w*)+", 2),
+        rule("Mail link", r"\bmailto:[\w.+\-]+@(?:[\w\-]+\.)+\p{L}{2,}", 3),
+        rule("Address", r"\b(?:https?|ssh|telnet|ftp|file)://[^\s<>\x22'`{}|\\^]*[^\s<>\x22'`{}|\\^.,:;!?)\]]", 4),
+        rule("Selector", r"@selector\([\w:]+\)", 3),
+        rule("Email address", r"\b[\w.+\-]+@(?:[\w\-]+\.)+\p{L}{2,}", 3),
+        rule("Git commit", r"\b[0-9a-f]{7,40}\b", 2),
+        rule("IP address", r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", 3),
+    ]
+}
+
+/// The best match around a place in a text: the rule, and its groups.
+pub fn smart_match(rules: &[Rule], text: &[char], at: usize) -> Option<(usize, regex::Found)> {
+    let mut best: Option<((u32, usize), usize, regex::Found)> = None;
+    for (index, rule) in rules.iter().enumerate() {
+        let Ok(regex) = Regex::new(&rule.regex, false) else {
+            continue;
+        };
+        let mut from = 0;
+        while let Some(found) = regex.find(text, from) {
+            let Some((start, end)) = found[0] else {
+                break;
+            };
+            if start > at {
+                break;
+            }
+            from = end.max(start + 1);
+            if end <= at {
+                continue;
+            }
+            let score = (rule.precision, end - start);
+            if best.as_ref().map_or(true, |it| score > it.0) {
+                best = Some((score, index, found));
+            }
+            break;
+        }
+    }
+    best.map(|it| (it.1, it.2))
+}

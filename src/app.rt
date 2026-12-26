@@ -1,0 +1,1389 @@
+//! The whole app: its windows, their tabs and panes, and what happens to them. A host, one of those in ui/, has the
+//! real window, and tells this about keys, the pointer and time.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+use std::time::Instant;
+
+use crate::actions::{self, Action, Deed};
+use crate::boards::Boards;
+use crate::config::{self, Config, Profile, Style};
+use crate::draw::{self, Extras, Label};
+use crate::glyphs::{Book, Glyphs};
+use crate::json::Json;
+use crate::keys::{self, ALT, CONTROL, LOGO, SHIFT};
+pub use crate::layout::Area;
+use crate::layout::{Divider, Node};
+use crate::menu::Menu;
+use crate::menus::MenuItem;
+use crate::paint::Picture;
+use crate::panel::{self, Panel, Wish};
+use crate::sheet::Sheet;
+use crate::pty::{self, Pty, Size};
+use crate::screen::{Mouse, Row};
+use crate::session::{self, Grain, Place, Selection, Session};
+use crate::settings::{self, About, Editor, Effect};
+use crate::shape::{self, Shapes};
+use crate::theme::{self, Palette};
+
+/// What the host has to do. shim/openterm2.h says what goes with each.
+#[derive(Debug, PartialEq)]
+pub enum Request {
+    Watch(i32, bool),
+    Timer(i32),
+    Redraw(u64),
+    Open(u64, i32, i32),
+    Close(u64),
+    Title(u64, String),
+    Menus,
+    Copy(i32, String),
+    Paste(u64, i32),
+    Pointer(u64, i32),
+    Url(String),
+    FullScreen(u64),
+    Bell(u64),
+    Bus(String, String),
+    /// The host shows the tabs, and they changed.
+    Tabs(u64),
+    /// The host asks whether to close something, in which a program is still running.
+    Ask(u64, String),
+    /// A menu at the pointer.
+    Context(u64, i32, i32),
+    /// Shows the settings window.
+    ShowSettings,
+    /// The settings changed, here or in another window.
+    Settings,
+    /// A panel is new or has something new, and whose window it belongs to.
+    Panel(u64, u64),
+    PanelGone(u64),
+    /// Brings a window to the front.
+    Raise(u64),
+    /// What the desktop wants to see before it brings the next one to the front.
+    Token(String),
+    /// The size that a window should have, in points.
+    Resize(u64, i32, i32),
+    /// "maximized", "minimized", "bare" and so on, and whether to turn it on.
+    Style(u64, String, bool),
+    /// Draws the user's eye to the app: 1 until it is looked at, 0 no more.
+    Attention(u64, i32),
+    /// Asks for a file: `<` to read, `>` to write, `/` for a folder, and then `*` if several, a tab, and a suggested name.
+    File(u64, String),
+    /// Text with its looks, as HTML and plain, for the clipboard.
+    CopyStyled(String, String),
+    /// Something to print on paper.
+    Print(u64, String),
+    /// A page of the web in a pane: the session, and its place in points or nothing to hide it, and what to do.
+    Web(u64, u64, String),
+    /// The pointer over the text has a name that the program chose.
+    PointerName(u64, String),
+    /// The system shouldn't sleep while this is on.
+    Awake(bool),
+    Quit,
+    /// Hides or shows all windows.
+    Hide(bool),
+    /// Plays a file, for the bell.
+    Sound(String),
+    /// The pointer moves the window from here on, or resizes it by these edges. See frame.rt.
+    Drag(u64, u32),
+    /// What is behind the window: 0 can't be seen, 1 can, 2 can and has to be blurred.
+    Ground(u64, i32),
+}
+
+pub const ARROW: i32 = 0;
+pub const TEXT: i32 = 1;
+pub const HAND: i32 = 2;
+pub const ACROSS: i32 = 3;
+pub const DOWNWARD: i32 = 4;
+
+/// The least margin that has room for the marks of prompts.
+pub const MARK_ROOM: f32 = 9.0;
+/// How long the bell shows, in seconds.
+pub const FLASH: f64 = 0.12;
+/// What makes letters look different: a font's family, its size, and how it is scaled and spaced.
+type GlyphKey = (String, [u32; 5]);
+
+pub struct Tab {
+    pub id: u64,
+    /// Only taken out while it is being changed.
+    pub root: Option<Node>,
+    pub active: u64,
+    pub is_zoomed: bool,
+    /// Panes over the others, the last one in front.
+    pub floats: Vec<Float>,
+    pub hides_floats: bool,
+    /// The number of its group, or 0.
+    pub group: u64,
+    pub is_pinned: bool,
+    /// A title that the user gave it, which may have variables.
+    pub title: String,
+    pub vars: BTreeMap<String, Json>,
+    /// When it was last in front.
+    pub used: f64,
+    /// The panes in the order in which they had the keyboard, the last one first.
+    pub order: Vec<u64>,
+    /// The window of a tmux on the other side: which tmux, and the window's number.
+    pub tmux: Option<(u64, u32)>,
+}
+
+impl Tab {
+    pub fn new(id: u64, root: Node, active: u64) -> Tab {
+        Tab {
+            id,
+            root: Some(root),
+            active,
+            is_zoomed: false,
+            floats: Vec::new(),
+            hides_floats: false,
+            group: 0,
+            is_pinned: false,
+            title: String::new(),
+            vars: BTreeMap::new(),
+            used: 0.0,
+            order: Vec::new(),
+            tmux: None,
+        }
+    }
+}
+
+/// A pane over the others. Its place is in shares of the tab's, from 0 to 1.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Float {
+    pub id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Some tabs that belong together, with a name and a colour. A group in another one has that as its parent.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    pub color: u32,
+    pub parent: u64,
+    pub is_collapsed: bool,
+}
+
+/// Who gets what is typed.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum Broadcast {
+    #[default]
+    Off,
+    Tab(u64),
+    Window,
+    Some(BTreeSet<u64>),
+}
+
+impl Broadcast {
+    pub fn is_on(&self) -> bool {
+        *self != Broadcast::Off
+    }
+
+    pub fn is_tab(&self, tab: u64) -> bool {
+        *self == Broadcast::Tab(tab)
+    }
+
+    pub fn is_window(&self) -> bool {
+        *self == Broadcast::Window
+    }
+
+    pub fn has(&self, session: u64) -> bool {
+        matches!(self, Broadcast::Some(all) if all.contains(&session))
+    }
+}
+
+/// Something that was closed and can still come back.
+pub struct Closed {
+    pub time: f64,
+    /// When its programs end.
+    pub until: f64,
+    pub window: u64,
+    pub size: (f32, f32),
+    /// The tabs of a window or a single tab, with the places where they were.
+    pub tabs: Vec<(usize, Tab)>,
+    /// Or a pane: its tab, that tab's panes before, and itself.
+    pub pane: Option<(u64, Node, u64)>,
+    pub groups: Vec<Group>,
+}
+
+/// The bars around a pane's text, in pixels: its title, and the status bar above or below.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Frame {
+    pub title: i32,
+    pub status: i32,
+    pub is_below: bool,
+}
+
+pub enum Drag {
+    None,
+    /// A floating pane: how the pointer holds it, and which edges move (or the whole).
+    Float(u64, (f64, f64), (i32, i32)),
+    Select(u64),
+    /// The program has the pointer, with this button.
+    Program(u64, u32),
+    Divide(Divider),
+    /// A title bar that is ours, and where it was pressed. The window goes with the pointer once that moves.
+    Frame(f64, f64),
+    /// A button of the window, which counts when it is let go.
+    Button(crate::frame::Button),
+    Replay,
+    Scroll(u64, f64),
+}
+
+/// What a question is about.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Closing {
+    Pane(u64),
+    /// By its number, since others may close while the question is there.
+    Tab(u64),
+    /// Every tab of a group.
+    Group(u64),
+    /// All tabs but this one, and all after this one.
+    Others(u64),
+    After(u64),
+    Window,
+    App,
+}
+
+pub struct Shown {
+    pub id: u64,
+    pub area: Area,
+    pub rows: Vec<Option<(Rc<Row>, Extras)>>,
+    pub thumb: Option<(i32, i32)>,
+}
+
+pub struct Window {
+    pub id: u64,
+    /// In points.
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    /// How many points larger the text is than the settings say.
+    pub zoom: f32,
+    /// Between a pane's edge and its text, in points. The marks of prompts are in the left one.
+    pub margin: (f32, f32),
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub picture: Picture,
+    /// Nothing that is on the picture can be kept.
+    pub is_stale: bool,
+    pub is_bar_stale: bool,
+    pub shown: Vec<Shown>,
+    pub has_focus: bool,
+    pub drag: Drag,
+    pub pointer: (f64, f64),
+    pub pointer_shape: i32,
+    pub hovered: Option<(usize, bool)>,
+    pub link: Option<(u64, Place, Place)>,
+    pub is_finding: bool,
+    pub question: Option<(Closing, String)>,
+    pub title: String,
+    /// The pixel rows that changed since the host last took the picture.
+    pub dirty: (usize, usize),
+    /// Part of a wheel's turn that is less than a line.
+    pub wheel: f64,
+    /// Whether the tabs are on the picture, and not the host's own.
+    pub has_bar: bool,
+    /// Also for a single tab.
+    pub has_bar_always: bool,
+    /// The tabs that the host knows.
+    pub told: String,
+    pub groups: Vec<Group>,
+    pub broadcast: Broadcast,
+    /// One of `menus::STYLES`.
+    pub style: String,
+    pub is_opaque: bool,
+    /// What the host knows of it, as `Request::Ground` has it.
+    pub ground: i32,
+    /// The panel at its side.
+    pub toolbelt: Option<u64>,
+    pub has_fixed_size: bool,
+    pub is_locked: bool,
+    pub watches_status: bool,
+    pub is_hotkey: bool,
+    /// The profile whose key shows and hides it, whether it is hidden now, and when it lost the keyboard.
+    pub hotkey_of: String,
+    pub is_away: bool,
+    pub lost_at: Option<f64>,
+    pub is_pinned: bool,
+    /// A title that the user gave it, which may have variables.
+    pub title_format: String,
+    pub vars: BTreeMap<String, Json>,
+    /// The bars of each pane.
+    pub frames: HashMap<u64, Frame>,
+    /// What the pointer is on besides text: buttons, components of the status bar.
+    pub hits: Vec<(Area, Hit)>,
+    pub hovered_hit: Option<usize>,
+    /// The place of the keyboard's cursor in points, for input methods.
+    pub caret: (f64, f64, f64),
+    /// The next click chooses a pane, for moving this session beside it.
+    pub is_picking: Option<u64>,
+    pub is_full: bool,
+    /// The bar with the tabs, if it is drawn here, and what is where in it.
+    pub bar: Option<Picture>,
+    pub bar_hits: Vec<(Area, Hit)>,
+    pub has_bar_below: bool,
+    /// The bar with the tabs is also the title bar, and which of its buttons has the pointer. See frame.rt.
+    pub is_compact: bool,
+    pub is_maximized: bool,
+    pub hovered_button: Option<crate::frame::Button>,
+    pub hides_bar_in_full: bool,
+    /// The status bars as they were drawn last.
+    pub bars: HashMap<u64, Picture>,
+    /// What lay over the panes the last time.
+    pub covers: Vec<(u64, Area)>,
+    /// The room at the right for panels that are drawn here, in points. The width is without it.
+    pub side: f32,
+    /// The picture with such panels on it.
+    pub whole: Option<Picture>,
+}
+
+/// What a click on something else than text does.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Hit {
+    /// A pane's title bar.
+    Title(u64),
+    TitleClose(u64),
+    TitleMenu(u64),
+    /// A component of a session's status bar, by its place.
+    Status(u64, usize),
+    /// An announcement's button.
+    Notice(u64, usize),
+    Run(u64, Deed),
+    /// A tag of the text: a fold, a button or an annotation.
+    Tag(u64, u32),
+    /// A peer of a workgroup.
+    Peer(u64),
+    Tab(u64),
+    TabClose(u64),
+    Group(u64),
+    NewTab,
+    /// The bar itself in a window that has no other title bar, its name there, and the buttons of the window.
+    Frame,
+    FrameName,
+    FrameButton(crate::frame::Button),
+    /// A row of the list to switch tabs with.
+    Switch(usize),
+    Nothing,
+}
+
+/// A bar over a session's top that says something, with buttons.
+pub struct Notice {
+    pub session: u64,
+    pub text: String,
+    pub buttons: Vec<(String, Deed)>,
+    /// What to remember if the user doesn't want to see it again.
+    pub key: String,
+    /// When it goes by itself.
+    pub until: f64,
+}
+
+pub struct App {
+    pub config: Config,
+    pub editor: Editor,
+    /// The settings window, if the core draws it.
+    pub panel: Option<Panel>,
+    pub bold: Option<Label>,
+    /// What tells when the settings file changes.
+    pub watch: Option<i32>,
+    /// The desktop's font for terminals, and its size.
+    pub font: (String, f32),
+    /// Whether the desktop is dark, and its colours, as `set_look` got them.
+    pub look: (bool, u32, u32, u32),
+    pub books: HashMap<String, Rc<RefCell<Book>>>,
+    pub glyphs: Vec<(GlyphKey, Rc<RefCell<Glyphs>>)>,
+    pub label: Label,
+    pub palette: Palette,
+    pub windows: Vec<Window>,
+    pub sessions: BTreeMap<u64, Session>,
+    pub last_id: u64,
+    pub requests: Vec<Request>,
+    pub start: Instant,
+    pub command: Vec<String>,
+    pub folder: String,
+    /// The command line names the folder of the first terminal.
+    pub has_folder: bool,
+    pub has_mac_keys: bool,
+    /// The host has tabs and questions that look like the rest of its desktop.
+    pub has_own_controls: bool,
+    /// What a window without its desktop's title bar needs, if the host can leave that out.
+    pub frame: Option<crate::frame::Frame>,
+    /// A window's size was given with the first command only.
+    pub is_first: bool,
+    pub wake: i32,
+    pub is_blinked: bool,
+    pub blink_time: f64,
+    pub menu: Menu,
+    pub front: u64,
+    /// Shells of closed terminals that haven't ended yet.
+    pub leaving: Vec<i32>,
+    /// Terminals from an app that has crashed, whose programs still run.
+    pub orphans: Vec<pty::Pty>,
+    /// Tabs of tmux's windows that a script has hidden.
+    pub away: Vec<Tab>,
+    /// Pages that scripts have for the toolbelt: a name for them, a title and an address.
+    pub script_tools: Vec<(String, String, String)>,
+    /// Numbers on scripts' components in the status bar: the component, its session or 0 for all, and how many.
+    pub unread: Vec<(String, u64, u32)>,
+
+    /// What the numbers of changing menu entries do.
+    pub deeds: Vec<Deed>,
+    /// The menu that was asked for last.
+    pub popup: Vec<MenuItem>,
+    pub boards: Boards,
+    pub closed: Vec<Closed>,
+    pub buried: Vec<u64>,
+    /// What was selected last, for pasting it.
+    pub copied: Option<String>,
+    /// What was copied and pasted, the newest first.
+    pub pastes: Vec<String>,
+    pub notices: Vec<Notice>,
+    /// Answers that the user doesn't want to give again.
+    pub remembered: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, Json>,
+    pub history: crate::history::History,
+    pub monitor: crate::monitor::Monitor,
+    pub errands: Vec<crate::errands::Errand>,
+    pub tmuxes: Vec<crate::tmux::Tmux>,
+    pub workgroups: Vec<crate::workgroup::Running>,
+    pub server: crate::server::Server,
+    pub scripts: crate::scripts::Scripts,
+    pub chats: crate::chat::Chats,
+    pub passwords: crate::passwords::Passwords,
+    /// Settings that only the next session has, and what it showed before if it is one that comes back.
+    pub next_own: BTreeMap<String, String>,
+    pub next_saved: Option<Json>,
+    /// The next session starts without a program.
+    pub starts_empty: bool,
+    pub is_hidden: bool,
+    /// What a program or a menu wants with the text that is copied now.
+    pub paste_plan: Option<crate::paste::Plan>,
+    /// Notifications on the desktop, by their numbers, and the sessions that they are about.
+    pub told: HashMap<u32, u64>,
+    pub calls: HashMap<u32, String>,
+    pub is_awake: bool,
+    pub wants_leader: bool,
+    pub last_autosave: f64,
+    pub hotkeys: crate::hotkey::Hotkeys,
+    /// The host can show pages of the web.
+    pub has_web: bool,
+    /// The address for the next session with a page, in place of its profile's.
+    pub next_address: Option<String>,
+    /// Visited pages and their titles, the last one first.
+    pub pages: Vec<(String, String)>,
+    pub bookmarks: Vec<(String, String)>,
+    /// The host has the list of blocked sites, as it was then.
+    pub blocked: Option<String>,
+    pub has_boards: bool,
+    /// The desktop can blur what is behind a window.
+    pub can_blur: bool,
+    /// Going through the tabs while a key is held, and what is held with the key that is being pressed.
+    pub switching: Option<crate::switch::Switching>,
+    /// What the next terminal starts in instead of what its profile says, and the window to save if not all.
+    pub next_folder: Option<String>,
+    pub only_window: Option<u64>,
+    pub held: u32,
+    /// Panels are drawn here, for a host without widgets.
+    pub draws_panels: bool,
+    pub sheets: Vec<Sheet>,
+    /// The panel over or beside a terminal that has the keyboard, and the one whose own window has it.
+    pub typed_sheet: Option<u64>,
+    pub front_sheet: Option<u64>,
+    /// Tests turn off what lasts longer than they do.
+    pub is_quiet: bool,
+    pub refreshed: f64,
+    /// When jobs and the computer were looked at.
+    pub looked: f64,
+    pub is_fresh: bool,
+}
+
+impl App {
+    pub fn new(arguments: &[String], has_mac_keys: bool) -> App {
+        let mut given = Vec::new();
+        let mut has_folder = false;
+        let mut hotkey = String::new();
+        let mut command = Vec::new();
+        let mut folder = std::env::current_dir().ok().and_then(|it| it.to_str().map(String::from)).unwrap_or(String::from("/"));
+        let mut at = 0;
+        while at < arguments.len() {
+            let it = arguments[at].as_str();
+            at += 1;
+            if it == "-e" || it == "--" {
+                command = arguments[at..].to_vec();
+                break;
+            } else if let Some(path) = it.strip_prefix("--folder=").or(it.strip_prefix("--working-directory=")) {
+                folder = String::from(path);
+                has_folder = true;
+            } else if let Some(name) = it.strip_prefix("--hotkey=") {
+                hotkey = String::from(name);
+            } else if let Some(setting) = it.strip_prefix("--set=") {
+                let (name, value) = setting.split_once(['=', ' ']).unwrap_or((setting, "yes"));
+                given.push((String::from(name.trim()), String::from(value.trim_start_matches(['=', ' ']).trim())));
+            }
+        }
+        // Menus and launchers start apps in the root folder or in home, and nobody wants a shell in the root.
+        if folder == "/" {
+            folder = std::env::var("HOME").unwrap_or(folder);
+        }
+        let config = Config::load(given);
+        let look = (std::env::var("CASCABEL_APPEARANCE").as_deref() != Ok("light"), 0, 0, 0);
+        let is_dark = match config.appearance.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => look.0,
+        };
+        App {
+            config,
+            editor: Editor::default(),
+            panel: None,
+            bold: None,
+            watch: None,
+            font: (String::new(), 0.0),
+            look,
+            books: HashMap::new(),
+            glyphs: Vec::new(),
+            label: Label::load(""),
+            palette: if is_dark { theme::DARK } else { theme::LIGHT },
+            windows: Vec::new(),
+            sessions: BTreeMap::new(),
+            last_id: 0,
+            requests: Vec::new(),
+            start: Instant::now(),
+            command,
+            folder,
+            has_folder,
+            has_mac_keys,
+            has_own_controls: false,
+            frame: None,
+            is_first: true,
+            wake: -1,
+            is_blinked: false,
+            blink_time: 0.0,
+            menu: Menu::new(),
+            front: 0,
+            leaving: Vec::new(),
+            orphans: Vec::new(),
+            away: Vec::new(),
+            script_tools: Vec::new(),
+            unread: Vec::new(),
+            deeds: Vec::new(),
+            popup: Vec::new(),
+            boards: Boards::default(),
+            closed: Vec::new(),
+            buried: Vec::new(),
+            copied: None,
+            pastes: Vec::new(),
+            notices: Vec::new(),
+            remembered: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            history: Default::default(),
+            monitor: Default::default(),
+            errands: Vec::new(),
+            tmuxes: Vec::new(),
+            workgroups: Vec::new(),
+            server: Default::default(),
+            scripts: Default::default(),
+            chats: Default::default(),
+            passwords: Default::default(),
+            next_own: BTreeMap::new(),
+            next_saved: None,
+            starts_empty: false,
+            is_hidden: false,
+            paste_plan: None,
+            told: HashMap::new(),
+            calls: HashMap::new(),
+            is_awake: false,
+            wants_leader: false,
+            last_autosave: 0.0,
+            hotkeys: crate::hotkey::Hotkeys::new(hotkey),
+            has_web: false,
+            next_address: None,
+            pages: Vec::new(),
+            bookmarks: Vec::new(),
+            blocked: None,
+            has_boards: false,
+            can_blur: false,
+            switching: None,
+            next_folder: None,
+            only_window: None,
+            held: 0,
+            draws_panels: false,
+            sheets: Vec::new(),
+            typed_sheet: None,
+            front_sheet: None,
+            is_quiet: false,
+            refreshed: 0.0,
+            looked: 0.0,
+            is_fresh: false,
+        }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    pub fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    pub fn window(&self, id: u64) -> Option<usize> {
+        self.windows.iter().position(|window| window.id == id)
+    }
+
+    /// The desktop's look: whether it is dark, its accent, its windows' and its text's colours, and its font.
+    pub fn set_look(&mut self, is_dark: bool, accent: u32, window: u32, text: u32, family: &str) {
+        self.look = (is_dark, accent, window, text);
+        if !family.is_empty() {
+            self.label = Label::load(family);
+        }
+        self.refresh_look();
+        self.requests.push(Request::Settings);
+        self.refresh_panel();
+    }
+
+    pub fn refresh_look(&mut self) {
+        let (is_dark, accent, window, text) = self.look;
+        let is_dark = match self.config.appearance.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => is_dark,
+        };
+        self.palette = if is_dark { theme::DARK } else { theme::LIGHT };
+        // Without them, or if the settings ask for the other kind, these are Cascabel's.
+        if window != 0 && self.config.appearance.is_empty() {
+            self.palette.title_bar = window;
+            self.palette.text = 0xd9000000 | text & 0xffffff;
+            self.palette.faint_text = 0x8c000000 | text & 0xffffff;
+        }
+        if accent != 0 {
+            self.palette.accent = accent;
+        }
+        for session in self.sessions.values_mut() {
+            let colors = session.profile.colors(is_dark);
+            // Programs may have changed some, and those stay as long as the settings do.
+            if session.parser.own_colors != colors {
+                session.parser.set_colors(colors);
+            }
+        }
+        for window in self.windows.iter_mut() {
+            window.is_stale = true;
+            self.requests.push(Request::Redraw(window.id));
+        }
+    }
+
+    // ---- Fonts ----
+
+    pub fn points_of(&self, profile: &Profile) -> f32 {
+        profile.size.unwrap_or(if self.font.1 > 0.0 { self.font.1.max(5.0).min(96.0) } else { 13.0 })
+    }
+
+    /// The letters of a profile. Terminals that look the same share them.
+    pub fn glyphs_of(&mut self, profile: &Profile, zoom: f32, scale: f32) -> Rc<RefCell<Glyphs>> {
+        let family = if profile.font.is_empty() { self.font.0.clone() } else { profile.font.clone() };
+        let points = (self.points_of(profile) + zoom).max(5.0).min(96.0);
+        let other = profile.other_size.map_or(points, |it| (it + zoom).max(5.0).min(96.0));
+        let numbers = [points, scale, profile.spacing.0, profile.spacing.1, other].map(|it| it.to_bits());
+        let key = (format!("{}\t{}\t{}", family, profile.other_font, profile.features), numbers);
+        if let Some(known) = self.glyphs.iter().find(|it| it.0 == key) {
+            return known.1.clone();
+        }
+        self.glyphs.retain(|it| Rc::strong_count(&it.1) > 1);
+        let fonts = format!("{}\t{}", family, profile.other_font);
+        let book = self.books.entry(fonts).or_insert_with(|| Rc::new(RefCell::new(Book::new(&family).with_aside(&profile.other_font)))).clone();
+        let mut glyphs = Glyphs::new(book, points, scale, profile.spacing);
+        glyphs.other_size = other * scale;
+        glyphs.shapes = Shapes::new(shape::read_chosen(&profile.features));
+        let glyphs = Rc::new(RefCell::new(glyphs));
+        self.glyphs.push((key, glyphs.clone()));
+        glyphs
+    }
+
+    /// The desktop's font for terminals, and its size in points. The settings come first.
+    pub fn set_font(&mut self, family: &str, size: f32) {
+        self.font = (String::from(family), size);
+        for index in 0..self.windows.len() {
+            self.arrange(index);
+        }
+        self.requests.push(Request::Settings);
+    }
+
+    /// The font of the active terminal in the first window, and its size in pixels, for tests.
+    pub fn text_size(&self) -> f32 {
+        self.active_session(0).and_then(|it| it.glyphs.as_ref()).map_or(0.0, |it| it.borrow().size)
+    }
+
+    // ---- Settings ----
+
+    pub fn about(&self) -> About {
+        About { has_hotkeys: !self.hotkeys.is_missing && !self.draws_panels, has_mac_keys: self.has_mac_keys, has_own_tabs: self.has_own_controls, has_frames: self.has_own_controls || self.frame.is_some(), is_dark: self.palette.is_dark, font: self.font.clone() }
+    }
+
+    /// What is in the settings window. See settings.rt.
+    pub fn settings(&mut self) -> String {
+        let about = self.about();
+        self.editor.describe(&self.config, &about)
+    }
+
+    /// Opens a settings window that is drawn here, for a host that has nothing to make one with.
+    pub fn open_panel(&mut self) {
+        if self.panel.is_none() {
+            let id = self.next_id();
+            self.panel = Some(Panel::new(id));
+            self.bold = Some(Label::load_bold(""));
+            self.requests.push(Request::Open(id, panel::SIZE.0, panel::SIZE.1));
+            self.requests.push(Request::Title(id, String::from("Settings")));
+            self.refresh_panel();
+        }
+    }
+
+    pub fn close_panel(&mut self) {
+        if let Some(panel) = self.panel.take() {
+            self.requests.push(Request::Close(panel.id));
+        }
+    }
+
+    pub fn refresh_panel(&mut self) {
+        if self.panel.is_some() {
+            let text = self.settings();
+            if let Some(panel) = &mut self.panel {
+                panel.describe(&text);
+                self.requests.push(Request::Redraw(panel.id));
+            }
+        }
+    }
+
+    /// Lets the settings window do something, if that is the one with this number. Returns whether it was.
+    pub fn with_panel(&mut self, id: u64, act: impl FnOnce(&mut Panel) -> Vec<Wish>) -> bool {
+        let Some(panel) = self.panel.as_mut().filter(|it| it.id == id) else {
+            return false;
+        };
+        let wishes = act(panel);
+        if panel.is_stale {
+            self.requests.push(Request::Redraw(id));
+        }
+        for wish in wishes {
+            match wish {
+                Wish::Set(name, value) => self.set(&name, &value),
+                Wish::Close => self.close_panel(),
+            }
+        }
+        true
+    }
+
+    pub fn setting(&self, name: &str) -> String {
+        String::from(self.config.values.get(name))
+    }
+
+    /// Something in the settings window changed.
+    pub fn set(&mut self, name: &str, value: &str) {
+        // Another window or a person may have written the file meanwhile.
+        self.reload();
+        let about = self.about();
+        let before: Vec<String> = self.config.profiles.iter().map(|it| it.name.clone()).collect();
+        for effect in self.editor.set(&self.config, &about, name, value) {
+            match effect {
+                Effect::Save(text) => {
+                    if text == self.config.text {
+                        continue;
+                    }
+                    if !config::write_file(&config::path(), &text) {
+                        self.menu.notify("Settings can't be saved", &config::path());
+                    }
+                    let mut given = std::mem::take(&mut self.config.given);
+                    given.retain(|it| it.0 != name);
+                    let config = Config::read(&text, given);
+                    if name == "!name" {
+                        self.rename(&before, &config);
+                    }
+                    self.apply(config);
+                }
+                Effect::Open(path) => {
+                    if !std::path::Path::new(&path).exists() {
+                        config::write_file(&path, config::DEFAULT);
+                        self.reload();
+                    }
+                    self.requests.push(Request::Url(format!("file://{}", path)));
+                }
+                Effect::SaveWindows(name) => {
+                    let one = self.only_window.and_then(|it| self.window(it)).map(|it| self.window_text(it));
+                    let text = one.unwrap_or_else(|| self.arrangement(crate::keep::Detail::Plain));
+                    let _ = config::write_file(&format!("{}/arrangements/{}", config::folder(), name), &text);
+                }
+                Effect::RestoreWindows(name) => {
+                    self.restore(&name);
+                }
+                Effect::Show(what) => {
+                    use crate::boards::Kind;
+                    let kind = match what {
+                        "triggers" => Kind::Triggers,
+                        "rules" => Kind::Rules,
+                        "status_bar" => Kind::StatusBar,
+                        _ => Kind::Workgroup,
+                    };
+                    self.open_board(kind.clone(), 0);
+                    let profile = self.editor.profile_name(&self.config);
+                    if let Some(board) = self.boards.all.iter_mut().find(|it| it.kind == kind) {
+                        board.put("profile", &profile);
+                    }
+                }
+            }
+        }
+        self.requests.push(Request::Settings);
+        self.refresh_panel();
+    }
+
+    /// Terminals keep their profile when that gets another name.
+    pub fn rename(&mut self, before: &[String], config: &Config) {
+        for (old, new) in before.iter().zip(config.profiles.iter()) {
+            for session in self.sessions.values_mut().filter(|it| it.profile.name == *old) {
+                session.profile = new.clone();
+            }
+        }
+    }
+
+    pub fn add_profile(&mut self, name: &str, from: Option<&Profile>) {
+        self.reload();
+        let section = from.map(|it| it.name.clone());
+        let from = section.as_ref().map(|it| self.config.section(it));
+        let text = config::add_profile(&self.config.text, name, from);
+        self.save_config(&text);
+        self.menus_changed();
+    }
+
+    /// Sessions that have it go on with the one of new windows.
+    pub fn remove_profile(&mut self, name: &str) {
+        self.reload();
+        let Some(section) = self.config.section(name).map(String::from) else {
+            return;
+        };
+        let mut text = config::remove_profile(&self.config.text, &section);
+        if self.config.values.get("default_profile") == name {
+            text = config::edit(&text, None, "default_profile", None);
+        }
+        self.save_config(&text);
+        self.menus_changed();
+    }
+
+    /// Reads the settings again, if they changed.
+    pub fn reload(&mut self) {
+        let text = std::fs::read_to_string(config::path()).unwrap_or(String::new());
+        if text != self.config.text {
+            let given = std::mem::take(&mut self.config.given);
+            self.apply(Config::read(&text, given));
+            self.requests.push(Request::Settings);
+            self.refresh_panel();
+        }
+    }
+
+    /// Uses new settings everywhere at once.
+    pub fn apply(&mut self, config: Config) {
+        self.config = config;
+        for session in self.sessions.values_mut() {
+            session.profile = self.config.with_own(&self.config.profile(&session.profile.name), &session.own);
+            prepare(session, &self.config);
+        }
+        self.refresh_look();
+        for index in 0..self.windows.len() {
+            let window = &mut self.windows[index];
+            window.margin = self.config.margin;
+            window.has_bar_always = self.config.is_on("tab_bar_always");
+            window.is_bar_stale = true;
+            self.refresh_frame(index);
+        }
+        self.menus_changed();
+        self.refresh_hotkeys();
+    }
+
+    pub fn watch_settings(&mut self) {
+        let _ = std::fs::create_dir_all(config::folder());
+        self.watch = pty::watch_folder(None, &config::folder());
+        // The file may be a link to one that is somewhere else.
+        let real = std::fs::canonicalize(config::path()).ok().and_then(|it| it.parent().and_then(|it| it.to_str()).map(String::from));
+        if let Some(folder) = real.filter(|it| *it != config::folder()) {
+            self.watch = pty::watch_folder(self.watch, &folder);
+        }
+        if let Some(fd) = self.watch {
+            self.requests.push(Request::Watch(fd, true));
+        }
+    }
+
+    // ---- Opening and closing ----
+
+    /// For a tab that is on its way there from another window.
+    pub fn open_empty_window(&mut self) -> u64 {
+        let profile = self.config.profiles[self.config.main].clone();
+        let index = self.new_window(&profile, None);
+        self.windows[index].id
+    }
+
+    /// Its size is that of an arrangement, or else what the profile's rows and columns need.
+    pub fn new_window(&mut self, profile: &Profile, size: Option<(f32, f32)>) -> usize {
+        let id = self.next_id();
+        let margin = self.config.margin;
+        let (width, height) = size.unwrap_or_else(|| {
+            let glyphs = self.glyphs_of(profile, 0.0, 1.0);
+            let glyphs = glyphs.borrow();
+            let width = profile.columns as f32 * glyphs.wide as f32 + 2.0 * margin.0;
+            (width, profile.rows as f32 * glyphs.tall as f32 + 2.0 * margin.1)
+        });
+        self.windows.push(Window {
+            id,
+            width,
+            height,
+            scale: 1.0,
+            zoom: 0.0,
+            margin,
+            tabs: Vec::new(),
+            active: 0,
+            picture: Picture::new(1, 1),
+            is_stale: true,
+            is_bar_stale: true,
+            shown: Vec::new(),
+            has_focus: false,
+            drag: Drag::None,
+            pointer: (0.0, 0.0),
+            pointer_shape: -1,
+            hovered: None,
+            link: None,
+            is_finding: false,
+            question: None,
+            title: String::new(),
+            dirty: (0, 0),
+            wheel: 0.0,
+            has_bar: !self.has_own_controls,
+            has_bar_always: self.config.is_on("tab_bar_always"),
+            told: String::new(),
+            groups: Vec::new(),
+            broadcast: Broadcast::Off,
+            // That of the profile comes with style_new_window, which also tells the host.
+            style: String::from("normal"),
+            is_opaque: !profile.values.is_on("use_opacity"),
+            ground: 0,
+            toolbelt: None,
+            has_fixed_size: profile.values.is_on("lock_size"),
+            is_locked: false,
+            watches_status: false,
+            is_hotkey: false,
+            hotkey_of: String::new(),
+            is_away: false,
+            lost_at: None,
+            is_pinned: false,
+            title_format: profile.values.text("window_title"),
+            vars: BTreeMap::new(),
+            frames: HashMap::new(),
+            hits: Vec::new(),
+            hovered_hit: None,
+            caret: (0.0, 0.0, 0.0),
+            is_picking: None,
+            side: 0.0,
+            whole: None,
+            is_full: false,
+            bar: None,
+            bar_hits: Vec::new(),
+            has_bar_below: false,
+            is_compact: false,
+            is_maximized: false,
+            hovered_button: None,
+            hides_bar_in_full: false,
+            bars: HashMap::new(),
+            covers: Vec::new(),
+        });
+        let index = self.windows.len() - 1;
+        self.refresh_frame(index);
+        // A bar that is always there comes on top of the rows.
+        if size.is_none() {
+            self.windows[index].height += self.windows[index].bar_points();
+        }
+        let height = self.windows[index].height;
+        self.requests.push(Request::Open(id, width.ceil() as i32, height.ceil() as i32));
+        index
+    }
+
+    pub fn active_id(&self, window: usize) -> Option<u64> {
+        let window = self.windows.get(window)?;
+        window.tabs.get(window.active).map(|tab| tab.active)
+    }
+
+    pub fn active_session(&self, window: usize) -> Option<&Session> {
+        self.sessions.get(&self.active_id(window)?)
+    }
+
+    pub fn open_tab(&mut self, window: usize, folder: String, profile: &Rc<Profile>) {
+        let own = &self.windows[window];
+        let at = if own.tabs.is_empty() || self.config.is_on("tabs_at_end") { own.tabs.len() } else { own.active + 1 };
+        self.open_tab_at(window, folder, profile, at);
+    }
+
+    pub fn open_tab_at(&mut self, window: usize, folder: String, profile: &Rc<Profile>, at: usize) {
+        let id = self.start_session(window, &folder, profile);
+        let tab = self.next_id();
+        let window = &mut self.windows[window];
+        let at = at.min(window.tabs.len());
+        window.tabs.insert(at, Tab::new(tab, Node::Pane(id), id));
+        window.active = at;
+        window.is_stale = true;
+        self.window_changed(id);
+    }
+
+    /// After a session or its window changed: sizes, titles, menus and pictures.
+    pub fn window_changed(&mut self, session: u64) {
+        let index = self.windows.iter().position(|it| it.tabs.iter().any(|tab| tab.active == session)).unwrap_or(0);
+        self.arrange(index);
+        self.refresh_title(index);
+        self.menus_changed();
+    }
+
+    /// What is running in these terminals, apart from their shells.
+    pub fn jobs(&self, sessions: &[u64]) -> Vec<String> {
+        let job = |id: &u64| -> Option<String> {
+            let session = self.sessions.get(id)?;
+            let (asks, job) = (session.profile.asks(), session.pty.as_ref()?.job());
+            let ignored = session.profile.values.get("ignored_jobs");
+            match asks {
+                "never" => None,
+                "always" => Some(job.unwrap_or(String::new())),
+                _ => job.filter(|job| !ignored.split([',', ' ']).any(|it| it == job)),
+            }
+        };
+        sessions.iter().filter_map(job).collect()
+    }
+
+    // ---- Tabs that the host shows ----
+
+    pub fn tab_place(&self, tab: u64) -> Option<(usize, usize)> {
+        let at = |window: &Window| window.tabs.iter().position(|it| it.id == tab);
+        self.windows.iter().enumerate().find_map(|(index, window)| Some((index, at(window)?)))
+    }
+
+    pub fn show_tab_by_id(&mut self, tab: u64) {
+        if let Some((index, at)) = self.tab_place(tab) {
+            self.show_tab(index, at);
+        }
+    }
+
+    pub fn close_tab_by_id(&mut self, tab: u64) {
+        if let Some((index, _)) = self.tab_place(tab) {
+            self.ask_to_close(index, Closing::Tab(tab));
+            self.redraw(index);
+        }
+    }
+
+    /// Moves a tab to a place in its own window or in another one. A window whose last tab goes closes.
+    pub fn place_tab(&mut self, tab: u64, to: u64, at: usize) {
+        let (Some((from, old)), Some(to)) = (self.tab_place(tab), self.window(to)) else {
+            return;
+        };
+        let shown = self.windows[from].tabs[self.windows[from].active].id;
+        let moved = self.windows[from].tabs.remove(old);
+        let window = &mut self.windows[to];
+        let at = at.min(window.tabs.len());
+        window.tabs.insert(at, moved);
+        if from == to {
+            window.active = window.tabs.iter().position(|it| it.id == shown).unwrap_or(0);
+            window.is_bar_stale = true;
+            self.redraw(to);
+            self.menus_changed();
+            return;
+        }
+        window.active = at;
+        for index in [from, to] {
+            let window = &mut self.windows[index];
+            if index == from && (window.active > old || window.active >= window.tabs.len()) {
+                window.active = window.active.saturating_sub(1);
+            }
+            window.is_finding = false;
+            window.drag = Drag::None;
+            window.link = None;
+            window.question = None;
+            self.arrange(index);
+            self.refresh_title(index);
+        }
+        if self.windows[from].tabs.is_empty() {
+            let window = self.windows.remove(from);
+            self.requests.push(Request::Close(window.id));
+        }
+        self.menus_changed();
+    }
+
+    /// The window's own close button was pressed.
+    pub fn close_window(&mut self, id: u64) {
+        if self.with_panel(id, |_| vec![Wish::Close]) {
+            return;
+        }
+        if self.sheets.iter().any(|it| it.id == id) {
+            return self.board_set(id, "!close", "");
+        }
+        if let Some(index) = self.window(id) {
+            self.ask_to_close(index, Closing::Window);
+            self.redraw(index);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    // ---- Places ----
+
+    pub fn resize(&mut self, id: u64, width: i32, height: i32, scale: f32) {
+        let size = |panel: &mut Panel| -> Vec<Wish> {
+            panel.resize(width, height, scale);
+            Vec::new()
+        };
+        if self.with_panel(id, size) || self.resize_sheet(id, width, height, scale) {
+            return;
+        }
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let (width, height, scale) = ((width as f32 - window.side).max(1.0), height.max(1) as f32, scale.max(0.5).min(8.0));
+        if (width, height, scale) == (window.width, window.height, window.scale) && window.picture.width > 1 {
+            return;
+        }
+        (window.width, window.height) = (width, height);
+        window.scale = scale;
+        self.arrange(index);
+        self.place_sheets(id);
+        self.redraw(index);
+    }
+
+    pub fn redraw(&mut self, window: usize) {
+        if let Some(window) = self.windows.get(window) {
+            let request = Request::Redraw(window.id);
+            if !self.requests.contains(&request) {
+                self.requests.push(request);
+            }
+        }
+    }
+
+    // ---- Time and programs ----
+
+    pub fn connect_bus(&mut self) {
+        if let Some(fd) = self.menu.connect() {
+            self.requests.push(Request::Watch(fd, true));
+        }
+    }
+
+    /// To the clipboard, or if `which` is 1, for the middle button.
+    pub fn copy(&mut self, which: i32, text: String) {
+        let ends = self.config.is_on("copy_newline") && !text.is_empty() && !text.ends_with('\n');
+        self.requests.push(Request::Copy(which, if ends { text + "\n" } else { text }));
+    }
+
+    pub fn show_tab(&mut self, index: usize, tab: usize) {
+        let window = &mut self.windows[index];
+        if tab >= window.tabs.len() || tab == window.active {
+            return;
+        }
+        window.active = tab;
+        window.is_stale = true;
+        window.is_finding = false;
+        for id in panes_of(&window.tabs[tab]) {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.has_news = false;
+            }
+        }
+        self.refresh_title(index);
+        self.menus_changed();
+        self.is_fresh = false;
+        self.redraw(index);
+    }
+
+    pub fn focus_pane(&mut self, index: usize, id: u64) {
+        let window = &mut self.windows[index];
+        let tab = &mut window.tabs[window.active];
+        if tab.active == id {
+            return;
+        }
+        let old = tab.active;
+        tab.active = id;
+        window.is_stale = true;
+        window.is_finding = false;
+        if tab.is_zoomed {
+            self.arrange(index);
+        }
+        if self.windows[index].has_focus {
+            self.tell_focus(old, false);
+            self.tell_focus(id, true);
+        }
+        self.refresh_title(index);
+        self.redraw(index);
+        self.tmux_focused(id);
+        self.is_fresh = false;
+    }
+
+    pub fn tell_focus(&mut self, session: u64, on: bool) {
+        if let Some(session) = self.sessions.get_mut(&session) {
+            if session.screen.modes.focus {
+                session.send(if on { b"\x1b[I" } else { b"\x1b[O" });
+            }
+        }
+    }
+
+    pub fn focus(&mut self, id: u64, on: bool) {
+        if let Some(panel) = self.panel.as_mut().filter(|it| it.id == id) {
+            panel.has_focus = on;
+            return;
+        }
+        if self.sheets.iter().any(|it| it.id == id) {
+            self.front_sheet = Some(id).filter(|_| on);
+            return;
+        }
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        if self.windows[index].has_focus == on {
+            return;
+        }
+        self.windows[index].has_focus = on;
+        if !on {
+            self.end_switch(true);
+        }
+        // Its buttons and title are fainter in the background.
+        self.windows[index].is_bar_stale |= self.windows[index].is_compact;
+        self.windows[index].lost_at = Some(self.now()).filter(|_| !on && self.windows[index].is_hotkey);
+        self.is_blinked = false;
+        self.blink_time = self.now();
+        if on && self.front != id {
+            self.front = id;
+            self.menus_changed();
+        }
+        if let Some(session) = self.active_id(index) {
+            self.tell_focus(session, on);
+        }
+        self.redraw(index);
+    }
+
+    // ---- The keyboard ----
+
+    // ---- The pointer ----
+
+    // ---- For tests ----
+
+    pub fn active_text(&self) -> String {
+        let Some(session) = self.active_session(0) else {
+            return String::new();
+        };
+        let mut text = String::new();
+        for y in 0..session.screen.rows {
+            let row = session.screen.row(y);
+            row.cells[..row.used()].iter().for_each(|cell| crate::session::push_cell(&mut text, cell));
+            text.push('\n');
+        }
+        text
+    }
+}
+
+/// Gives a terminal what its profile and the settings say.
+pub fn prepare(session: &mut Session, config: &Config) {
+    session.screen.limit = session.profile.scrollback;
+    // Triggers start anew if there are others now, and lines are only told about if somebody looks at them.
+    if session.triggers.iter().map(|it| &it.trigger).ne(session.profile.triggers.iter()) {
+        session.triggers = crate::events::arm(&session.profile);
+    }
+    session.screen.tells_lines = !session.triggers.is_empty();
+    session.word_characters = config.word_characters.clone();
+    let own = config.values.get("word_expression");
+    session.word_regex = if own.is_empty() { None } else { crate::regex::Regex::new(own, false).ok() };
+    session.hides_scrollbar = config.is_on("hide_scrollbars");
+    let own = &session.profile.values;
+    session.screen.answerback = own.text("answerback");
+    session.screen.tells_title = own.is_on("report_title");
+    session.parser.is_trusting = own.is_on("may_resize");
+    session.screen.has_other = !own.is_on("no_other_screen");
+    session.joins_lines = config.is_on("wrapped_lines");
+    session.replay_room = config.values.number("replay_memory", 1.0, 1000.0) as usize * 1_000_000 / session::CELL_COST;
+}
+
+pub fn home() -> String {
+    std::env::var("HOME").ok().filter(|it| !it.is_empty()).unwrap_or(String::from("/"))
+}
+
+/// All sessions of a tab, with the floating ones last.
+pub fn panes_of(tab: &Tab) -> Vec<u64> {
+    let mut all = tab.root.as_ref().map_or(Vec::new(), |root| root.panes());
+    all.extend(tab.floats.iter().map(|it| it.id));
+    all
+}
+
+pub fn folder_of(session: &Session) -> String {
+    if !session.folder.is_empty() && std::path::Path::new(&session.folder).is_dir() {
+        return session.folder.clone();
+    }
+    session.pty.as_ref().and_then(|pty| pty.folder()).unwrap_or(String::from("/"))
+}
+
+pub fn short_folder(folder: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or(String::new());
+    match folder.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{}", rest),
+        _ => String::from(folder),
+    }
+}
+
+/// What the program calls it, or else the folder.
+pub fn title_of(session: &Session) -> String {
+    if !session.title.is_empty() {
+        return session.title.clone();
+    }
+    if session.folder.is_empty() { String::from("openTerm2") } else { short_folder(&session.folder) }
+}
+
+pub fn spell_time(seconds: f64) -> String {
+    if seconds < 60.0 {
+        format!("{:.0} s", seconds)
+    } else if seconds < 3600.0 {
+        format!("{:.0} min {:.0} s", (seconds / 60.0).floor(), seconds % 60.0)
+    } else {
+        format!("{:.0} h {:.0} min", (seconds / 3600.0).floor(), seconds % 3600.0 / 60.0)
+    }
+}
+
+/// The folder with what came with the app: shell scripts, utilities and the documentation.
+pub fn data_folder() -> String {
+    std::env::var("OPENTERM2_DATA").ok().filter(|it| !it.is_empty()).unwrap_or(String::from("/usr/share/openterm2"))
+}
+
+/// A time in seconds since 1970, in the user's time zone, spelled as strftime(3) says.
+pub fn spell_date(time: f64, format: &str) -> String {
+    use std::ffi::{CString, c_char, c_int};
+    unsafe extern "C" {
+        fn ot_date(time: i64, format: *const c_char, to: *mut c_char, room: c_int) -> c_int;
+    }
+    let mut room = [0u8; 256];
+    let format = CString::new(format.replace('\0', "")).unwrap_or_default();
+    let count = unsafe { ot_date(time as i64, format.as_ptr(), room.as_mut_ptr() as *mut c_char, room.len() as c_int) };
+    String::from_utf8_lossy(&room[..count.max(0) as usize]).into_owned()
+}
+
+/// Files and folders in a folder whose names start like this, for completing them.
+pub fn files_like(folder: &str, start: &str) -> Vec<String> {
+    let (inside, name) = start.rsplit_once('/').map_or(("", start), |it| (&start[..it.0.len() + 1], it.1));
+    let place = if inside.starts_with('/') || inside.starts_with("~/") { config::full_path(inside) } else { format!("{}/{}", folder, inside) };
+    let mut all: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(place).into_iter().flatten().flatten() {
+        let Some(own) = entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        // Hidden ones only if they are asked for.
+        if own.starts_with(name) && (name.starts_with('.') || !own.starts_with('.')) {
+            all.push(format!("{}{}{}", inside, own, if entry.path().is_dir() { "/" } else { "" }));
+        }
+    }
+    all.sort();
+    all.truncate(200);
+    all
+}
+
+pub fn log_kind(text: &str) -> session::LogKind {
+    match text {
+        "plain" => session::LogKind::Plain,
+        "html" => session::LogKind::Html,
+        "cast" => session::LogKind::Cast,
+        _ => session::LogKind::Raw,
+    }
+}

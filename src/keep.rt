@@ -1,0 +1,845 @@
+//! What stays: arrangements of windows, archives of sessions, what was closed a moment ago, and the windows from before the
+//! app ended.
+//!
+//! Windows are written as lines: `window`, `group`, `tab`, `split`, `pane` and `float`, where `pane` is a line of JSON with
+//! what is known of the session.
+
+use std::collections::BTreeMap;
+
+use crate::app::{App, Closed, Closing, Float, Group, Request, Tab, folder_of, home, panes_of};
+use crate::config::{self, Profile};
+use crate::json::{Json, map};
+use crate::layout::Node;
+use crate::screen::{Cell, Command, EMPTY, Note, Row, Tag, wrap_rows};
+use crate::session::{Clipping, Note2, Session, clock};
+
+/// How much of a session is written.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Detail {
+    /// Profiles and folders.
+    Plain,
+    /// The text too.
+    Full,
+    /// And which programs still run, for the next start of the app.
+    Live,
+}
+
+/// A row as text: the letters, and the looks for runs of cells.
+fn write_row(row: &Row) -> Json {
+    let used = row.used();
+    let mut text = String::new();
+    let mut looks: Vec<Json> = Vec::new();
+    let mut last = (0, 0, 0u16);
+    for (at, cell) in row.cells[..used].iter().enumerate() {
+        text.push(cell.letter);
+        if cell.accent != '\0' {
+            text.push('\u{1}');
+            text.push(cell.accent);
+        }
+        let look = (cell.fg, cell.bg, cell.flags);
+        if look != last {
+            looks.push(Json::List(vec![at.into(), (look.0 as usize).into(), (look.1 as usize).into(), (look.2 as usize).into()]));
+            last = look;
+        }
+    }
+    let mut fields = vec![(String::from("t"), Json::from(text))];
+    let mut add = |name: &str, value: Json| fields.push((String::from(name), value));
+    if !looks.is_empty() {
+        add("l", Json::List(looks));
+    }
+    if row.wraps {
+        add("w", true.into());
+    }
+    if row.mark != 0 {
+        add("m", (row.mark as usize).into());
+        add("s", row.status.into());
+    }
+    if row.time != 0 {
+        add("d", (row.time as usize).into());
+    }
+    if row.size != 0 {
+        add("z", (row.size as usize).into());
+    }
+    if !row.tags.is_empty() {
+        add("n", Json::List(row.tags.iter().map(|it| Json::List(vec![(it.id as usize).into(), it.column.into(), it.length.into()])).collect()));
+    }
+    Json::Map(fields)
+}
+
+fn read_row(json: &Json, columns: usize) -> Row {
+    let mut row = Row::new(columns, EMPTY);
+    let number = |name: &str| json.number(name).unwrap_or(0.0);
+    let mut letters: Vec<Cell> = Vec::new();
+    let text = json.text("t");
+    let mut chars = text.chars();
+    while let Some(letter) = chars.next() {
+        if letter == '\u{1}' {
+            if let (Some(accent), Some(last)) = (chars.next(), letters.last_mut()) {
+                last.accent = accent;
+            }
+        } else {
+            letters.push(Cell { letter, ..EMPTY });
+        }
+    }
+    let looks: Vec<[u32; 4]> = json.get("l").map_or(&[][..], |it| it.items()).iter().map(|it| [0, 1, 2, 3].map(|at| it.items().get(at).and_then(|it| it.as_number()).unwrap_or(0.0) as u32)).collect();
+    let mut next = looks.iter().peekable();
+    let mut look = [0u32; 4];
+    row.cells = letters;
+    for (at, cell) in row.cells.iter_mut().enumerate() {
+        while let Some(it) = next.next_if(|it| it[0] as usize <= at) {
+            look = *it;
+        }
+        // Images aren't written.
+        let flags = look[3] as u16 & !crate::screen::IMAGE;
+        (cell.fg, cell.bg, cell.flags) = if look[3] as u16 & crate::screen::IMAGE != 0 { (0, 0, 0) } else { (look[1], look[2], flags) };
+    }
+    row.cells.resize(columns.max(row.cells.len()), EMPTY);
+    row.wraps = json.is_on("w");
+    row.mark = number("m") as u8;
+    row.status = json.number("s").unwrap_or(-1.0) as i32;
+    row.time = number("d") as u32;
+    row.size = number("z") as u8;
+    let tag = |it: &Json| {
+        let number = |at: usize| it.items().get(at).and_then(|it| it.as_number()).unwrap_or(0.0);
+        Tag { id: number(0) as u32, column: number(1) as usize, length: number(2) as usize }
+    };
+    row.tags = json.get("n").map_or(&[][..], |it| it.items()).iter().map(tag).collect();
+    row
+}
+
+fn write_note(note: &Note) -> Option<Json> {
+    Some(match note {
+        Note::Command(it) => map([
+            ("k", "command".into()),
+            ("text", it.text.as_str().into()),
+            ("status", it.status.map_or(Json::Null, Json::from)),
+            ("started", it.started.into()),
+            ("ended", it.ended.into()),
+            ("folder", it.folder.as_str().into()),
+            ("host", it.host.as_str().into()),
+            ("user", it.user.as_str().into()),
+        ]),
+        Note::Mark(name) => map([("k", "mark".into()), ("text", name.as_str().into())]),
+        Note::Annotation { text, is_open } => map([("k", "annotation".into()), ("text", text.as_str().into()), ("open", (*is_open).into())]),
+        Note::Captured { trigger, groups, is_done } => map([
+            ("k", "captured".into()),
+            ("trigger", (*trigger as usize).into()),
+            ("groups", Json::List(groups.iter().map(|it| it.as_str().into()).collect())),
+            ("done", (*is_done).into()),
+        ]),
+        Note::Fold(rows) => map([("k", "fold".into()), ("rows", Json::List(rows.iter().map(|it| write_row(it)).collect()))]),
+        _ => return None,
+    })
+}
+
+fn read_note(json: &Json, columns: usize) -> Option<Note> {
+    let number = |name: &str| json.number(name).unwrap_or(0.0);
+    Some(match json.text("k").as_str() {
+        "command" => Note::Command(Command {
+            text: json.text("text"),
+            status: json.number("status").map(|it| it as i32),
+            started: number("started"),
+            ended: number("ended"),
+            folder: json.text("folder"),
+            host: json.text("host"),
+            user: json.text("user"),
+        }),
+        "mark" => Note::Mark(json.text("text")),
+        "annotation" => Note::Annotation { text: json.text("text"), is_open: json.is_on("open") },
+        "captured" => Note::Captured { trigger: number("trigger") as u32, groups: json.get("groups").map_or(Vec::new(), |it| it.items().iter().map(|it| it.plain()).collect()), is_done: json.is_on("done") },
+        "fold" => Note::Fold(json.get("rows").map_or(Vec::new(), |it| it.items().iter().map(|it| std::rc::Rc::new(read_row(it, columns))).collect())),
+        _ => return None,
+    })
+}
+
+/// A session's text and what is noted about it. `most` are the last lines that are kept.
+pub fn write_session(session: &Session, detail: Detail, most: usize) -> Json {
+    let note = session.note.as_ref().map_or(Json::Null, |it| {
+        let place = it.place.map_or(Json::Null, |(x, y, w, h)| Json::List([x, y, w, h].iter().map(|it| Json::from(*it as f64)).collect()));
+        map([("text", it.text.as_str().into()), ("place", place), ("collapsed", it.is_collapsed.into())])
+    });
+    let clipping = |it: &Clipping| map([("id", it.id.as_str().into()), ("kind", it.kind.as_str().into()), ("title", it.title.as_str().into()), ("detail", it.detail.as_str().into())]);
+    let mut json = map([
+        ("profile", session.profile.name.as_str().into()),
+        ("folder", folder_of(session).into()),
+        ("own", Json::Map(session.own.iter().map(|(name, value)| (name.clone(), value.as_str().into())).collect())),
+        ("name", session.name.as_str().into()),
+        ("tab_color", session.tab_color.map_or(Json::Null, |it| Json::from(format!("#{:06x}", it & 0xffffff)))),
+        ("note", note),
+        ("clippings", Json::List(session.clippings.iter().map(clipping).collect())),
+        ("vars", Json::Map(session.vars.iter().map(|it| (it.0.clone(), it.1.clone())).collect())),
+    ]);
+    if detail == Detail::Plain {
+        return json;
+    }
+    let (oldest, end) = session.screen.span();
+    // Full screen programs hide what was there before them.
+    let lines: Vec<&std::rc::Rc<Row>> = session.screen.main_lines().iter().collect();
+    let _ = (oldest, end);
+    let mut last = lines.len();
+    while last > 0 && lines[last - 1].used() == 0 && lines[last - 1].mark == 0 {
+        last -= 1;
+    }
+    let from = last.saturating_sub(most);
+    json.set("columns", session.screen.columns.into());
+    json.set("rows", Json::List(lines[from..last].iter().map(|it| write_row(it)).collect()));
+    json.set("notes", Json::Map(session.screen.notes.iter().filter_map(|(id, note)| Some((id.to_string(), write_note(note)?))).collect()));
+    json.set("title", session.title.as_str().into());
+    json.set("host", session.host.as_str().into());
+    json.set("user", session.user.as_str().into());
+    json.set("saved", clock().into());
+    if detail == Detail::Live {
+        json.set("uuid", session.uuid.as_str().into());
+        json.set("process", session.pty.as_ref().map_or(Json::Null, |it| it.process.into()));
+        json.set("modes", session.screen.modes_text().into());
+        json.set("prompt", (lines.len().saturating_sub(session.screen.rows) + session.screen.cursor.y).saturating_sub(from).into());
+        json.set("cursor", Json::List(vec![session.screen.cursor.x.into(), session.screen.cursor.y.into()]));
+    }
+    json
+}
+
+/// Takes away the prompt at the end, since the shell that goes on draws it again. A full screen program does that as well, but
+/// what is behind it stays as it was.
+pub fn cut_at_prompt(json: &mut Json) {
+    if json.text("modes").contains("?1049h") {
+        return;
+    }
+    let count = json.number("prompt").unwrap_or(f64::MAX).max(0.0) as usize;
+    let rows: Vec<Json> = json.get("rows").map_or(&[][..], |it| it.items()).iter().take(count).cloned().collect();
+    json.set("rows", Json::List(rows));
+}
+
+/// Fills a new session with what was written of another. The program in it isn't started here.
+pub fn read_session(session: &mut Session, json: &Json) {
+    session.name = json.text("name");
+    session.tab_color = crate::parser::parse_color(&json.text("tab_color"));
+    if let Some(note) = json.get("note").filter(|it| !it.text("text").is_empty()) {
+        let place: Vec<f32> = note.get("place").map_or(Vec::new(), |it| it.items().iter().filter_map(|it| it.as_number()).map(|it| it as f32).collect());
+        session.note = Some(Note2 { text: note.text("text"), place: if let [x, y, w, h] = place[..] { Some((x, y, w, h)) } else { None }, is_collapsed: note.is_on("collapsed") });
+    }
+    let clipping = |it: &Json| Clipping { id: it.text("id"), kind: it.text("kind"), title: it.text("title"), detail: it.text("detail") };
+    session.clippings = json.get("clippings").map_or(Vec::new(), |it| it.items().iter().map(clipping).collect());
+    session.vars = json.get("vars").map_or(BTreeMap::new(), |it| it.pairs().iter().cloned().collect());
+    let Some(rows) = json.get("rows").filter(|it| !it.items().is_empty()) else {
+        return;
+    };
+    let columns = json.number("columns").unwrap_or(80.0).max(2.0).min(10000.0) as usize;
+    let rows: Vec<std::rc::Rc<Row>> = rows.items().iter().map(|it| std::rc::Rc::new(read_row(it, columns))).collect();
+    let rows = if columns == session.screen.columns { rows } else { wrap_rows(&rows, session.screen.columns) };
+    let notes: Vec<(u32, Note)> = json.get("notes").map_or(&[][..], |it| it.pairs()).iter().filter_map(|(id, it)| Some((id.parse().ok()?, read_note(it, columns)?))).collect();
+    session.screen.put_before(rows, notes);
+    session.title = json.text("title");
+    session.printed += 1;
+}
+
+fn number(json: &Json, name: &str) -> f32 {
+    json.number(name).unwrap_or(0.0) as f32
+}
+
+impl App {
+    // ---- Arrangements ----
+
+    /// The open windows, with their tabs and panes.
+    pub fn arrangement(&self, detail: Detail) -> String {
+        (0..self.windows.len()).filter(|it| !self.windows[*it].is_hotkey || detail == Detail::Live).map(|it| self.window_lines(it, detail)).collect()
+    }
+
+    pub fn window_text(&self, index: usize) -> String {
+        self.window_lines(index, Detail::Plain)
+    }
+
+    fn window_lines(&self, index: usize, detail: Detail) -> String {
+        let window = &self.windows[index];
+        let about = map([
+            ("width", (window.width as f64).into()),
+            ("height", (window.height as f64).into()),
+            ("title", window.title_format.as_str().into()),
+            ("style", window.style.as_str().into()),
+            ("fixed", window.has_fixed_size.into()),
+            ("hotkey", window.is_hotkey.into()),
+            ("hotkey_of", Json::from(window.hotkey_of.clone())),
+            ("toolbelt", window.toolbelt.is_some().into()),
+        ]);
+        let mut text = format!("window {}\n", about.write());
+        for group in window.groups.iter() {
+            let about = map([("id", (group.id as usize).into()), ("name", group.name.as_str().into()), ("color", format!("#{:06x}", group.color & 0xffffff).into()), ("parent", (group.parent as usize).into()), ("collapsed", group.is_collapsed.into())]);
+            text.push_str(&format!("group {}\n", about.write()));
+        }
+        for (at, tab) in window.tabs.iter().enumerate() {
+            text.push_str(&self.tab_lines(tab, at == window.active, detail));
+        }
+        text
+    }
+
+    pub fn tab_text(&self, index: usize, at: usize) -> String {
+        self.tab_lines(&self.windows[index].tabs[at], true, Detail::Plain)
+    }
+
+    fn tab_lines(&self, tab: &Tab, is_active: bool, detail: Detail) -> String {
+        let about = map([("active", is_active.into()), ("title", tab.title.as_str().into()), ("group", (tab.group as usize).into()), ("pinned", tab.is_pinned.into()), ("zoomed", tab.is_zoomed.into()), ("hidden", tab.hides_floats.into())]);
+        let mut text = format!("tab {}\n", about.write());
+        if let Some(root) = &tab.root {
+            self.write_node(root, tab.active, detail, &mut text);
+        }
+        for float in tab.floats.iter() {
+            let mut json = self.pane_json(float.id, tab.active, detail);
+            for (name, value) in [("x", float.x), ("y", float.y), ("width", float.width), ("height", float.height)] {
+                json.set(name, (value as f64).into());
+            }
+            text.push_str(&format!("float {}\n", json.write()));
+        }
+        text
+    }
+
+    fn pane_json(&self, id: u64, active: u64, detail: Detail) -> Json {
+        let most = if detail == Detail::Live { 2000 } else { usize::MAX };
+        let mut json = self.sessions.get(&id).map_or(Json::Map(Vec::new()), |it| write_session(it, detail, most));
+        json.set("active", (id == active).into());
+        json
+    }
+
+    fn write_node(&self, node: &Node, active: u64, detail: Detail, text: &mut String) {
+        match node {
+            Node::Pane(id) => text.push_str(&format!("pane {}\n", self.pane_json(*id, active, detail).write())),
+            Node::Split { is_beside, share, parts } => {
+                text.push_str(&format!("split {} {}\n", if *is_beside { "beside" } else { "below" }, share));
+                self.write_node(&parts.0, active, detail, text);
+                self.write_node(&parts.1, active, detail, text);
+            }
+        }
+    }
+
+    /// Opens the windows of an arrangement by its name. Returns whether there were any.
+    pub fn restore(&mut self, name: &str) -> bool {
+        let text = std::fs::read_to_string(format!("{}/arrangements/{}", config::folder(), name)).unwrap_or(String::new());
+        self.restore_text(&text, false)
+    }
+
+    /// Opens windows from their lines, or puts all their tabs into the window in front.
+    pub fn restore_text(&mut self, text: &str, as_tabs: bool) -> bool {
+        let mut lines = text.lines().peekable();
+        let mut opened: Vec<usize> = Vec::new();
+        let front = if as_tabs { self.front_index() } else { None };
+        let mut groups: BTreeMap<u64, u64> = BTreeMap::new();
+        while let Some(line) = lines.next() {
+            let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let json = Json::read(rest);
+            match kind {
+                "window" => {
+                    // Older files have only two numbers.
+                    let old: Vec<f32> = rest.split(' ').filter_map(|it| it.parse().ok()).collect();
+                    let json = json.unwrap_or_else(|| map([("width", (old.first().copied().unwrap_or(800.0) as f64).into()), ("height", (old.get(1).copied().unwrap_or(500.0) as f64).into())]));
+                    if let Some(front) = front {
+                        opened = vec![front];
+                        continue;
+                    }
+                    let size = (number(&json, "width").max(160.0).min(8000.0), number(&json, "height").max(80.0).min(8000.0));
+                    let main = self.config.profiles[self.config.main].clone();
+                    let index = self.new_window(&main, Some(size));
+                    let window = &mut self.windows[index];
+                    window.title_format = json.text("title");
+                    window.has_fixed_size = json.is_on("fixed");
+                    window.is_hotkey = json.is_on("hotkey");
+                    window.hotkey_of = json.text("hotkey_of");
+                    let style = json.text("style");
+                    if !style.is_empty() {
+                        self.set_style(index, &style);
+                    }
+                    if json.is_on("toolbelt") {
+                        self.toggle_toolbelt(index);
+                    }
+                    opened.push(index);
+                }
+                "group" => {
+                    if let (Some(index), Some(json)) = (opened.last().copied(), json) {
+                        let id = self.next_id();
+                        let parent = groups.get(&(json.number("parent").unwrap_or(0.0) as u64)).copied().unwrap_or(0);
+                        groups.insert(json.number("id").unwrap_or(0.0) as u64, id);
+                        let color = crate::parser::parse_color(&json.text("color")).unwrap_or(0xff4a90e2);
+                        self.windows[index].groups.push(Group { id, name: json.text("name"), color, parent, is_collapsed: json.is_on("collapsed") });
+                    }
+                }
+                "tab" => {
+                    let Some(index) = opened.last().copied() else {
+                        continue;
+                    };
+                    let json = json.unwrap_or_else(|| map([("active", (rest == "1").into())]));
+                    self.read_tab(&mut lines, index, &json, &groups);
+                }
+                _ => {}
+            }
+        }
+        for index in opened.iter().rev() {
+            if self.windows[*index].tabs.is_empty() {
+                let window = self.windows.remove(*index);
+                self.requests.push(Request::Close(window.id));
+            } else if let Some(id) = self.active_id(*index) {
+                self.window_changed(id);
+            }
+        }
+        !opened.is_empty() && !self.windows.is_empty()
+    }
+
+    pub fn read_tab(&mut self, lines: &mut std::iter::Peekable<std::str::Lines>, index: usize, json: &Json, groups: &BTreeMap<u64, u64>) -> Option<u64> {
+        let mut active = 0;
+        let root = self.read_node(lines, index, &mut active)?;
+        let first = root.panes()[0];
+        let id = self.next_id();
+        let mut tab = Tab::new(id, root, if active == 0 { first } else { active });
+        tab.title = json.text("title");
+        tab.group = groups.get(&(json.number("group").unwrap_or(0.0) as u64)).copied().unwrap_or(0);
+        tab.is_pinned = json.is_on("pinned");
+        tab.is_zoomed = json.is_on("zoomed");
+        tab.hides_floats = json.is_on("hidden");
+        while let Some(line) = lines.next_if(|it| it.starts_with("float ")) {
+            let own = Json::read(&line[6..]).unwrap_or_default();
+            let session = self.open_saved(index, &own);
+            if let Some(it) = self.sessions.get_mut(&session) {
+                it.is_floating = true;
+            }
+            let share = |name: &str, usual: f64| own.number(name).unwrap_or(usual).max(0.0).min(1.0) as f32;
+            tab.floats.push(Float { id: session, x: share("x", 0.1), y: share("y", 0.1), width: share("width", 0.8).max(0.05), height: share("height", 0.8).max(0.05) });
+            if own.is_on("active") {
+                tab.active = session;
+            }
+        }
+        let window = &mut self.windows[index];
+        window.tabs.push(tab);
+        if json.is_on("active") {
+            window.active = window.tabs.len() - 1;
+        }
+        Some(id)
+    }
+
+    fn read_node(&mut self, lines: &mut std::iter::Peekable<std::str::Lines>, window: usize, active: &mut u64) -> Option<Node> {
+        let (kind, rest) = lines.next_if(|it| it.starts_with("pane ") || it.starts_with("split "))?.split_once(' ')?;
+        if kind == "pane" {
+            let json = Json::read(rest).unwrap_or_else(|| {
+                // As it was before: 1 for the active one, the profile, a tab and the folder.
+                let (first, second) = rest.split_once(' ').unwrap_or(("0", ""));
+                let (name, folder) = second.split_once('\t').unwrap_or((second, ""));
+                map([("active", (first == "1").into()), ("profile", name.into()), ("folder", folder.into())])
+            });
+            let id = self.open_saved(window, &json);
+            if json.is_on("active") {
+                *active = id;
+            }
+            return Some(Node::Pane(id));
+        }
+        let (first, second) = rest.split_once(' ')?;
+        let share = second.parse::<f32>().ok().filter(|it| it.is_finite()).unwrap_or(0.5).max(0.05).min(0.95);
+        // Half of a split is still a terminal.
+        let one = self.read_node(lines, window, active);
+        let two = self.read_node(lines, window, active);
+        match (one, two) {
+            (Some(one), Some(two)) => Some(Node::Split { is_beside: first == "beside", share, parts: Box::new((one, two)) }),
+            (one, two) => one.or(two),
+        }
+    }
+
+    /// A session like one that was written, with its text above a new shell, or with its old programs if they still run.
+    fn open_saved(&mut self, window: usize, json: &Json) -> u64 {
+        let own: BTreeMap<String, String> = json.get("own").map_or(BTreeMap::new(), |it| it.pairs().iter().map(|(name, value)| (name.clone(), value.plain())).collect());
+        let profile = self.config.with_own(&self.config.profile(&json.text("profile")), &own);
+        let folder = json.text("folder");
+        let folder = if std::path::Path::new(&folder).is_dir() { folder } else { home() };
+        self.next_own = own;
+        self.next_saved = Some(json.clone());
+        let id = self.start_session(window, &folder, &profile);
+        self.next_own.clear();
+        self.next_saved = None;
+        id
+    }
+
+    /// The same in a tab of its own.
+    pub fn open_saved_tab(&mut self, window: usize, json: &Json) {
+        let id = self.open_saved(window, json);
+        let tab = self.next_id();
+        self.windows[window].tabs.push(Tab::new(tab, Node::Pane(id), id));
+        self.window_changed(id);
+    }
+
+    // ---- Archives ----
+
+    pub fn archive(&mut self, id: u64, path: &str) -> bool {
+        let Some(session) = self.sessions.get(&id) else {
+            return false;
+        };
+        let is_ok = config::write_private(path, &write_session(session, Detail::Full, usize::MAX).write());
+        if is_ok {
+            let mut all = self.recent_archives();
+            all.retain(|it| it != path);
+            all.insert(0, String::from(path));
+            all.truncate(10);
+            config::write_private(&format!("{}/archives", config::state_folder()), &all.join("\n"));
+            self.menus_changed();
+        }
+        is_ok
+    }
+
+    /// Opens what was archived in a window of its own.
+    pub fn restore_archive(&mut self, path: &str) {
+        let Some(json) = std::fs::read_to_string(path).ok().and_then(|it| Json::read(&it)) else {
+            return self.show_alert("The archive can't be read", path, Vec::new());
+        };
+        let main = self.config.profiles[self.config.main].clone();
+        let index = self.new_window(&main, None);
+        let id = self.open_saved(index, &json);
+        let tab = self.next_id();
+        self.windows[index].tabs.push(Tab::new(tab, Node::Pane(id), id));
+        self.window_changed(id);
+    }
+
+    /// Where a session goes when it closes, if its profile wants that.
+    fn archive_closed(&mut self, id: u64) {
+        let Some(profile) = self.sessions.get(&id).map(|it| it.profile.clone()).filter(|it| it.values.is_on("archive")) else {
+            return;
+        };
+        let folder = archive_folder(&profile);
+        let _ = std::fs::create_dir_all(&folder);
+        let name = format!("{}/{} {}.ot2archive", folder, crate::app::spell_date(clock(), "%Y-%m-%d %H.%M.%S"), profile.name.replace('/', " "));
+        self.archive(id, &name);
+    }
+
+    // ---- Closing, and undoing it ----
+
+    /// How long closed sessions can come back.
+    fn grace(&self, sessions: &[u64]) -> f64 {
+        sessions.iter().filter_map(|id| self.sessions.get(id)).filter(|it| it.ended.is_none() && it.pty.is_some()).map(|it| it.profile.values.number("undo_seconds", 0.0, 3600.0)).fold(0.0, f64::max)
+    }
+
+    pub fn close(&mut self, index: usize, what: Closing) {
+        if what == Closing::App {
+            return self.close_all();
+        }
+        self.windows[index].question = None;
+        self.windows[index].is_stale = true;
+        let now = self.now();
+        let window = &self.windows[index];
+        let (window_id, size) = (window.id, (window.width, window.height));
+        if let Closing::Pane(id) = what {
+            let tab = window.tabs.iter().find(|it| panes_of(it).contains(&id));
+            // The only pane of a tab is as much as the tab.
+            let is_alone = tab.map_or(true, |it| panes_of(it).len() == 1);
+            if !is_alone {
+                self.tmux_closed(&[id]);
+                let wait = self.grace(&[id]);
+                let kept = tab_copy(&self.windows[index], id);
+                self.take_pane(id);
+                if let (Some((tab, root)), true) = (kept, wait > 0.0) {
+                    self.closed.push(Closed { time: now, until: now + wait, window: window_id, size, tabs: Vec::new(), pane: Some((tab, root, id)), groups: Vec::new() });
+                } else {
+                    self.end_session(id);
+                }
+                self.menus_changed();
+                return;
+            }
+        }
+        let window = &self.windows[index];
+        let active = window.active;
+        let wanted: Vec<u64> = match what {
+            Closing::Pane(id) => window.tabs.iter().filter(|it| panes_of(it).contains(&id)).map(|it| it.id).collect(),
+            Closing::Tab(tab) => vec![tab],
+            Closing::Group(group) => window.tabs.iter().filter(|it| window.is_in_group(it.group, group)).map(|it| it.id).collect(),
+            Closing::Others(tab) => window.tabs.iter().filter(|it| it.id != tab && !it.is_pinned).map(|it| it.id).collect(),
+            Closing::After(tab) => window.tabs.iter().skip_while(|it| it.id != tab).skip(1).filter(|it| !it.is_pinned).map(|it| it.id).collect(),
+            _ => window.tabs.iter().map(|it| it.id).collect(),
+        };
+        let sessions: Vec<u64> = window.tabs.iter().filter(|it| wanted.contains(&it.id)).flat_map(panes_of).collect();
+        self.tmux_closed(&sessions);
+        let is_last = wanted.len() == self.windows[index].tabs.len() && self.windows.len() == 1;
+        let wait = if is_last { 0.0 } else { self.grace(&sessions) };
+        let shown = self.windows[index].tabs.get(active).map(|it| it.id);
+        let mut taken: Vec<(usize, Tab)> = Vec::new();
+        let mut at = 0;
+        let window = &mut self.windows[index];
+        window.drag = crate::app::Drag::None;
+        window.is_finding = false;
+        window.link = None;
+        while at < window.tabs.len() {
+            if wanted.contains(&window.tabs[at].id) {
+                let tab = window.tabs.remove(at);
+                taken.push((at + taken.len(), tab));
+            } else {
+                at += 1;
+            }
+        }
+        let place = shown.and_then(|id| window.tabs.iter().position(|it| it.id == id));
+        window.active = place.unwrap_or(active.min(window.tabs.len()).saturating_sub(place.is_none() as usize));
+        let groups = window.groups.clone();
+        if wait > 0.0 {
+            self.closed.push(Closed { time: now, until: now + wait, window: window_id, size, tabs: taken, pane: None, groups });
+            sessions.iter().for_each(|it| self.close_boards_of(*it));
+        } else {
+            sessions.iter().for_each(|it| self.end_session(*it));
+        }
+        self.tidy_groups(index);
+        self.after_leaving(index);
+    }
+
+    /// A window has fewer tabs or panes now, and closes if nothing is left.
+    pub fn after_leaving(&mut self, index: usize) {
+        if self.windows[index].tabs.is_empty() {
+            let window = self.windows.remove(index);
+            if let Some(board) = window.toolbelt {
+                self.forget_board(board);
+            }
+            self.requests.push(Request::Close(window.id));
+            if self.windows.is_empty() {
+                self.close_panel();
+                if !self.config.is_on("quit_when_closed") && !self.is_quiet {
+                    // The host stays as long as it has a reason to.
+                    self.requests.push(Request::Hide(true));
+                }
+            }
+        } else {
+            self.arrange(index);
+            self.refresh_title(index);
+        }
+        self.menus_changed();
+    }
+
+    /// Takes a pane out of its tab. Its session goes on.
+    pub fn take_pane(&mut self, id: u64) {
+        self.close_boards_of(id);
+        for index in 0..self.windows.len() {
+            let window = &mut self.windows[index];
+            let Some(at) = window.tabs.iter().position(|tab| panes_of(tab).contains(&id)) else {
+                continue;
+            };
+            window.is_stale = true;
+            window.is_finding = false;
+            window.drag = crate::app::Drag::None;
+            window.link = None;
+            window.shown.retain(|it| it.id != id);
+            let tab = &mut window.tabs[at];
+            tab.floats.retain(|it| it.id != id);
+            tab.order.retain(|it| *it != id);
+            tab.root = tab.root.take().and_then(|root| root.without(id));
+            tab.is_zoomed = false;
+            if tab.root.is_none() && !tab.floats.is_empty() {
+                // Something has to be below the floating ones.
+                let float = tab.floats.remove(0);
+                tab.root = Some(Node::Pane(float.id));
+                if let Some(session) = self.sessions.get_mut(&float.id) {
+                    session.is_floating = false;
+                }
+            }
+            let tab = &mut window.tabs[at];
+            match &tab.root {
+                Some(root) => {
+                    if tab.active == id {
+                        tab.active = tab.order.last().copied().unwrap_or(root.panes()[0]);
+                    }
+                }
+                None => {
+                    window.tabs.remove(at);
+                    if window.active > at || window.active >= window.tabs.len() {
+                        window.active = window.active.saturating_sub(1);
+                    }
+                }
+            }
+            self.tidy_groups(index);
+            self.after_leaving(index);
+            break;
+        }
+    }
+
+    /// Ends a session for good.
+    pub fn end_session(&mut self, id: u64) {
+        self.archive_closed(id);
+        self.close_boards_of(id);
+        self.happened(id, "ended", &[]);
+        self.server_event("session_ended", &[("session", self.name_of_session(id))]);
+        self.left_workgroup(id);
+        if let Some(mut session) = self.sessions.remove(&id) {
+            session.stop_log();
+            if let Some(mut pipe) = session.coprocess.take() {
+                self.requests.push(Request::Watch(pipe.output, false));
+                pipe.close();
+                self.leaving.push(pipe.process);
+            }
+            if let Some(pty) = &mut session.pty {
+                self.requests.push(Request::Watch(pty.fd, false));
+                self.requests.push(Request::Watch(pty.end, false));
+                pty.close();
+                self.leaving.push(pty.process);
+            }
+            if session.web.is_some() {
+                self.requests.push(Request::Web(0, id, String::from("close")));
+            }
+        }
+        self.buried.retain(|it| *it != id);
+        self.notices.retain(|it| it.session != id);
+        self.is_fresh = false;
+    }
+
+    /// Closes a pane at once, since its program has ended.
+    pub fn close_pane(&mut self, id: u64) {
+        self.before_leaving(id);
+        self.take_pane(id);
+        self.end_session(id);
+        self.menus_changed();
+    }
+
+    /// Ends what was closed long enough ago. Returns when the next one is due.
+    pub fn forget_closed(&mut self, now: f64) -> Option<f64> {
+        let mut at = 0;
+        while at < self.closed.len() {
+            if self.closed[at].until > now {
+                at += 1;
+                continue;
+            }
+            let closed = self.closed.remove(at);
+            let sessions: Vec<u64> = closed.tabs.iter().flat_map(|it| panes_of(&it.1)).chain(closed.pane.map(|it| it.2)).collect();
+            sessions.into_iter().for_each(|it| self.end_session(it));
+            self.menus_changed();
+        }
+        self.closed.iter().map(|it| it.until).reduce(f64::min)
+    }
+
+    /// Brings back what was closed last.
+    pub fn undo_close(&mut self) {
+        let Some(closed) = self.closed.pop() else {
+            // Its archive is as good as it gets.
+            if let Some(path) = self.recent_archives().first().cloned().filter(|_| self.config.profiles.iter().any(|it| it.values.is_on("archive"))) {
+                self.restore_archive(&path);
+            }
+            return;
+        };
+        if let Some((tab, root, id)) = closed.pane {
+            if let Some((index, at)) = self.tab_place(tab) {
+                let own = &mut self.windows[index].tabs[at];
+                let now: Vec<u64> = panes_of(own);
+                let before = root.panes();
+                // The panes are as before if none has come or gone since. Otherwise it goes beside the active one.
+                let is_same = before.iter().all(|it| *it == id || now.contains(it)) && now.iter().all(|it| before.contains(it) || own.floats.iter().any(|float| float.id == *it));
+                if is_same {
+                    own.root = Some(root);
+                } else {
+                    let active = own.active;
+                    own.root.as_mut().map(|it| it.split(active, id, true));
+                }
+                own.active = id;
+                self.windows[index].active = at;
+                self.window_changed(id);
+            } else {
+                // Its tab is gone by now.
+                let main = self.config.profiles[self.config.main].clone();
+                let index = match self.window(closed.window).or(self.front_index()) {
+                    Some(index) => index,
+                    None => self.new_window(&main, Some(closed.size)),
+                };
+                let tab = self.next_id();
+                self.windows[index].tabs.push(Tab::new(tab, Node::Pane(id), id));
+                self.windows[index].active = self.windows[index].tabs.len() - 1;
+                self.window_changed(id);
+            }
+            return;
+        }
+        let index = match self.window(closed.window) {
+            Some(index) => index,
+            None => {
+                let main = self.config.profiles[self.config.main].clone();
+                let index = self.new_window(&main, Some(closed.size));
+                self.windows[index].groups = closed.groups.clone();
+                index
+            }
+        };
+        let mut last = 0;
+        for (at, tab) in closed.tabs {
+            let window = &mut self.windows[index];
+            if let Some(group) = closed.groups.iter().find(|it| it.id == tab.group) {
+                if !window.groups.iter().any(|it| it.id == group.id) {
+                    window.groups.push(group.clone());
+                }
+            }
+            let at = at.min(window.tabs.len());
+            last = tab.active;
+            window.tabs.insert(at, tab);
+            window.active = at;
+        }
+        self.windows[index].is_stale = true;
+        self.window_changed(last);
+    }
+
+    // ---- Buried sessions ----
+
+    pub fn bury(&mut self, id: u64) {
+        let is_last = self.windows.len() == 1 && self.windows[0].tabs.iter().map(|it| panes_of(it).len()).sum::<usize>() == 1;
+        if is_last {
+            return self.say(id, "The last session can't be buried.");
+        }
+        self.take_pane(id);
+        self.buried.push(id);
+        self.menus_changed();
+    }
+
+    pub fn unbury(&mut self, id: u64) {
+        let Some(at) = self.buried.iter().position(|it| *it == id) else {
+            return;
+        };
+        self.buried.remove(at);
+        let index = match self.front_index() {
+            Some(index) => index,
+            None => {
+                let main = self.config.profiles[self.config.main].clone();
+                self.new_window(&main, None)
+            }
+        };
+        let tab = self.next_id();
+        let window = &mut self.windows[index];
+        window.tabs.push(Tab::new(tab, Node::Pane(id), id));
+        window.active = window.tabs.len() - 1;
+        self.window_changed(id);
+    }
+
+    // ---- After the app has ended ----
+
+    /// Writes all windows now and then, so that they can come back after a crash. At a usual end, only their text does, if
+    /// the settings want that.
+    pub fn autosave(&mut self, is_end: bool) {
+        if self.is_quiet || !self.config.is_on("restore_sessions") {
+            return;
+        }
+        let path = format!("{}/windows-{}", config::state_folder(), std::process::id());
+        if is_end && self.config.is_on("quit_kills_jobs") && self.config.values.get("startup") != "last" {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let text = self.arrangement(if is_end && self.config.is_on("quit_kills_jobs") { Detail::Full } else { Detail::Live });
+        let path = if is_end { format!("{}/windows-last", config::state_folder()) } else { path };
+        config::write_private(&path, &text);
+        if is_end {
+            let _ = std::fs::remove_file(format!("{}/windows-{}", config::state_folder(), std::process::id()));
+        }
+    }
+
+    /// Windows that an openTerm2 has left behind that isn't there any more.
+    pub fn restore_last(&mut self) -> bool {
+        let folder = config::state_folder();
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|it| it.path()).collect();
+        found.retain(|it| {
+            let name = it.file_name().and_then(|it| it.to_str()).and_then(|it| it.strip_prefix("windows-"));
+            name.map_or(false, |it| it == "last" && (self.config.values.get("startup") == "last" || !self.orphans.is_empty()) || it.parse::<u32>().map_or(false, |pid| !std::path::Path::new(&format!("/proc/{}", pid)).exists()))
+        });
+        let mut has_any = false;
+        for path in found {
+            let text = std::fs::read_to_string(&path).unwrap_or(String::new());
+            let _ = std::fs::remove_file(&path);
+            has_any = self.restore_text(&text, false) || has_any;
+        }
+        has_any
+    }
+}
+
+fn archive_folder(profile: &Profile) -> String {
+    let own = profile.values.get("archive_folder");
+    config::full_path(if own.is_empty() { "~/.local/state/openterm2/archives" } else { own })
+}
+
+/// A tab and its panes as they are, for bringing one of them back.
+fn tab_copy(window: &crate::app::Window, id: u64) -> Option<(u64, Node)> {
+    let tab = window.tabs.iter().find(|it| panes_of(it).contains(&id))?;
+    Some((tab.id, tab.root.clone()?))
+}

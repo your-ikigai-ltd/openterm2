@@ -1,0 +1,244 @@
+//! The user's scripts: programs in a folder that are in the menu, and what they add to the app. How they talk with it is in
+//! server.rt and docs/api.md.
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+
+use crate::app::{App, data_folder, spell_date};
+use crate::config;
+use crate::errands::Task;
+use crate::json::Json;
+use crate::paste::shell_word;
+use crate::session::clock;
+use crate::vars::About;
+
+/// A function that a script offers.
+#[derive(Clone, Debug)]
+pub struct Function {
+    /// The connection of its script.
+    pub client: u64,
+    pub name: String,
+    pub parameters: Vec<String>,
+    /// Expressions for parameters that a call leaves out.
+    pub defaults: Vec<(String, String)>,
+    pub timeout: f64,
+    /// "function", "title", "status_bar" or "menu".
+    pub role: String,
+    pub title: String,
+    pub id: String,
+    pub component: Json,
+    pub on_click: String,
+    /// What it said last for each session, with what it was asked then, and when.
+    pub shown: HashMap<u64, (Json, String, f64)>,
+}
+
+#[derive(Default)]
+pub struct Scripts {
+    pub running: Vec<String>,
+    pub log: Vec<String>,
+    pub functions: Vec<Function>,
+}
+
+impl Scripts {
+    pub fn say(&mut self, text: &str) {
+        self.log.push(String::from(text));
+        // Nobody reads more, and a script may run for weeks.
+        if self.log.len() > 6000 {
+            self.log.drain(..1000);
+        }
+    }
+
+    pub fn ended(&mut self, name: &str) {
+        if let Some(at) = self.running.iter().position(|it| it == name) {
+            self.running.remove(at);
+        }
+        self.say(&format!("{} {} has ended", spell_date(clock(), "%H:%M:%S"), name.rsplit('/').next().unwrap_or(name)));
+    }
+
+    /// Components for the status bar that scripts have: their names, and what to call them.
+    pub fn components(&self) -> Vec<(String, String)> {
+        self.functions.iter().filter(|it| it.role == "status_bar").map(|it| (it.id.clone(), it.component.text("description"))).collect()
+    }
+
+    /// What such a component shows now, and whether it has an icon.
+    pub fn component(&self, session: u64, id: &str) -> Option<(String, bool)> {
+        let own = self.functions.iter().find(|it| it.role == "status_bar" && it.id == id)?;
+        let text = own.shown.get(&session).map_or(String::new(), |it| match &it.0 {
+            // Of several, the longest is what it would like to show. The bar shortens it.
+            Json::List(all) => all.iter().filter_map(|it| it.as_text()).max_by_key(|it| it.chars().count()).map_or(String::new(), String::from),
+            other => other.plain(),
+        });
+        let has_icon = own.component.get("icons").map_or(false, |it| !it.items().is_empty());
+        Some((text, has_icon))
+    }
+}
+
+pub fn folder() -> String {
+    format!("{}/scripts", config::folder())
+}
+
+/// Whether a file can be started: Python, or anything that may be run.
+fn is_script(path: &std::path::Path) -> bool {
+    let name = path.file_name().and_then(|it| it.to_str()).unwrap_or("");
+    if name.starts_with('.') || !path.is_file() {
+        return false;
+    }
+    name.ends_with(".py") || path.metadata().map_or(false, |it| it.permissions().mode() & 0o111 != 0)
+}
+
+fn scripts_in(folder: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        // A script with more files is a folder with its main one in it, under the same name.
+        let inner = path.file_name().and_then(|it| it.to_str()).map(|it| path.join(format!("{}.py", it)));
+        if is_script(&path) {
+            all.extend(path.to_str().map(String::from));
+        } else if let Some(inner) = inner.filter(|it| is_script(it)) {
+            all.extend(inner.to_str().map(String::from));
+        }
+    }
+    all.sort_by_key(|it| it.to_lowercase());
+    all
+}
+
+/// All scripts of the user, by their paths.
+pub fn all() -> Vec<String> {
+    let mut all = scripts_in(&folder());
+    all.extend(scripts_in(&format!("{}/AutoLaunch", folder())));
+    all
+}
+
+impl App {
+    pub fn start_script(&mut self, path: &str) {
+        if !is_script(std::path::Path::new(path)) {
+            return self.show_alert("There is no such script", path, Vec::new());
+        }
+        if self.scripts.running.iter().any(|it| it == path) {
+            return self.log_problem(&format!("{} is running already", path));
+        }
+        let command = if path.ends_with(".py") { vec![String::from("python3"), String::from("-u"), String::from(path)] } else { vec![String::from(path)] };
+        let python = std::env::var("PYTHONPATH").ok().filter(|it| !it.is_empty()).map_or(String::new(), |it| format!("{}:", it));
+        let mut more = self.front_session().map_or(Vec::new(), |it| self.session_environment(it));
+        more.push((String::from("PYTHONPATH"), Some(format!("{}{}/python", python, data_folder()))));
+        let home = crate::app::home();
+        if self.run_errand_with(&command, &home, Task::Script(String::from(path)), None, &more) {
+            self.scripts.running.push(String::from(path));
+            self.scripts.say(&format!("{} {} has started", spell_date(clock(), "%H:%M:%S"), path));
+        } else {
+            self.show_alert("The script can't be started", path, Vec::new());
+        }
+        self.is_fresh = false;
+        self.menus_changed();
+    }
+
+    /// Those that start with the app.
+    pub fn start_own_scripts(&mut self) {
+        if self.config.is_on("api") {
+            scripts_in(&format!("{}/AutoLaunch", folder())).iter().for_each(|it| self.start_script(it));
+        }
+    }
+
+    pub fn stop_script(&mut self, path: &str) {
+        for errand in self.errands.iter().filter(|it| it.task == Task::Script(String::from(path))) {
+            crate::procs::send_signal(errand.pipe.process, 15);
+        }
+    }
+
+    pub fn new_script(&mut self, name: &str) {
+        let name: String = name.trim().chars().filter(|it| !matches!(it, '/' | '\0')).collect();
+        if name.is_empty() || name.starts_with('.') {
+            return;
+        }
+        let path = format!("{}/{}{}", folder(), name, if name.ends_with(".py") { "" } else { ".py" });
+        if !std::path::Path::new(&path).exists() {
+            let _ = std::fs::create_dir_all(folder());
+            config::write_file(&path, NEW);
+        }
+        self.run_in_window(&format!("${{EDITOR:-vi}} {}", shell_word(&path)), false);
+        self.menus_changed();
+    }
+
+    /// Calls a function of a script from an expression. Its answer comes later, so nobody here can wait for it.
+    pub fn call_script(&mut self, about: About, name: &str, arguments: &[(String, Json)]) -> Result<Json, String> {
+        let Some(at) = self.find_function(name, arguments) else {
+            return Err(format!("there is no function “{}”. Is its script running?", name));
+        };
+        self.call_function(at, about, arguments, crate::server::Answer::Nobody).map(|_| Json::Null)
+    }
+
+    /// The function with this name that takes these arguments.
+    pub fn find_function(&self, name: &str, arguments: &[(String, Json)]) -> Option<usize> {
+        self.scripts.functions.iter().position(|it| {
+            it.name == name
+                && arguments.iter().all(|own| it.parameters.contains(&own.0))
+                && it.parameters.iter().all(|own| arguments.iter().any(|given| given.0 == *own) || it.defaults.iter().any(|given| given.0 == *own))
+        })
+    }
+
+    pub fn custom_sequence(&mut self, id: u64, name: &str, payload: &str) {
+        let session = self.name_of_session(id);
+        self.server_event("custom", &[("session", session), ("id", Json::from(name)), ("text", Json::from(payload))]);
+    }
+
+    /// A component of a script in the status bar was clicked.
+    pub fn scripts_clicked(&mut self, session: u64, id: &str) {
+        let name = self.scripts.functions.iter().find(|it| it.role == "status_bar" && it.id == id).map(|it| it.on_click.clone()).filter(|it| !it.is_empty());
+        if let Some(name) = name {
+            let uuid = self.name_of_session(session);
+            if let Err(why) = self.call_script(About::Session(session), &name, &[(String::from("session_id"), uuid)]) {
+                self.log_problem(&why);
+            }
+        }
+    }
+
+    /// Asks the functions for titles and status bars again, if what they depend on has changed or their time has come.
+    pub fn ask_shown_functions(&mut self) {
+        let now = self.now();
+        for at in 0..self.scripts.functions.len() {
+            let own = &self.scripts.functions[at];
+            if !matches!(own.role.as_str(), "title" | "status_bar") {
+                continue;
+            }
+            let (role, id, every) = (own.role.clone(), own.id.clone(), own.component.number("cadence").unwrap_or(f64::MAX));
+            let uses = |session: &crate::session::Session| match role.as_str() {
+                "title" => session.profile.values.get("title_function") == id,
+                _ => session.profile.values.is_on("status_bar") && session.profile.values.get("status_components").contains(&id),
+            };
+            let sessions: Vec<u64> = self.sessions.iter().filter(|it| uses(it.1)).map(|it| *it.0).collect();
+            for session in sessions {
+                let Ok(arguments) = self.arguments_of(at, About::Session(session), &[]) else {
+                    continue;
+                };
+                let asked = Json::Map(arguments).write();
+                let function = &mut self.scripts.functions[at];
+                let entry = function.shown.entry(session).or_insert((Json::Null, String::new(), 0.0));
+                if entry.1 == asked && now - entry.2 < every {
+                    continue;
+                }
+                (entry.1, entry.2) = (asked, now);
+                if let Err(why) = self.call_function(at, About::Session(session), &[], crate::server::Answer::Shown(id.clone(), session)) {
+                    self.log_problem(&why);
+                }
+            }
+        }
+    }
+}
+
+/// What a new script starts with.
+const NEW: &str = "#!/usr/bin/env python3
+\"\"\"Opens a tab. docs/api.md, which came with openTerm2, has everything else that a script can do.\"\"\"
+import openterm2
+
+
+async def main(connection):
+    app = await openterm2.async_get_app(connection)
+    window = app.current_terminal_window
+    if window is None:
+        print('There is no window')
+    else:
+        await window.async_create_tab()
+
+
+openterm2.run_until_complete(main)
+";

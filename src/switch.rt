@@ -1,0 +1,258 @@
+//! Going through the tabs of a window by how recently they were used: Control and Tab. While Control is held, a list shows
+//! them, with a small picture of the one that comes next. Letting go turns to it, so that a short press goes to and fro.
+
+use crate::app::{App, Hit, Window, panes_of, short_folder, spell_time};
+use crate::draw;
+use crate::keys;
+use crate::layout::Area;
+use crate::paint::Picture;
+use std::collections::HashMap;
+
+/// How long the keys are held before the list comes. Who only taps doesn't want to see it.
+const PATIENCE: f64 = 0.16;
+const ROW: f32 = 42.0;
+const LIST: f32 = 300.0;
+const SIDE: f32 = 270.0;
+const EDGE: f32 = 8.0;
+
+pub struct Switching {
+    pub window: u64,
+    /// The tabs, the last used first. It stays as it is while the keys are held.
+    order: Vec<u64>,
+    at: usize,
+    since: f64,
+    /// What has to stay held, as the bits of `keys`.
+    held: u32,
+    pub is_shown: bool,
+    pictures: HashMap<u64, Picture>,
+}
+
+/// The bit of a key that is held with others, or 0.
+fn bit_of(sym: u32) -> u32 {
+    match sym {
+        0xffe3 | 0xffe4 => keys::CONTROL,
+        0xffe7..=0xffea => keys::ALT,
+        0xffeb | 0xffec => keys::LOGO,
+        _ => 0,
+    }
+}
+
+/// A smaller copy, in which each pixel is the middle of those that it stands for.
+pub fn shrink(from: &Picture, width: usize, height: usize) -> Picture {
+    let mut to = Picture::new(width.max(1), height.max(1));
+    for y in 0..to.height {
+        let (top, bottom) = (y * from.height / to.height, ((y + 1) * from.height / to.height).max(y * from.height / to.height + 1).min(from.height));
+        for x in 0..to.width {
+            let (left, right) = (x * from.width / to.width, ((x + 1) * from.width / to.width).max(x * from.width / to.width + 1).min(from.width));
+            let mut sums = [0u32; 4];
+            for row in top..bottom {
+                for pixel in &from.pixels[row * from.width + left..row * from.width + right] {
+                    for (at, sum) in sums.iter_mut().enumerate() {
+                        *sum += pixel >> (at * 8) & 255;
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)).max(1) as u32;
+            to.pixels[y * to.width + x] = sums.iter().enumerate().fold(0, |all, (at, sum)| all | (sum / count) << (at * 8));
+        }
+    }
+    to
+}
+
+/// The rows to show if not all have room, so that `at` is among them.
+pub fn rows_around(at: usize, count: usize, room: usize) -> std::ops::Range<usize> {
+    let room = room.max(1).min(count);
+    let from = (at + room / 2 + 1).saturating_sub(room).min(count - room);
+    from..from + room
+}
+
+impl App {
+    /// The tabs that can be seen, the one in front first and then the last used ones.
+    fn tabs_by_use(&self, index: usize) -> Vec<u64> {
+        let window = &self.windows[index];
+        let mut all: Vec<(usize, f64, u64)> = window.tabs.iter().enumerate().filter(|it| it.0 == window.active || !window.is_folded(it.0)).map(|(at, tab)| (at, tab.used, tab.id)).collect();
+        all.sort_by(|a, b| (b.0 == window.active).cmp(&(a.0 == window.active)).then(b.1.total_cmp(&a.1)));
+        all.into_iter().map(|it| it.2).collect()
+    }
+
+    pub fn switch_tab(&mut self, index: usize, is_back: bool) {
+        let window = self.windows[index].id;
+        if self.switching.as_ref().map_or(true, |it| it.window != window) {
+            let order = self.tabs_by_use(index);
+            // From the menu nothing is held, so there is nothing to wait for.
+            let held = std::mem::take(&mut self.held) & (keys::CONTROL | keys::ALT | keys::LOGO);
+            self.switching = Some(Switching { window, order, at: 0, since: self.now(), held, is_shown: false, pictures: HashMap::new() });
+        }
+        self.step_switch(is_back);
+        if self.switching.as_ref().map_or(false, |it| it.held == 0) {
+            self.end_switch(true);
+        }
+    }
+
+    fn step_switch(&mut self, is_back: bool) {
+        let shows_list = self.config.is_on("tab_switcher");
+        let Some(own) = self.switching.as_mut().filter(|it| !it.order.is_empty()) else {
+            return;
+        };
+        let count = own.order.len();
+        own.at = (own.at + if is_back { count - 1 } else { 1 }) % count;
+        let (window, tab) = (own.window, own.order[own.at]);
+        if !shows_list {
+            self.show_tab_by_id(tab);
+        }
+        self.redraw_switch(window);
+    }
+
+    /// Goes on with a key while the others are held. Returns whether that was all it was for.
+    pub fn switch_key(&mut self, index: usize, sym: u32, held: u32) -> bool {
+        let Some(own) = self.switching.as_ref().filter(|it| it.window == self.windows[index].id) else {
+            return false;
+        };
+        if keys::is_modifier(sym) {
+            return true;
+        }
+        if held & own.held != own.held {
+            // Nobody said that they were let go.
+            self.end_switch(true);
+            return false;
+        }
+        match sym {
+            keys::ESCAPE => self.end_switch(false),
+            keys::RETURN | keys::PAD_RETURN => self.end_switch(true),
+            keys::UP | keys::LEFT => self.step_switch(true),
+            keys::DOWN | keys::RIGHT => self.step_switch(false),
+            keys::TAB | keys::BACK_TAB => return false,
+            _ => {
+                self.end_switch(true);
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn switch_released(&mut self, sym: u32) {
+        if self.switching.as_ref().map_or(false, |it| it.held & bit_of(sym) != 0) {
+            self.end_switch(true);
+        }
+    }
+
+    /// Ends it, and turns to the chosen tab or stays with the one from before.
+    pub fn end_switch(&mut self, is_chosen: bool) {
+        let Some(own) = self.switching.take() else {
+            return;
+        };
+        if let Some(tab) = own.order.get(if is_chosen { own.at } else { 0 }) {
+            self.show_tab_by_id(*tab);
+        }
+        self.redraw_switch(own.window);
+    }
+
+    fn redraw_switch(&mut self, window: u64) {
+        if let Some(index) = self.window(window) {
+            self.windows[index].is_stale = true;
+            self.redraw(index);
+        }
+    }
+
+    /// The pointer is on a row, or was pressed there.
+    pub fn point_switch(&mut self, at: usize, is_pressed: bool) {
+        let Some(own) = self.switching.as_mut().filter(|it| at < it.order.len()) else {
+            return;
+        };
+        let (window, is_new) = (own.window, own.at != at);
+        own.at = at;
+        if is_pressed {
+            self.end_switch(true);
+        } else if is_new {
+            self.redraw_switch(window);
+        }
+    }
+
+    /// Notes which tabs are looked at, and shows the list in time. Returns when to come back for that.
+    pub fn plan_switch(&mut self, now: f64) -> Option<f64> {
+        for window in self.windows.iter_mut().filter(|it| it.has_focus || it.tabs.len() == 1) {
+            let active = window.active;
+            if let Some(tab) = window.tabs.get_mut(active) {
+                tab.used = now;
+            }
+        }
+        let shows_list = self.config.is_on("tab_switcher");
+        let known: Vec<u64> = self.windows.iter().map(|it| it.id).collect();
+        self.switching = self.switching.take().filter(|it| known.contains(&it.window));
+        let own = self.switching.as_mut().filter(|it| shows_list && !it.is_shown)?;
+        if now < own.since + PATIENCE {
+            return Some(own.since + PATIENCE);
+        }
+        own.is_shown = true;
+        let window = own.window;
+        self.redraw_switch(window);
+        None
+    }
+
+    /// The list over the middle of a window, with where its rows are.
+    pub fn draw_switch(&mut self, index: usize) -> Option<(Picture, Area, Vec<(Area, Hit)>)> {
+        let id = self.windows[index].id;
+        let (order, at) = self.switching.as_ref().filter(|it| it.is_shown && it.window == id).map(|it| (it.order.clone(), it.at))?;
+        let (width, height, scale) = (self.windows[index].width, self.windows[index].height, self.windows[index].scale);
+        let has_picture = width >= LIST + SIDE + 40.0;
+        let list = LIST.min(width - 24.0).max(120.0);
+        let rows = rows_around(at, order.len(), ((height - 60.0) / ROW).max(1.0) as usize);
+        let (wide, mut tall) = (list + if has_picture { SIDE } else { 0.0 }, rows.len() as f32 * ROW + 2.0 * EDGE);
+        let share = height / width.max(1.0);
+        let small = (SIDE - EDGE, ((SIDE - EDGE) * share).min(height - 60.0));
+        if has_picture {
+            tall = tall.max(small.1 + 2.0 * EDGE);
+        }
+        let chosen = order[at];
+        if has_picture && !self.switching.as_ref().map_or(true, |it| it.pictures.contains_key(&chosen)) {
+            let place = self.windows[index].tabs.iter().position(|it| it.id == chosen)?;
+            let whole = self.picture_of_tab(index, place);
+            let small = shrink(&whole, (small.0 * scale) as usize, (small.1 * scale) as usize);
+            self.switching.as_mut()?.pictures.insert(chosen, small);
+        }
+        let now = self.now();
+        let mut picture = draw::panel(&self.palette, wide, tall, scale);
+        let area = Area { x: ((width - wide) / 2.0 * scale).max(0.0) as i32, y: ((height - tall) / 2.0 * scale).max(0.0) as i32, width: picture.width as i32, height: picture.height as i32 };
+        let mut hits = vec![(area, Hit::Nothing)];
+        for (row, own) in rows.clone().enumerate() {
+            let Some(place) = self.windows[index].tabs.iter().position(|it| it.id == order[own]) else {
+                continue;
+            };
+            let title = self.tab_title(index, place);
+            let (label, palette) = (&self.label, &self.palette);
+            let tab = &self.windows[index].tabs[place];
+            let top = EDGE + row as f32 * ROW;
+            let is_chosen = own == at;
+            if is_chosen {
+                picture.round(EDGE * scale, top * scale, (list - 2.0 * EDGE) * scale, (ROW - 2.0) * scale, [8.0 * scale; 4], palette.accent & 0xffffff | 0x40000000);
+            }
+            let has_news = panes_of(tab).iter().any(|it| self.sessions.get(it).map_or(false, |it| it.has_news));
+            if has_news {
+                picture.round((EDGE + 7.0) * scale, (top + 11.0) * scale, 6.0 * scale, 6.0 * scale, [3.0 * scale; 4], palette.accent);
+            }
+            let number = if place < 9 { (place + 1).to_string() } else { String::new() };
+            let room = list - 2.0 * EDGE - 44.0;
+            label.draw(&mut picture, &label.shorten(&title, 13.0, room), 13.0, scale, EDGE + 20.0, top + 18.0, palette.text);
+            label.draw(&mut picture, &number, 11.0, scale, list - 2.0 * EDGE - 8.0, top + 18.0, palette.faint_text);
+            let seen = now - tab.used;
+            let seen = if own == 0 { String::from("Now") } else if tab.used <= 0.0 { String::from("Not looked at yet") } else if seen < 60.0 { String::from("Just now") } else { format!("{} ago", spell_time(seen)) };
+            let folder = self.sessions.get(&tab.active).map_or(String::new(), crate::app::folder_of);
+            let about = if folder.is_empty() { seen } else { format!("{} · {}", seen, short_folder(&folder)) };
+            label.draw(&mut picture, &label.shorten(&about, 11.0, room), 11.0, scale, EDGE + 20.0, top + 33.0, palette.faint_text);
+            hits.push((Area { x: area.x, y: area.y + (top * scale) as i32, width: (list * scale) as i32, height: (ROW * scale) as i32 }, Hit::Switch(own)));
+        }
+        if let Some(small) = self.switching.as_ref().and_then(|it| it.pictures.get(&chosen)) {
+            let (x, y) = ((list * scale) as i32, ((tall * scale) as i32 - small.height as i32) / 2);
+            draw::put(&mut picture, small, x, y);
+            picture.round_line(x as f32, y as f32, small.width as f32, small.height as f32, [0.0; 4], scale.max(1.0), self.palette.line);
+        }
+        Some((picture, area, hits))
+    }
+}
+
+impl Window {
+    /// Whether the list lies over it.
+    pub fn is_switched_over(&self, switching: &Option<Switching>) -> bool {
+        switching.as_ref().map_or(false, |it| it.is_shown && it.window == self.id)
+    }
+}

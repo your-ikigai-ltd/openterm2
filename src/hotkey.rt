@@ -1,0 +1,294 @@
+//! Keys that work in every app: one for all windows, and one for each profile that has a window of its own for that. An app
+//! can't listen to other apps' keys on Wayland, so the desktop does, and tells us through its GlobalShortcuts portal. It asks
+//! the user first. Where there is no such portal, `openterm2 --toggle` does the same for a shortcut of the desktop.
+
+use crate::actions;
+use crate::app::{App, Request};
+use crate::boards::Kind;
+use crate::dbus::{Message, Value};
+use crate::keys::{ALT, CONTROL, LOGO, SHIFT};
+
+/// Only the copy of the app that has this name listens. The next one gets it when that ends.
+const NAME: &str = "org.openterm2.Hotkeys";
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+/// How long a hotkey window may be without the keyboard before it goes, since a panel of it may only be opening.
+pub const PATIENCE: f64 = 0.15;
+
+/// A key as the portal is asked for it: what it does, how the desktop describes that, and the key.
+type Wanted = (String, String, String);
+
+#[derive(Default)]
+pub struct Hotkeys {
+    is_keeper: bool,
+    is_registered: bool,
+    /// The desktop has no portal for this.
+    pub is_missing: bool,
+    /// The profile whose window is the first one, if the app was started for that.
+    pub first: String,
+    session: String,
+    asked: Vec<Wanted>,
+    /// Counts requests, whose answers carry the number.
+    count: u32,
+}
+
+impl Hotkeys {
+    pub fn new(first: String) -> Hotkeys {
+        Hotkeys { first, ..Hotkeys::default() }
+    }
+}
+
+fn entry(name: &str, value: Value) -> Value {
+    Value::Entry(Box::new(Value::text(name)), Box::new(Value::Variant(Box::new(value))))
+}
+
+fn options(entries: Vec<Value>) -> Value {
+    Value::Array(String::from("{sv}"), entries)
+}
+
+/// A key as the desktops' specification of shortcuts has it: `CTRL+ALT+grave`.
+pub fn trigger(keys: (u32, u32)) -> Option<String> {
+    let (held, sym) = keys;
+    let name = match char::from_u32(sym) {
+        _ if sym == 0 => return None,
+        Some(it) if it.is_ascii_alphanumeric() => it.to_ascii_lowercase().to_string(),
+        Some(it) if it.is_ascii() && !it.is_ascii_control() => String::from(match it {
+            ' ' => "space",
+            '`' => "grave",
+            '~' => "asciitilde",
+            '-' => "minus",
+            '=' => "equal",
+            '+' => "plus",
+            '[' => "bracketleft",
+            ']' => "bracketright",
+            '\\' => "backslash",
+            ';' => "semicolon",
+            '\'' => "apostrophe",
+            ',' => "comma",
+            '.' => "period",
+            '/' => "slash",
+            _ => return None,
+        }),
+        _ if (0xffbe..=0xffd5).contains(&sym) => format!("F{}", sym - 0xffbd),
+        _ => String::from(match sym {
+            crate::keys::RETURN => "Return",
+            crate::keys::TAB => "Tab",
+            crate::keys::ESCAPE => "Escape",
+            crate::keys::BACKSPACE => "BackSpace",
+            crate::keys::DELETE => "Delete",
+            crate::keys::HOME => "Home",
+            crate::keys::END => "End",
+            crate::keys::UP => "Up",
+            crate::keys::DOWN => "Down",
+            crate::keys::LEFT => "Left",
+            crate::keys::RIGHT => "Right",
+            crate::keys::PAGE_UP => "Page_Up",
+            crate::keys::PAGE_DOWN => "Page_Down",
+            _ => return None,
+        }),
+    };
+    let mut text = String::new();
+    for (bit, part) in [(CONTROL, "CTRL+"), (ALT, "ALT+"), (SHIFT, "SHIFT+"), (LOGO, "LOGO+")] {
+        if held & bit != 0 {
+            text.push_str(part);
+        }
+    }
+    Some(text + &name)
+}
+
+impl App {
+    /// The keys that the settings ask for.
+    fn wanted_hotkeys(&self) -> Vec<Wanted> {
+        let key = |text: &str| actions::parse(text).and_then(trigger);
+        let mut all = Vec::new();
+        if let Some(key) = key(self.config.values.get("hotkey")) {
+            all.push((String::from("app"), String::from("Show or hide openTerm2"), key));
+        }
+        for profile in self.config.profiles.iter().filter(|it| it.values.is_on("hotkey_window")) {
+            if let Some(key) = key(profile.values.get("window_hotkey")) {
+                all.push((format!("profile:{}", profile.name), format!("Show or hide the window “{}”", profile.name), key));
+            }
+        }
+        all
+    }
+
+    /// The bus is there: stands in line for being the one that listens.
+    pub fn start_hotkeys(&mut self) {
+        let Some(bus) = &mut self.menu.bus else {
+            return;
+        };
+        let to = "org.freedesktop.DBus";
+        bus.subscribe(&format!("type='signal',interface='org.freedesktop.portal.Request',member='Response'"));
+        bus.subscribe(&format!("type='signal',interface='{}',member='Activated'", SHORTCUTS));
+        bus.call(to, "/org/freedesktop/DBus", to, "RequestName", &[Value::text(NAME), Value::Number('u', 0)]);
+    }
+
+    /// Asks the desktop for the keys in the settings, if those are others than before.
+    pub fn refresh_hotkeys(&mut self) {
+        let wanted = self.wanted_hotkeys();
+        if !self.hotkeys.is_keeper || self.hotkeys.asked == wanted {
+            return;
+        }
+        let Some(bus) = &mut self.menu.bus else {
+            return;
+        };
+        if !self.hotkeys.session.is_empty() {
+            // The keys of a session can't be changed, so there is a new one.
+            let old = std::mem::take(&mut self.hotkeys.session);
+            bus.call(PORTAL, &old, "org.freedesktop.portal.Session", "Close", &[]);
+        }
+        self.hotkeys.asked = wanted;
+        if self.hotkeys.asked.is_empty() {
+            return;
+        }
+        if !self.hotkeys.is_registered {
+            // The desktop shows whose keys these are. Older ones don't know this call, and find out by themselves.
+            self.hotkeys.is_registered = true;
+            bus.call(PORTAL, DESKTOP, "org.freedesktop.host.portal.Registry", "Register", &[Value::text("openterm2"), options(Vec::new())]);
+        }
+        self.hotkeys.count += 1;
+        let token = format!("openterm2_new_{}", self.hotkeys.count);
+        let about = options(vec![entry("handle_token", Value::text(&token)), entry("session_handle_token", Value::text(&token))]);
+        let serial = bus.call(PORTAL, DESKTOP, SHORTCUTS, "CreateSession", &[about]);
+        self.calls.insert(serial, String::from("hotkeys"));
+    }
+
+    /// Something from the bus. Returns whether it was about these keys.
+    pub fn hotkey_message(&mut self, message: &Message) -> bool {
+        match message.member.as_str() {
+            "NameAcquired" if message.body.first().and_then(|it| it.as_text()) == Some(NAME) => {
+                self.hotkeys.is_keeper = true;
+                self.refresh_hotkeys();
+            }
+            "Response" if message.interface == "org.freedesktop.portal.Request" => {
+                let token = message.path.rsplit('/').next().unwrap_or("");
+                if token != format!("openterm2_new_{}", self.hotkeys.count) {
+                    return token.starts_with("openterm2_");
+                }
+                let session = message.body.get(1).and_then(|it| it.get("session_handle")).and_then(|it| it.as_text()).map(String::from);
+                if let Some(session) = session.filter(|_| message.body.first().and_then(|it| it.as_number()) == Some(0)) {
+                    self.bind_hotkeys(session);
+                }
+            }
+            "Activated" if message.interface == SHORTCUTS => {
+                let part = |at: usize| message.body.get(at).and_then(|it| it.as_text()).unwrap_or("");
+                if part(0) != self.hotkeys.session {
+                    return true;
+                }
+                // With this, the desktop lets our window come to the front.
+                let token = message.body.get(3).and_then(|it| it.get("activation_token")).and_then(|it| it.as_text()).unwrap_or("");
+                let (what, token) = (String::from(part(1)), String::from(token));
+                match what.strip_prefix("profile:") {
+                    Some(name) => self.toggle_hotkey_window(name, &token),
+                    None => self.toggle_app(&token),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn bind_hotkeys(&mut self, session: String) {
+        let keys = self.hotkeys.asked.iter().map(|(id, about, key)| {
+            Value::Struct(vec![Value::text(id), options(vec![entry("description", Value::text(about)), entry("preferred_trigger", Value::text(key))])])
+        });
+        let keys = Value::Array(String::from("(sa{sv})"), keys.collect());
+        let token = options(vec![entry("handle_token", Value::text(&format!("openterm2_bind_{}", self.hotkeys.count)))]);
+        if let Some(bus) = &mut self.menu.bus {
+            bus.call(PORTAL, DESKTOP, SHORTCUTS, "BindShortcuts", &[Value::Text('o', session.clone()), keys, Value::text(""), token]);
+        }
+        self.hotkeys.session = session;
+    }
+
+    /// A call for these keys has failed.
+    pub fn hotkeys_failed(&mut self) {
+        self.hotkeys.is_missing = true;
+        self.requests.push(Request::Settings);
+        self.refresh_panel();
+    }
+
+    // ---- What the keys do ----
+
+    fn raise(&mut self, window: u64, token: &str) {
+        if !token.is_empty() {
+            self.requests.push(Request::Token(String::from(token)));
+        }
+        self.requests.push(Request::Raise(window));
+    }
+
+    /// Hides all windows if one of them has the keyboard, or brings them to the front.
+    pub fn toggle_app(&mut self, token: &str) {
+        let has_focus = self.windows.iter().any(|it| it.has_focus);
+        self.is_hidden = has_focus && !self.is_hidden;
+        if !token.is_empty() && !self.is_hidden {
+            self.requests.push(Request::Token(String::from(token)));
+        }
+        if self.is_hidden {
+            return self.requests.push(Request::Hide(true));
+        }
+        if self.windows.iter().all(|it| it.is_hotkey) {
+            self.open_window();
+        }
+        self.requests.push(Request::Hide(false));
+        // Hotkey windows that were away stay away.
+        let away: Vec<u64> = self.windows.iter().filter(|it| it.is_hotkey && it.is_away).map(|it| it.id).collect();
+        away.into_iter().for_each(|it| self.requests.push(Request::Style(it, String::from("hidden"), true)));
+    }
+
+    /// Opens the hotkey window of a profile, brings it to the front, or puts it away.
+    pub fn toggle_hotkey_window(&mut self, name: &str, token: &str) {
+        let Some(index) = self.windows.iter().position(|it| it.is_hotkey && it.hotkey_of == name) else {
+            let Some(profile) = self.config.profiles.iter().find(|it| it.name == name).cloned() else {
+                return;
+            };
+            self.new_window_with(&profile, None);
+            let Some(window) = self.windows.last_mut() else {
+                return;
+            };
+            (window.is_hotkey, window.hotkey_of) = (true, String::from(name));
+            window.is_pinned = profile.values.is_on("hotkey_pinned");
+            let id = window.id;
+            return self.raise(id, token);
+        };
+        if self.windows[index].is_away || !self.windows[index].has_focus {
+            self.show_hotkey_window(index, token);
+        } else {
+            self.hide_hotkey_window(index);
+        }
+    }
+
+    pub fn show_hotkey_window(&mut self, index: usize, token: &str) {
+        let window = &mut self.windows[index];
+        let id = window.id;
+        if std::mem::take(&mut window.is_away) {
+            self.requests.push(Request::Style(id, String::from("hidden"), false));
+        }
+        self.raise(id, token);
+        self.redraw(index);
+    }
+
+    pub fn hide_hotkey_window(&mut self, index: usize) {
+        let window = &mut self.windows[index];
+        (window.is_away, window.lost_at) = (true, None);
+        let id = window.id;
+        self.requests.push(Request::Style(id, String::from("hidden"), true));
+    }
+
+    /// Hotkey windows that lost the keyboard go away, unless they are pinned or something of theirs has it.
+    pub fn hide_lost_windows(&mut self, now: f64) {
+        for index in 0..self.windows.len() {
+            let window = &self.windows[index];
+            if !window.lost_at.map_or(false, |it| now - it >= PATIENCE) {
+                continue;
+            }
+            let id = window.id;
+            let keeps = window.is_pinned || window.is_away || window.question.is_some() || self.boards.asked_file.is_some();
+            let has_panel = self.boards.all.iter().any(|it| it.window == id && !crate::boards::is_over(&it.kind) && it.kind != Kind::Toolbelt);
+            self.windows[index].lost_at = None;
+            if !keeps && !has_panel {
+                self.hide_hotkey_window(index);
+            }
+        }
+    }
+}

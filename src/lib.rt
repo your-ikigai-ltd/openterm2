@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! openTerm2's core, as a library that the programs in ui/ use. shim/openterm2.h describes it.
+
+mod actions;
+mod app;
+mod bar;
+mod bmp;
+mod boards;
+mod chat;
+mod claude;
+mod config;
+mod dbus;
+mod deeds;
+mod draw;
+mod dynamic;
+mod entry;
+mod errands;
+mod events;
+mod expr;
+mod files;
+mod font;
+mod frame;
+mod switch;
+mod more;
+mod gif;
+mod glyphs;
+mod help;
+mod history;
+mod icons;
+mod image;
+mod input;
+mod jpeg;
+mod json;
+mod keep;
+mod keys;
+mod kitty;
+mod layout;
+mod markdown;
+mod menu;
+mod menus;
+mod monitor;
+mod notices;
+mod paint;
+mod panel;
+mod sheet;
+mod hotkey;
+mod web;
+mod parser;
+mod passwords;
+mod paste;
+mod presets;
+mod procs;
+mod pty;
+mod raster;
+mod regex;
+mod screen;
+mod scripts;
+mod server;
+mod session;
+mod settings;
+mod shape;
+mod sixel;
+mod start;
+mod tabs;
+mod theme;
+mod time;
+mod tmux;
+mod tools;
+mod trigger;
+mod ui;
+mod vars;
+mod view;
+mod webp;
+mod widths;
+mod workgroup;
+
+use std::alloc::Heap;
+
+/// A library has to choose its allocator, since only a program gets the default one.
+#[global_allocator]
+static HEAP: Heap = Heap;

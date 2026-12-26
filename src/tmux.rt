@@ -1,0 +1,1085 @@
+//! tmux's control mode (`tmux -CC`): its windows are tabs here, and its panes are ours. tmux tells about changes in lines
+//! that start with `%`, and gets commands as if somebody typed them.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::actions::Action;
+use crate::app::{App, Tab, panes_of};
+use crate::boards::{Ask, Board, Kind};
+use crate::json::Json;
+use crate::layout::Node;
+use crate::paste::shell_word;
+use crate::screen::{Event, Tmux as Line};
+use crate::ui::{Page, Row};
+
+/// What the answer to a command is for. The answers come in the order of the commands.
+#[derive(Clone, Debug, PartialEq)]
+enum Want {
+    Nothing,
+    Windows,
+    /// What a pane shows, and what it has shown before.
+    Text(u32),
+    State(u32),
+    Version,
+    Sessions,
+    SessionWindows,
+    Prefix,
+    /// A program's command: which one, and the number of its request.
+    Program(u64, Json),
+}
+
+pub struct Remote {
+    pub name: String,
+    pub tab: Option<u64>,
+    layout: String,
+}
+
+pub struct Tmux {
+    pub id: u64,
+    /// The session in which tmux runs.
+    pub gateway: u64,
+    pub session: String,
+    pub name: String,
+    pub windows: BTreeMap<u32, Remote>,
+    /// Our sessions, by the numbers of their panes.
+    pub panes: BTreeMap<u32, u64>,
+    waiting: VecDeque<Want>,
+    /// The lines of the answer that is coming, and whether it is one for us.
+    answer: Option<(bool, Vec<String>)>,
+    /// Columns and rows that tmux was told.
+    size: (usize, usize),
+    version: f32,
+    paused: BTreeSet<u32>,
+    is_logged: bool,
+    /// The new window that was asked for here should be in front.
+    wants_front: bool,
+    /// For the dashboard.
+    pub sessions: Vec<(String, String, bool)>,
+    pub all_windows: Vec<(String, u32, String)>,
+    formats: BTreeMap<String, (u64, String)>,
+}
+
+/// A part of a window as tmux describes it: its size, and a pane or more parts.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Part {
+    pub width: usize,
+    pub height: usize,
+    pub pane: Option<u32>,
+    pub is_beside: bool,
+    pub parts: Vec<Part>,
+}
+
+/// Reads "b25f,80x24,0,0{40x24,0,0,1,39x24,41,0[39x12,41,0,2,39x11,41,13,3]}".
+pub fn read_layout(text: &str) -> Option<Part> {
+    let (_, rest) = text.split_once(',')?;
+    let letters: Vec<char> = rest.chars().collect();
+    let mut at = 0;
+    read_part(&letters, &mut at, 0)
+}
+
+fn read_part(text: &[char], at: &mut usize, depth: usize) -> Option<Part> {
+    fn number(text: &[char], at: &mut usize) -> Option<usize> {
+        let start = *at;
+        while text.get(*at).map_or(false, |it| it.is_ascii_digit()) {
+            *at += 1;
+        }
+        text[start..*at].iter().collect::<String>().parse().ok()
+    }
+    let eat = |at: &mut usize, letter: char| -> Option<()> {
+        if text.get(*at) == Some(&letter) {
+            *at += 1;
+            Some(())
+        } else {
+            None
+        }
+    };
+    if depth > 50 {
+        return None;
+    }
+    let width = number(text, at)?;
+    eat(at, 'x')?;
+    let height = number(text, at)?;
+    eat(at, ',')?;
+    number(text, at)?;
+    eat(at, ',')?;
+    number(text, at)?;
+    let mut part = Part { width, height, pane: None, is_beside: false, parts: Vec::new() };
+    match text.get(*at) {
+        Some(',') => {
+            *at += 1;
+            part.pane = Some(number(text, at)? as u32);
+        }
+        Some(open @ ('{' | '[')) => {
+            let close = if *open == '{' { '}' } else { ']' };
+            part.is_beside = *open == '{';
+            *at += 1;
+            loop {
+                part.parts.push(read_part(text, at, depth + 1)?);
+                match text.get(*at) {
+                    Some(',') => *at += 1,
+                    Some(it) if *it == close => {
+                        *at += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(part)
+}
+
+impl Part {
+    pub fn panes(&self) -> Vec<(u32, usize, usize)> {
+        match self.pane {
+            Some(pane) => vec![(pane, self.width, self.height)],
+            None => self.parts.iter().flat_map(|it| it.panes()).collect(),
+        }
+    }
+
+    /// As our tree of splits in two.
+    fn node(&self, sessions: &BTreeMap<u32, u64>) -> Option<Node> {
+        if let Some(pane) = self.pane {
+            return sessions.get(&pane).map(|it| Node::Pane(*it));
+        }
+        fold(&self.parts, self.is_beside, sessions)
+    }
+}
+
+fn fold(parts: &[Part], is_beside: bool, sessions: &BTreeMap<u32, u64>) -> Option<Node> {
+    let (first, rest) = parts.split_first()?;
+    let one = first.node(sessions);
+    if rest.is_empty() {
+        return one;
+    }
+    let size = |part: &Part| if is_beside { part.width } else { part.height } as f32;
+    let own = size(first);
+    let whole = own + rest.iter().map(size).sum::<f32>() + (rest.len() as f32 - 1.0);
+    match (one, fold(rest, is_beside, sessions)) {
+        (Some(one), Some(two)) => Some(Node::Split { is_beside, share: (own / whole).max(0.02).min(0.98), parts: Box::new((one, two)) }),
+        (one, two) => one.or(two),
+    }
+}
+
+/// Bytes that aren't printable come as `\` and three octal digits.
+pub fn decode(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        let digits = text.get(at + 1..at + 4).filter(|it| text[at] == b'\\' && it.iter().all(|it| (b'0'..=b'7').contains(it)));
+        match digits {
+            Some(digits) => {
+                out.push(((digits[0] - b'0') as u32 * 64 + (digits[1] - b'0') as u32 * 8 + (digits[2] - b'0') as u32) as u8);
+                at += 4;
+            }
+            None => {
+                out.push(text[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+fn number_after(word: &str, sign: char) -> Option<u32> {
+    word.strip_prefix(sign)?.parse().ok()
+}
+
+const MENU: &str = "\r\n\x1b[1m** tmux mode started **\x1b[0m\r\n\r\nCommand Menu\r\n----------------------------\r\nesc    Detach cleanly.\r\n  X    Force-quit tmux mode.\r\n  L    Toggle logging.\r\n  C    Run tmux command.\r\n";
+
+impl App {
+    fn tmux(&mut self, id: u64) -> Option<&mut Tmux> {
+        self.tmuxes.iter_mut().find(|it| it.id == id)
+    }
+
+    pub fn tmux_name(&self, id: u64) -> Option<String> {
+        self.tmuxes.iter().find(|it| it.id == id).map(|it| it.name.clone())
+    }
+
+    pub fn tmux_window_name(&self, id: u64, window: u32) -> Option<String> {
+        self.tmuxes.iter().find(|it| it.id == id)?.windows.get(&window).map(|it| it.name.clone())
+    }
+
+    /// The tmux that a session belongs to, as its pane or as the place where it runs.
+    fn tmux_of(&self, session: u64) -> Option<u64> {
+        let own = self.sessions.get(&session)?;
+        own.tmux.map(|it| it.0).or(self.tmuxes.iter().find(|it| it.gateway == session).map(|it| it.id))
+    }
+
+    /// Sends a command, and remembers what its answer is for.
+    fn tmux_send(&mut self, id: u64, command: &str, want: Want) {
+        let Some(tmux) = self.tmux(id) else {
+            return;
+        };
+        tmux.waiting.push_back(want);
+        let (gateway, is_logged) = (tmux.gateway, tmux.is_logged);
+        let now = self.now();
+        if let Some(session) = self.sessions.get_mut(&gateway) {
+            // One line is one command.
+            let line = command.replace(['\n', '\r'], " ");
+            session.send(format!("{}\n", line).as_bytes());
+            if is_logged {
+                session.feed_aside(format!("> {}\r\n", line).as_bytes(), now);
+            }
+        }
+    }
+
+    /// Something of the control mode came in a session.
+    pub fn tmux_event(&mut self, session: u64, event: Line) {
+        match event {
+            Line::Start => {
+                let id = self.next_id();
+                self.tmuxes.push(Tmux {
+                    id,
+                    gateway: session,
+                    session: String::new(),
+                    name: String::new(),
+                    windows: BTreeMap::new(),
+                    panes: BTreeMap::new(),
+                    waiting: VecDeque::new(),
+                    answer: None,
+                    size: (0, 0),
+                    version: 0.0,
+                    paused: BTreeSet::new(),
+                    is_logged: false,
+                    wants_front: true,
+                    sessions: Vec::new(),
+                    all_windows: Vec::new(),
+                    formats: BTreeMap::new(),
+                });
+                let now = self.now();
+                if let Some(own) = self.sessions.get_mut(&session) {
+                    own.is_gateway = true;
+                    own.feed_aside(MENU.as_bytes(), now);
+                }
+                self.tmux_send(id, "display-message -p \"#{version}\t#{session_id}\t#{session_name}\"", Want::Version);
+                let size = self.tmux_room(session);
+                if let Some(tmux) = self.tmux(id) {
+                    tmux.size = size;
+                }
+                self.tmux_send(id, &format!("refresh-client -C {}x{}", size.0, size.1), Want::Nothing);
+                let pause = self.config.values.number("tmux_pause", 0.0, 86400.0);
+                if pause > 0.0 {
+                    self.tmux_send(id, &format!("refresh-client -fpause-after={:.0}", pause), Want::Nothing);
+                }
+                self.tmux_send(id, "show-options -gv prefix", Want::Prefix);
+                self.tmux_windows_asked(id);
+                self.menus_changed();
+            }
+            Line::Line(line) => {
+                if let Some(id) = self.tmuxes.iter().find(|it| it.gateway == session).map(|it| it.id) {
+                    self.tmux_line(id, &line);
+                }
+            }
+            Line::End => {
+                if let Some(id) = self.tmuxes.iter().find(|it| it.gateway == session).map(|it| it.id) {
+                    self.tmux_ended(id);
+                }
+            }
+        }
+    }
+
+    fn tmux_windows_asked(&mut self, id: u64) {
+        self.tmux_send(id, "list-windows -F \"#{window_id}\t#{window_layout}\t#{window_active}\t#{window_name}\"", Want::Windows);
+    }
+
+    /// The columns and rows that fit into a session's window.
+    fn tmux_room(&self, session: u64) -> (usize, usize) {
+        let Some(own) = self.sessions.get(&session) else {
+            return (80, 24);
+        };
+        let cell = own.screen.cell;
+        let Some(window) = self.window_of(session).or(self.front_index()).map(|it| &self.windows[it]) else {
+            return (own.screen.columns, own.screen.rows);
+        };
+        let size = |points: f32| (points * window.scale) as usize;
+        // Dividers between panes are thinner than a cell, and the margins are there once for each pane.
+        ((size(window.width - 2.0 * window.margin.0) / cell.0).max(10), ((size(window.height - 2.0 * window.margin.1) - window.bar_height() as usize) / cell.1).max(3))
+    }
+
+    fn tmux_line(&mut self, id: u64, line: &[u8]) {
+        let now = self.now();
+        // Output is most of it, and isn't always text.
+        for (word, skipped) in [(&b"%output "[..], 1), (&b"%extended-output "[..], 2)] {
+            if let Some(rest) = line.strip_prefix(word) {
+                let end = rest.iter().position(|it| *it == b' ').unwrap_or(rest.len());
+                let pane = number_after(&String::from_utf8_lossy(&rest[..end]), '%');
+                let mut data = rest.get(end + 1..).unwrap_or(&[]);
+                if skipped == 2 {
+                    let start = data.windows(3).position(|it| it == b" : ").map_or(data.len(), |it| it + 3);
+                    data = &data[start..];
+                }
+                let session = pane.and_then(|pane| self.tmux(id)?.panes.get(&pane).copied());
+                if let Some(session) = session {
+                    if let Some(own) = self.sessions.get_mut(&session) {
+                        own.take(&decode(data), now);
+                    }
+                    self.output_came(session);
+                }
+                return;
+            }
+        }
+        let text = String::from_utf8_lossy(line).into_owned();
+        let gateway = self.tmux(id).filter(|it| it.is_logged).map(|it| it.gateway);
+        if let Some(own) = gateway.and_then(|it| self.sessions.get_mut(&it)) {
+            own.feed_aside(format!("< {}\r\n", text).as_bytes(), now);
+        }
+        let Some(tmux) = self.tmux(id) else {
+            return;
+        };
+        if let Some((is_ours, lines)) = &mut tmux.answer {
+            if !text.starts_with("%end ") && !text.starts_with("%error ") {
+                lines.push(text);
+                return;
+            }
+            let (is_ours, lines) = (*is_ours, std::mem::take(lines));
+            tmux.answer = None;
+            if is_ours {
+                let want = tmux.waiting.pop_front().unwrap_or(Want::Nothing);
+                let is_ok = text.starts_with("%end ");
+                if let Want::Program(client, request) = want {
+                    self.answer_tmux(client, request, &lines.join("\n"), is_ok);
+                } else if is_ok {
+                    self.tmux_answer(id, want, lines);
+                } else if want == Want::Nothing && !lines.is_empty() {
+                    self.log_problem(&format!("tmux: {}", lines.join(" ")));
+                }
+            }
+            return;
+        }
+        let words: Vec<&str> = text.split(' ').collect();
+        match words[..] {
+            ["%begin", _, _, flags, ..] => tmux.answer = Some((flags == "1", Vec::new())),
+            ["%begin", ..] => tmux.answer = Some((true, Vec::new())),
+            ["%layout-change", window, layout, ..] => {
+                if let Some(window) = number_after(window, '@') {
+                    self.tmux_layout(id, window, layout);
+                }
+            }
+            ["%window-add", _] | ["%unlinked-window-add", _] if words[0] == "%window-add" => self.tmux_windows_asked(id),
+            ["%window-close", window] => {
+                if let Some(window) = number_after(window, '@') {
+                    self.tmux_window_gone(id, window);
+                }
+            }
+            ["%window-renamed", window, ..] => {
+                let name = words[2..].join(" ");
+                if let Some(own) = number_after(window, '@').and_then(|it| tmux.windows.get_mut(&it)) {
+                    own.name = name.clone();
+                    let tab = own.tab;
+                    self.tmux_tab_named(tab, &name);
+                }
+            }
+            ["%session-changed", session, ..] => {
+                (tmux.session, tmux.name) = (String::from(session), words[2..].join(" "));
+                // Another session has other windows.
+                self.tmux_windows_asked(id);
+                self.is_fresh = false;
+            }
+            ["%session-renamed", ..] => {
+                tmux.name = words.last().map_or(String::new(), |it| String::from(*it));
+                self.is_fresh = false;
+            }
+            ["%sessions-changed"] | ["%unlinked-window-close", _] | ["%unlinked-window-renamed", ..] => self.dashboard_asked(id),
+            ["%window-pane-changed", _, pane] => {
+                let session = number_after(pane, '%').and_then(|it| tmux.panes.get(&it).copied());
+                if let Some((session, index)) = session.and_then(|it| Some((it, self.window_of(it)?))) {
+                    if let Some(tab) = self.windows[index].tabs.iter_mut().find(|it| panes_of(it).contains(&session)) {
+                        tab.active = session;
+                    }
+                    self.windows[index].is_stale = true;
+                    self.redraw(index);
+                }
+            }
+            ["%pause", pane] => {
+                if let Some(pane) = number_after(pane, '%') {
+                    tmux.paused.insert(pane);
+                    let session = tmux.panes.get(&pane).copied();
+                    if self.config.is_on("tmux_unpause") {
+                        self.tmux_send(id, &format!("refresh-client -A \"%{}:continue\"", pane), Want::Nothing);
+                    } else if let Some(session) = session {
+                        self.announce(session, "tmux_pause", "tmux has paused this pane, since it prints faster than it can be shown.", &[
+                            ("Continue", crate::actions::Deed::new("tmux_continue", &pane.to_string())),
+                            ("Leave It", crate::actions::Deed::new("ignore", "")),
+                        ]);
+                    }
+                }
+            }
+            ["%continue", pane] => {
+                if let Some(pane) = number_after(pane, '%') {
+                    tmux.paused.remove(&pane);
+                    self.tmux_asks_text(id, pane);
+                }
+            }
+            ["%subscription-changed", name, ..] => {
+                let value = text.split_once(" : ").map_or(String::new(), |it| String::from(it.1));
+                if let Some((session, variable)) = tmux.formats.get(name).cloned() {
+                    self.set_variable(crate::vars::About::Session(session), &variable, Json::from(value));
+                }
+            }
+            ["%paste-buffer-changed", name] if self.config.is_on("tmux_clipboard") => {
+                self.tmux_send(id, &format!("show-buffer -b {}", shell_word(name)), Want::Nothing);
+            }
+            ["%exit", ..] => {}
+            _ => {}
+        }
+    }
+
+    fn tmux_answer(&mut self, id: u64, want: Want, lines: Vec<String>) {
+        match want {
+            Want::Version => {
+                let fields: Vec<&str> = lines.first().map_or(Vec::new(), |it| it.split('\t').collect());
+                if let (Some(tmux), [version, session, name]) = (self.tmux(id), &fields[..]) {
+                    let digits: String = version.chars().skip_while(|it| !it.is_ascii_digit()).take_while(|it| it.is_ascii_digit() || *it == '.').collect();
+                    tmux.version = digits.parse().unwrap_or(3.0);
+                    (tmux.session, tmux.name) = (String::from(*session), String::from(*name));
+                }
+            }
+            Want::Windows => {
+                let mut known: Vec<u32> = Vec::new();
+                let gateway = self.tmux(id).map_or(0, |it| it.gateway);
+                let is_first = self.tmux(id).map_or(false, |it| it.windows.is_empty());
+                let count = lines.len();
+                let limit = self.config.values.number("tmux_dashboard_limit", 1.0, 10000.0) as usize;
+                for line in lines.iter() {
+                    let fields: Vec<&str> = line.splitn(4, '\t').collect();
+                    let [window, layout, active, name] = fields[..] else {
+                        continue;
+                    };
+                    let Some(window) = number_after(window, '@') else {
+                        continue;
+                    };
+                    known.push(window);
+                    if let Some(tmux) = self.tmux(id) {
+                        let own = tmux.windows.entry(window).or_insert(Remote { name: String::new(), tab: None, layout: String::new() });
+                        own.name = String::from(name);
+                    }
+                    // Of very many windows, only the active one opens by itself, and the dashboard has the others.
+                    if is_first && count > limit && active != "1" {
+                        continue;
+                    }
+                    self.tmux_layout(id, window, layout);
+                    if active == "1" && is_first {
+                        self.tmux_shows(id, window);
+                    }
+                }
+                let gone: Vec<u32> = self.tmux(id).map_or(Vec::new(), |it| it.windows.keys().filter(|it| !known.contains(it)).copied().collect());
+                gone.into_iter().for_each(|it| self.tmux_window_gone(id, it));
+                if is_first {
+                    if self.config.is_on("tmux_bury") && self.window_of(gateway).is_some() {
+                        self.bury_quietly(gateway);
+                    }
+                    if count > limit {
+                        self.open_board(Kind::Dashboard, gateway);
+                    }
+                }
+            }
+            Want::Text(pane) => {
+                let Some(session) = self.tmux(id).and_then(|it| it.panes.get(&pane).copied()) else {
+                    return;
+                };
+                let now = self.now();
+                if let Some(own) = self.sessions.get_mut(&session) {
+                    own.feed(b"\x1b[H\x1b[2J\x1b[3J", now);
+                    let mut lines = lines;
+                    while lines.last().map_or(false, |it| it.is_empty()) {
+                        lines.pop();
+                    }
+                    own.feed(lines.join("\r\n").as_bytes(), now);
+                    own.feed(b"\x1b[0m", now);
+                    own.screen.events.clear();
+                }
+                self.tmux_send(id, &format!("display-message -p -t %{} \"#{{cursor_x}}\t#{{cursor_y}}\t#{{alternate_on}}\t#{{cursor_flag}}\t#{{insert_flag}}\t#{{keypad_cursor_flag}}\t#{{keypad_flag}}\t#{{mouse_standard_flag}}#{{mouse_button_flag}}#{{mouse_any_flag}}#{{mouse_sgr_flag}}\t#{{wrap_flag}}\t#{{pane_current_path}}\t#{{pane_title}}\t#{{pane_current_command}}\t#{{history_size}}\"", pane), Want::State(pane));
+            }
+            Want::State(pane) => {
+                let Some(session) = self.tmux(id).and_then(|it| it.panes.get(&pane).copied()) else {
+                    return;
+                };
+                let now = self.now();
+                let fields: Vec<String> = lines.first().map_or(Vec::new(), |it| it.split('\t').map(String::from).collect());
+                let get = |at: usize| fields.get(at).map_or("", |it| it.as_str());
+                let is_on = |at: usize| get(at) == "1";
+                if let Some(own) = self.sessions.get_mut(&session) {
+                    let (x, y) = (get(0).parse::<usize>().unwrap_or(0), get(1).parse::<usize>().unwrap_or(0));
+                    let modes = &mut own.screen.modes;
+                    modes.shows_cursor = !fields.get(3).map_or(false, |it| it == "0");
+                    modes.inserts = is_on(4);
+                    modes.app_cursor = is_on(5);
+                    modes.app_keypad = is_on(6);
+                    let mouse: Vec<bool> = get(7).chars().map(|it| it == '1').collect();
+                    modes.mouse = match mouse[..] {
+                        [_, _, true, _] => crate::screen::Mouse::Everything,
+                        [_, true, _, _] => crate::screen::Mouse::Drags,
+                        [true, _, _, _] => crate::screen::Mouse::Clicks,
+                        _ => crate::screen::Mouse::Off,
+                    };
+                    modes.sgr_mouse = mouse.get(3).copied().unwrap_or(false);
+                    if is_on(2) && !own.screen.is_other {
+                        // What was captured is the screen of a full screen program.
+                        let shown: Vec<_> = (0..own.screen.rows).map(|y| own.screen.row(y).clone()).collect();
+                        own.screen.show_other(true);
+                        for row in shown {
+                            own.screen.put_row(row);
+                        }
+                    }
+                    own.feed(format!("\x1b[{};{}H", y + 1, x + 1).as_bytes(), now);
+                    own.folder = String::from(get(9));
+                    own.title = String::from(get(10));
+                    own.job = String::from(get(11));
+                    own.screen.events.clear();
+                    own.printed += 1;
+                }
+                self.refresh_texts(session);
+                self.stale_session(session);
+            }
+            Want::Sessions => {
+                let read = |line: &String| {
+                    let fields: Vec<&str> = line.splitn(3, '\t').collect();
+                    if let [id, attached, name] = fields[..] { Some((String::from(id), String::from(name), attached != "0")) } else { None }
+                };
+                if let Some(tmux) = self.tmux(id) {
+                    tmux.sessions = lines.iter().filter_map(read).collect();
+                }
+                self.is_fresh = false;
+            }
+            Want::SessionWindows => {
+                let read = |line: &String| {
+                    let fields: Vec<&str> = line.splitn(3, '\t').collect();
+                    if let [session, window, name] = fields[..] { Some((String::from(session), number_after(window, '@')?, String::from(name))) } else { None }
+                };
+                if let Some(tmux) = self.tmux(id) {
+                    tmux.all_windows = lines.iter().filter_map(read).collect();
+                }
+                self.is_fresh = false;
+            }
+            Want::Prefix | Want::Program(_, _) | Want::Nothing => {}
+        }
+    }
+
+    /// A window of tmux has these panes now, in this order.
+    fn tmux_layout(&mut self, id: u64, window: u32, layout: &str) {
+        let Some(part) = read_layout(layout) else {
+            return;
+        };
+        let Some((gateway, tab, is_same)) = self.tmux(id).map(|it| {
+            let gateway = it.gateway;
+            let own = it.windows.entry(window).or_insert(Remote { name: String::new(), tab: None, layout: String::new() });
+            let is_same = own.layout == layout;
+            own.layout = String::from(layout);
+            (gateway, own.tab, is_same)
+        }) else {
+            return;
+        };
+        if is_same && tab.is_some() {
+            return;
+        }
+        let place = tab.and_then(|it| self.tab_place(it));
+        let index = match place {
+            Some((index, _)) => index,
+            None => self.tmux_window_for(id, gateway),
+        };
+        let mut new = Vec::new();
+        for (pane, columns, rows) in part.panes() {
+            let known = self.tmux(id).and_then(|it| it.panes.get(&pane).copied()).filter(|it| self.sessions.contains_key(it));
+            let session = match known {
+                Some(session) => session,
+                None => {
+                    let session = self.tmux_session(index, id, pane, gateway);
+                    if let Some(tmux) = self.tmux(id) {
+                        tmux.panes.insert(pane, session);
+                    }
+                    new.push(pane);
+                    session
+                }
+            };
+            if let Some(own) = self.sessions.get_mut(&session) {
+                let cell = own.screen.cell;
+                own.resize((columns, rows, cell));
+            }
+        }
+        let Some(node) = self.tmuxes.iter().find(|it| it.id == id).and_then(|it| part.node(&it.panes)) else {
+            return;
+        };
+        let now_there = node.panes();
+        let tab_id = match place {
+            Some((index, at)) => {
+                let old: Vec<u64> = panes_of(&self.windows[index].tabs[at]);
+                let tab = &mut self.windows[index].tabs[at];
+                tab.root = Some(node);
+                tab.is_zoomed = false;
+                if !now_there.contains(&tab.active) {
+                    tab.active = now_there[0];
+                }
+                if let Some(last) = new.last().and_then(|pane| self.tmuxes.iter().find(|it| it.id == id)?.panes.get(pane).copied()) {
+                    self.windows[index].tabs[at].active = last;
+                }
+                for gone in old.into_iter().filter(|it| !now_there.contains(it)) {
+                    self.tmux_pane_gone(gone);
+                }
+                self.windows[index].tabs[at].id
+            }
+            None => {
+                let tab = self.next_id();
+                let mut own = Tab::new(tab, node, now_there[0]);
+                own.tmux = Some((id, window));
+                let wants_front = self.tmux(id).map_or(false, |it| std::mem::take(&mut it.wants_front));
+                let window = &mut self.windows[index];
+                window.tabs.push(own);
+                if wants_front || window.tabs.len() == 1 {
+                    window.active = window.tabs.len() - 1;
+                }
+                tab
+            }
+        };
+        let name = self.tmux(id).and_then(|it| {
+            let own = it.windows.get_mut(&window)?;
+            own.tab = Some(tab_id);
+            Some(own.name.clone())
+        });
+        self.tmux_tab_named(Some(tab_id), &name.unwrap_or(String::new()));
+        self.window_changed(now_there[0]);
+        for pane in new {
+            self.tmux_asks_text(id, pane);
+        }
+    }
+
+    fn tmux_asks_text(&mut self, id: u64, pane: u32) {
+        let most = self.config.profiles[self.config.main].scrollback.min(10000);
+        self.tmux_send(id, &format!("capture-pane -p -e -q -J -t %{} -S -{}", pane, most), Want::Text(pane));
+    }
+
+    fn tmux_tab_named(&mut self, tab: Option<u64>, name: &str) {
+        if let Some((index, at)) = tab.and_then(|it| self.tab_place(it)) {
+            // tmux names its windows by what runs there, so that is as good as a title.
+            self.windows[index].tabs[at].title = name.replace('\\', "\\\\");
+            self.windows[index].is_bar_stale = true;
+            self.refresh_title(index);
+            self.redraw(index);
+        }
+    }
+
+    /// Where a window of tmux goes: into the window where tmux was started, or into its own.
+    fn tmux_window_for(&mut self, id: u64, gateway: u64) -> usize {
+        let kind = self.config.values.text("tmux_windows");
+        let known = self.tmuxes.iter().find(|it| it.id == id).and_then(|it| it.windows.values().filter_map(|it| it.tab).find_map(|it| self.tab_place(it))).map(|it| it.0);
+        let own = match kind.as_str() {
+            "windows" => None,
+            "new" => known,
+            _ => self.window_of(gateway).or(known),
+        };
+        own.unwrap_or_else(|| {
+            let profile = self.config.profiles[self.config.main].clone();
+            self.new_window(&profile, None)
+        })
+    }
+
+    /// A session of ours that shows a pane of tmux. Nothing runs in it here.
+    fn tmux_session(&mut self, window: usize, id: u64, pane: u32, gateway: u64) -> u64 {
+        let name = self.sessions.get(&gateway).map_or(String::new(), |it| it.profile.name.clone());
+        let name = if self.config.is_on("tmux_profile") && self.config.has_profile("tmux") { String::from("tmux") } else { name };
+        let profile = self.config.profile(&name);
+        let (host, user) = self.sessions.get(&gateway).map_or((String::new(), String::new()), |it| (it.host.clone(), it.user.clone()));
+        self.starts_empty = true;
+        let session = self.start_session(window, "/", &profile);
+        self.starts_empty = false;
+        if let Some(own) = self.sessions.get_mut(&session) {
+            own.tmux = Some((id, pane));
+            (own.host, own.user) = (host, user);
+            own.folder.clear();
+        }
+        session
+    }
+
+    fn tmux_pane_gone(&mut self, session: u64) {
+        let pane = self.sessions.get(&session).and_then(|it| it.tmux);
+        if let Some((id, pane)) = pane {
+            if let Some(tmux) = self.tmux(id) {
+                tmux.panes.remove(&pane);
+            }
+        }
+        self.end_session(session);
+    }
+
+    fn tmux_window_gone(&mut self, id: u64, window: u32) {
+        let Some(tab) = self.tmux(id).and_then(|it| it.windows.remove(&window)).and_then(|it| it.tab) else {
+            return;
+        };
+        if let Some(at) = self.away.iter().position(|it| it.id == tab) {
+            let own = self.away.remove(at);
+            return panes_of(&own).into_iter().for_each(|it| self.tmux_pane_gone(it));
+        }
+        if let Some((index, at)) = self.tab_place(tab) {
+            let own = self.windows[index].tabs.remove(at);
+            let window = &mut self.windows[index];
+            if window.active > at || window.active >= window.tabs.len() {
+                window.active = window.active.saturating_sub(1);
+            }
+            panes_of(&own).into_iter().for_each(|it| self.tmux_pane_gone(it));
+            self.keep_a_window(index, id);
+            self.after_leaving(index);
+        }
+    }
+
+    /// If tmux has the only window, the session where it runs has to come back before that closes.
+    fn keep_a_window(&mut self, index: usize, id: u64) {
+        let gateway = self.tmuxes.iter().find(|it| it.id == id).map_or(0, |it| it.gateway);
+        if self.windows.len() == 1 && self.windows[index].tabs.is_empty() && self.buried.contains(&gateway) {
+            self.buried.retain(|it| *it != gateway);
+            let tab = self.next_id();
+            self.windows[index].tabs.push(Tab::new(tab, Node::Pane(gateway), gateway));
+            self.windows[index].active = 0;
+        }
+    }
+
+    /// tmux is gone: its tabs close, and its session here goes on.
+    fn tmux_ended(&mut self, id: u64) {
+        let Some(at) = self.tmuxes.iter().position(|it| it.id == id) else {
+            return;
+        };
+        let windows: Vec<u32> = self.tmuxes[at].windows.keys().copied().collect();
+        windows.into_iter().for_each(|it| self.tmux_window_gone(id, it));
+        let tmux = self.tmuxes.remove(at);
+        for session in tmux.panes.values() {
+            self.take_pane(*session);
+            self.end_session(*session);
+        }
+        let now = self.now();
+        if let Some(own) = self.sessions.get_mut(&tmux.gateway) {
+            own.is_gateway = false;
+            own.parser.stop();
+            own.feed(b"\r\nDetached\r\n", now);
+            own.screen.events.clear();
+        }
+        let boards: Vec<u64> = self.boards.all.iter().filter(|it| it.kind == Kind::Dashboard).map(|it| it.id).collect();
+        boards.into_iter().for_each(|it| self.close_board(it));
+        self.unbury(tmux.gateway);
+        self.stale_session(tmux.gateway);
+        self.menus_changed();
+    }
+
+    /// Buries a session without asking whether another one is left, since tmux's come.
+    fn bury_quietly(&mut self, id: u64) {
+        let others = self.windows.iter().flat_map(|it| it.tabs.iter()).flat_map(panes_of).filter(|it| *it != id).count();
+        if others > 0 {
+            self.take_pane(id);
+            self.buried.push(id);
+            self.menus_changed();
+        }
+    }
+
+    // ---- What the user does ----
+
+    /// A pane that tmux has paused goes on.
+    pub fn tmux_continue(&mut self, session: u64, pane: &str) {
+        let id = self.sessions.get(&session).and_then(|it| it.tmux).map(|it| it.0);
+        if let (Some(id), Ok(pane)) = (id, pane.parse::<u32>()) {
+            self.tmux_send(id, &format!("refresh-client -A \"%{}:continue\"", pane), Want::Nothing);
+        }
+    }
+
+    /// Takes a window of tmux off the screen, or brings it back. In tmux nothing changes. Returns whether there is one.
+    pub fn show_tmux_window(&mut self, id: u64, window: u32, shows: bool) -> bool {
+        let Some(tab) = self.tmux(id).and_then(|it| it.windows.get(&window)).and_then(|it| it.tab) else {
+            return false;
+        };
+        if let Some(at) = self.away.iter().position(|it| it.id == tab).filter(|_| shows) {
+            let own = self.away.remove(at);
+            let Some(index) = self.front_index() else {
+                return false;
+            };
+            self.windows[index].tabs.push(own);
+            self.arrange(index);
+        } else if let Some((index, at)) = self.tab_place(tab).filter(|it| !shows && self.windows[it.0].tabs.len() > 1) {
+            let own = self.windows[index].tabs.remove(at);
+            self.away.push(own);
+            let window = &mut self.windows[index];
+            if window.active > at || window.active >= window.tabs.len() {
+                window.active = window.active.saturating_sub(1);
+            }
+            self.arrange(index);
+            self.refresh_title(index);
+        }
+        self.menus_changed();
+        true
+    }
+
+    /// What was typed for panes of tmux goes there as keys.
+    pub fn flush_tmux(&mut self) {
+        let mut all: Vec<(u64, u32, Vec<u8>)> = Vec::new();
+        for session in self.sessions.values_mut() {
+            if let Some((id, pane)) = session.tmux.filter(|_| !session.outbox.is_empty()) {
+                all.push((id, pane, std::mem::take(&mut session.outbox)));
+            }
+        }
+        for (id, pane, data) in all {
+            for part in data.chunks(256) {
+                let keys: Vec<String> = part.iter().map(|it| format!("{:02x}", it)).collect();
+                self.tmux_send(id, &format!("send-keys -t %{} -H {}", pane, keys.join(" ")), Want::Nothing);
+            }
+        }
+    }
+
+    /// A command of a program, which gets the answer.
+    pub fn tmux_ask(&mut self, id: u64, command: &str, client: u64, request: Json) {
+        self.tmux_send(id, command, Want::Program(client, request));
+    }
+
+    pub fn tmux_command(&mut self, session: u64, text: &str) {
+        if let Some(id) = self.tmux_of(session).filter(|_| !text.trim().is_empty()) {
+            self.tmux_send(id, text, Want::Nothing);
+            self.dashboard_asked(id);
+        }
+    }
+
+    pub fn tmux_action(&mut self, session: u64, action: Action) {
+        let Some(id) = self.tmux_of(session).or(self.tmuxes.last().map(|it| it.id)) else {
+            return;
+        };
+        let gateway = self.tmux(id).map_or(0, |it| it.gateway);
+        match action {
+            Action::TmuxDetach => self.tmux_send(id, "detach-client", Want::Nothing),
+            Action::TmuxForce => self.tmux_ended(id),
+            Action::TmuxWindow | Action::TmuxTab => {
+                if let Some(tmux) = self.tmux(id) {
+                    tmux.wants_front = true;
+                }
+                self.tmux_send(id, "new-window", Want::Nothing);
+            }
+            Action::TmuxDashboard => {
+                self.open_board(Kind::Dashboard, gateway);
+                self.dashboard_asked(id);
+            }
+            _ => self.ask_text(Ask::TmuxCommand(session), "A command for tmux, like new-window:", ""),
+        }
+    }
+
+    /// A key in the session where tmux runs. Returns whether it was one of the menu's.
+    pub fn gateway_key(&mut self, session: u64, sym: u32, text: &str) -> bool {
+        let Some(id) = self.tmuxes.iter().find(|it| it.gateway == session).map(|it| it.id) else {
+            return false;
+        };
+        if sym == crate::keys::ESCAPE {
+            self.tmux_send(id, "detach-client", Want::Nothing);
+        } else if text.eq_ignore_ascii_case("x") {
+            self.tmux_ended(id);
+        } else if text.eq_ignore_ascii_case("l") {
+            let is_on = self.tmux(id).map_or(false, |it| {
+                it.is_logged = !it.is_logged;
+                it.is_logged
+            });
+            self.say(session, if is_on { "tmux's protocol is shown here." } else { "tmux's protocol isn't shown any more." });
+        } else if text.eq_ignore_ascii_case("c") {
+            self.ask_text(Ask::TmuxCommand(session), "A command for tmux, like new-window:", "");
+        }
+        true
+    }
+
+    /// Splits a pane if it is tmux's. Returns whether it was.
+    pub fn tmux_split(&mut self, session: u64, is_beside: bool) -> bool {
+        let Some((id, pane)) = self.sessions.get(&session).and_then(|it| it.tmux) else {
+            return false;
+        };
+        self.tmux_send(id, &format!("split-window {} -t %{} -c \"#{{pane_current_path}}\"", if is_beside { "-h" } else { "-v" }, pane), Want::Nothing);
+        true
+    }
+
+    /// Sessions close here, so their panes do there.
+    pub fn tmux_closed(&mut self, sessions: &[u64]) {
+        for session in sessions {
+            if let Some((id, pane)) = self.sessions.get(session).and_then(|it| it.tmux) {
+                self.tmux_send(id, &format!("kill-pane -t %{}", pane), Want::Nothing);
+                if let Some(tmux) = self.tmux(id) {
+                    tmux.panes.remove(&pane);
+                }
+            }
+        }
+    }
+
+    pub fn tmux_zoomed(&mut self, session: u64) {
+        if let Some((id, pane)) = self.sessions.get(&session).and_then(|it| it.tmux) {
+            self.tmux_send(id, &format!("resize-pane -Z -t %{}", pane), Want::Nothing);
+        }
+    }
+
+    pub fn tmux_focused(&mut self, session: u64) {
+        if let Some((id, pane)) = self.sessions.get(&session).and_then(|it| it.tmux) {
+            self.tmux_send(id, &format!("select-pane -t %{}", pane), Want::Nothing);
+        }
+    }
+
+    pub fn tmux_renamed(&mut self, session: u64, name: &str) {
+        let window = self.tab_id_of(session).and_then(|it| self.tab_place(it)).and_then(|(index, at)| self.windows[index].tabs[at].tmux);
+        if let Some((id, window)) = window {
+            self.tmux_send(id, &format!("rename-window -t @{} {}", window, shell_word(name)), Want::Nothing);
+        }
+    }
+
+    /// The user has moved a divider beside a pane, so tmux moves it too.
+    pub fn tmux_resized(&mut self, session: u64) {
+        let Some((index, at)) = self.tab_id_of(session).and_then(|it| self.tab_place(it)) else {
+            return;
+        };
+        if self.windows[index].tabs[at].tmux.is_none() {
+            return;
+        }
+        let window = &self.windows[index];
+        let mut sizes = Vec::new();
+        for (pane, area) in window.panes(at) {
+            let inner = window.inner(pane, area);
+            if let Some((own, id, number)) = self.sessions.get(&pane).and_then(|it| Some((it, it.tmux?.0, it.tmux?.1))) {
+                let (wide, tall) = own.screen.cell;
+                let (x, y) = ((window.margin.0 * window.scale) as i32, (window.margin.1 * window.scale) as i32);
+                let size = (((inner.width - 2 * x).max(1) as usize / wide).max(2), ((inner.height - 2 * y).max(1) as usize / tall).max(1));
+                if size != (own.screen.columns, own.screen.rows) {
+                    sizes.push((id, number, size));
+                }
+            }
+        }
+        for (id, pane, (columns, rows)) in sizes {
+            self.tmux_send(id, &format!("resize-pane -t %{} -x {} -y {}", pane, columns, rows), Want::Nothing);
+        }
+    }
+
+    /// A window with tabs of tmux has another size now.
+    pub fn tmux_window_resized(&mut self, index: usize) {
+        let ids: BTreeSet<u64> = self.windows[index].tabs.iter().filter_map(|it| it.tmux).map(|it| it.0).collect();
+        for id in ids {
+            let Some(session) = self.windows[index].tabs.iter().find(|it| it.tmux.map(|it| it.0) == Some(id)).map(|it| it.active) else {
+                continue;
+            };
+            let size = self.tmux_room(session);
+            let is_new = self.tmux(id).map_or(false, |it| std::mem::replace(&mut it.size, size) != size);
+            if is_new {
+                self.tmux_send(id, &format!("refresh-client -C {}x{}", size.0, size.1), Want::Nothing);
+            }
+        }
+    }
+
+    fn tmux_shows(&mut self, id: u64, window: u32) {
+        let tab = self.tmux(id).and_then(|it| it.windows.get(&window)?.tab);
+        if let Some(tab) = tab {
+            self.show_tab_by_id(tab);
+        }
+    }
+
+    /// Keeps a variable up to date with a format of tmux's.
+    pub fn follow_tmux_format(&mut self, session: u64, format: &str, variable: &str) {
+        let Some((id, pane)) = self.sessions.get(&session).and_then(|it| it.tmux) else {
+            return;
+        };
+        let name = format!("ot{}-{}", session, variable.replace(['.', ' ', ':'], "_"));
+        if let Some(tmux) = self.tmux(id) {
+            tmux.formats.insert(name.clone(), (session, String::from(variable)));
+        }
+        self.tmux_send(id, &format!("refresh-client -B {}", shell_word(&format!("{}:%{}:{}", name, pane, format))), Want::Nothing);
+    }
+
+    // ---- The dashboard ----
+
+    fn dashboard_asked(&mut self, id: u64) {
+        if self.boards.all.iter().any(|it| it.kind == Kind::Dashboard) {
+            self.tmux_send(id, "list-sessions -F \"#{session_id}\t#{session_attached}\t#{session_name}\"", Want::Sessions);
+            self.tmux_send(id, "list-windows -a -F \"#{session_id}\t#{window_id}\t#{window_name}\"", Want::SessionWindows);
+        }
+    }
+
+    pub fn describe_dashboard(&mut self, board: &mut Board, page: &mut Page) {
+        let Some(id) = self.tmux_of(board.session).or(self.tmuxes.last().map(|it| it.id)) else {
+            return page.note("tmux isn't running in its control mode here. Start it with tmux -CC.");
+        };
+        if board.get("asked").is_empty() {
+            board.put("asked", "yes");
+            self.tmux_send(id, "list-sessions -F \"#{session_id}\t#{session_attached}\t#{session_name}\"", Want::Sessions);
+            self.tmux_send(id, "list-windows -a -F \"#{session_id}\t#{window_id}\t#{window_name}\"", Want::SessionWindows);
+        }
+        let Some(tmux) = self.tmuxes.iter().find(|it| it.id == id) else {
+            return;
+        };
+        let chosen = if board.get("session").is_empty() { tmux.session.clone() } else { String::from(board.get("session")) };
+        page.column();
+        let rows: Vec<Row> = tmux.sessions.iter().map(|(id, name, is_attached)| Row::new(id, name).mark_if(*id == tmux.session, "check=1").mark_if(*is_attached && *id != tmux.session, "right=attached")).collect();
+        page.rows("session", &chosen, "Sessions", "", &rows);
+        page.bar();
+        page.button("new_session", "+", "New session");
+        page.button("kill_session", "−", "Ends the session and all that runs in it");
+        page.button("rename_session", "Rename…", "");
+        page.button_if(chosen != tmux.session, "attach", "Attach", "");
+        page.end_bar();
+        page.column();
+        let rows: Vec<Row> = tmux.all_windows.iter().filter(|it| it.0 == chosen).map(|(_, id, name)| Row::new(&id.to_string(), name).mark(if tmux.windows.get(id).map_or(false, |it| it.tab.is_some()) { "check=1" } else { "check=0" })).collect();
+        let window = String::from(board.get("window"));
+        page.rows("window", &window, "Windows", "", &rows);
+        page.bar();
+        page.button("new_window", "+", "New window");
+        page.button_if(!window.is_empty(), "kill_window", "−", "Closes the window");
+        page.button_if(!window.is_empty(), "rename_window", "Rename…", "");
+        page.button_if(!window.is_empty() && chosen == tmux.session, "show", "Show or Hide", "");
+        page.end_bar();
+        page.end();
+        page.bar();
+        page.button("detach", "Detach", "");
+        page.fill();
+        page.end_bar();
+    }
+
+    pub fn dashboard_set(&mut self, at: usize, name: &str, value: &str) {
+        let board = &self.boards.all[at];
+        let session = board.session;
+        let Some(id) = self.tmux_of(session).or(self.tmuxes.last().map(|it| it.id)) else {
+            return;
+        };
+        let own = self.tmuxes.iter().find(|it| it.id == id).map_or(String::new(), |it| it.session.clone());
+        let chosen = if board.get("session").is_empty() { own } else { String::from(board.get("session")) };
+        let window = String::from(board.get("window"));
+        let send = |app: &mut App, command: String| {
+            app.tmux_send(id, &command, Want::Nothing);
+            app.dashboard_asked(id);
+        };
+        match name {
+            "new_session" => send(self, String::from("new-session -d")),
+            "kill_session" => send(self, format!("kill-session -t {}", chosen)),
+            "attach" | "session!" => send(self, format!("switch-client -t {}", chosen)),
+            "rename_session" => self.ask_text(Ask::TmuxRename(session, chosen), "Name of the session:", ""),
+            "new_window" => send(self, format!("new-window -t {}:", chosen)),
+            "kill_window" => send(self, format!("kill-window -t @{}", window)),
+            "rename_window" => self.ask_text(Ask::TmuxRename(session, format!("@{}", window)), "Name of the window:", ""),
+            "show" | "window!" | "window:check" => {
+                let number = if name == "window:check" { value } else { &window }.parse::<u32>().unwrap_or(u32::MAX);
+                let tab = self.tmux(id).and_then(|it| it.windows.get_mut(&number)).and_then(|it| it.tab.take());
+                match tab.and_then(|it| self.tab_place(it)) {
+                    Some((index, at)) => {
+                        // It goes on in tmux without a tab here.
+                        let own = self.windows[index].tabs.remove(at);
+                        self.windows[index].active = self.windows[index].active.min(self.windows[index].tabs.len().saturating_sub(1));
+                        if let Some(tmux) = self.tmux(id) {
+                            if let Some(it) = tmux.windows.get_mut(&number) {
+                                it.layout.clear();
+                            }
+                        }
+                        panes_of(&own).into_iter().for_each(|it| self.tmux_pane_gone(it));
+                        self.keep_a_window(index, id);
+                        self.after_leaving(index);
+                    }
+                    None => {
+                        if let Some(tmux) = self.tmux(id) {
+                            tmux.wants_front = true;
+                        }
+                        self.tmux_windows_asked(id);
+                    }
+                }
+            }
+            "detach" => self.tmux_send(id, "detach-client", Want::Nothing),
+            _ => {}
+        }
+        self.is_fresh = false;
+    }
+
+    /// Something was printed in a session that isn't read from a terminal.
+    pub fn output_came(&mut self, id: u64) {
+        let events = self.sessions.get_mut(&id).map_or(Vec::new(), |it| std::mem::take(&mut it.screen.events));
+        events.into_iter().for_each(|it: Event| self.event(id, it));
+        self.look_at_cursor(id);
+        self.shows_output(id);
+    }
+}

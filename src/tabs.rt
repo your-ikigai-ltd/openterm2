@@ -1,0 +1,697 @@
+//! Tabs and panes that move: to other places, windows and groups, and the menus of tabs and groups.
+
+use crate::actions::{Action, Deed};
+use crate::app::{App, Closing, Float, Group, Request, Tab, folder_of, panes_of};
+use crate::boards::Ask;
+use crate::config::Profile;
+use crate::layout::Node;
+use crate::menus::{MenuItem, TAB_COLORS, line, submenu};
+
+impl App {
+    // ---- New ones ----
+
+    pub fn new_tab(&mut self, index: usize, before: Option<u64>, profile: &std::rc::Rc<Profile>) {
+        if profile.values.is_on("always_window_profile") {
+            return self.new_window_with(profile, before);
+        }
+        if self.windows[index].is_locked {
+            return;
+        }
+        let folder = self.folder_for(profile, before, "tab");
+        // A new tab belongs to the group of the one that it comes from.
+        let group = self.windows[index].tabs.get(self.windows[index].active).map_or(0, |it| it.group);
+        let at_end = self.config.is_on("tabs_at_end");
+        self.open_tab(index, folder, profile);
+        let window = &mut self.windows[index];
+        if !at_end && group != 0 {
+            let active = window.active;
+            window.tabs[active].group = group;
+        }
+    }
+
+    pub fn new_window_with(&mut self, profile: &std::rc::Rc<Profile>, before: Option<u64>) {
+        let folder = self.folder_for(profile, before, "window");
+        let index = self.new_window(profile, None);
+        self.open_tab(index, folder, profile);
+        self.style_new_window(index, profile);
+    }
+
+    pub fn split_with(&mut self, index: usize, id: u64, profile: &std::rc::Rc<Profile>, is_beside: bool) {
+        if self.windows[index].is_locked || self.tmux_split(id, is_beside) {
+            return;
+        }
+        // A floating pane can't be split, so the new one floats too.
+        if self.sessions.get(&id).map_or(false, |it| it.is_floating) {
+            self.open_float(id, profile, None);
+            return;
+        }
+        let folder = self.folder_for(profile, Some(id), "pane");
+        let new = self.start_session(index, &folder, profile);
+        let window = &mut self.windows[index];
+        let Some(tab) = window.tabs.iter_mut().find(|it| panes_of(it).contains(&id)) else {
+            return;
+        };
+        if let Some(root) = &mut tab.root {
+            root.split(id, new, is_beside);
+        }
+        tab.active = new;
+        tab.is_zoomed = false;
+        self.window_changed(new);
+    }
+
+    pub fn duplicate_tab(&mut self, index: usize) {
+        let window = &self.windows[index];
+        let at = window.active;
+        let text = self.tab_text(index, at);
+        let mut lines = text.lines().peekable();
+        let first = lines.next().unwrap_or("");
+        let json = crate::json::Json::read(first.trim_start_matches("tab ")).unwrap_or_default();
+        let groups = self.windows[index].groups.iter().map(|it| (it.id, it.id)).collect();
+        if self.read_tab(&mut lines, index, &json, &groups).is_some() {
+            let window = &mut self.windows[index];
+            if let Some(tab) = window.tabs.pop() {
+                let id = tab.active;
+                window.tabs.insert(at + 1, tab);
+                window.active = at + 1;
+                self.window_changed(id);
+            }
+        }
+    }
+
+    // ---- Moving tabs ----
+
+    /// Puts a tab into a window of its own. Returns that window.
+    pub fn tab_to_window(&mut self, tab: u64) -> Option<u64> {
+        let (index, _) = self.tab_place(tab)?;
+        if self.windows[index].is_locked || self.windows[index].tabs.len() < 2 {
+            return None;
+        }
+        let to = self.open_empty_window();
+        self.place_tab(tab, to, 0);
+        Some(to)
+    }
+
+    pub fn shift_tab(&mut self, index: usize, is_right: bool) {
+        let window = &mut self.windows[index];
+        let (at, count) = (window.active, window.tabs.len());
+        let to = if is_right { at + 1 } else { at.wrapping_sub(1) };
+        if to >= count || window.tabs[at].is_pinned != window.tabs[to].is_pinned {
+            return;
+        }
+        // At the edge of its group a tab first leaves that, and then goes into the next one.
+        let (own, next) = (window.tabs[at].group, window.tabs[to].group);
+        if own != next {
+            window.tabs[at].group = if own != 0 { window.group(own).map_or(0, |it| it.parent) } else { next };
+            window.is_bar_stale = true;
+            self.tidy_groups(index);
+            self.menus_changed();
+            return;
+        }
+        window.tabs.swap(at, to);
+        window.active = to;
+        window.is_bar_stale = true;
+        self.redraw(index);
+        self.menus_changed();
+    }
+
+    pub fn pin_tab(&mut self, tab: u64) {
+        let Some((index, at)) = self.tab_place(tab) else {
+            return;
+        };
+        let window = &mut self.windows[index];
+        let active = window.tabs[window.active].id;
+        let mut own = window.tabs.remove(at);
+        own.is_pinned = !own.is_pinned;
+        own.group = 0;
+        let to = window.tabs.iter().position(|it| !it.is_pinned).unwrap_or(window.tabs.len());
+        window.tabs.insert(to, own);
+        window.active = window.tabs.iter().position(|it| it.id == active).unwrap_or(0);
+        window.is_bar_stale = true;
+        self.tidy_groups(index);
+        self.redraw(index);
+        self.menus_changed();
+    }
+
+    pub fn merge_windows(&mut self, index: usize) {
+        let to = self.windows[index].id;
+        let others: Vec<u64> = self.windows.iter().filter(|it| it.id != to && !it.is_locked && !it.is_hotkey).flat_map(|it| it.tabs.iter().map(|it| it.id)).collect();
+        for tab in others {
+            // Groups come along.
+            if let Some((from, at)) = self.tab_place(tab) {
+                let group = self.windows[from].tabs[at].group;
+                if let Some(group) = self.windows[from].group(group).cloned() {
+                    if let Some(to) = self.window(to).filter(|to| self.windows[*to].group(group.id).is_none()) {
+                        self.windows[to].groups.push(group);
+                    }
+                }
+                self.place_tab(tab, to, usize::MAX);
+            }
+        }
+    }
+
+    // ---- Moving sessions ----
+
+    pub fn session_to_window(&mut self, id: u64) -> Option<u64> {
+        let index = self.window_of(id)?;
+        if self.windows[index].is_locked || self.windows[index].tabs.iter().map(|it| panes_of(it).len()).sum::<usize>() < 2 {
+            return None;
+        }
+        let window = self.open_empty_window();
+        self.take_pane(id);
+        self.put_in_new_tab(id, window, usize::MAX);
+        Some(window)
+    }
+
+    pub fn session_to_tab(&mut self, id: u64) -> Option<u64> {
+        let index = self.window_of(id)?;
+        let (window, at) = (self.windows[index].id, self.windows[index].tabs.iter().position(|it| panes_of(it).contains(&id))?);
+        if self.windows[index].is_locked || panes_of(&self.windows[index].tabs[at]).len() < 2 {
+            return None;
+        }
+        self.take_pane(id);
+        self.put_in_new_tab(id, window, at + 1)
+    }
+
+    /// A session without a place gets a tab.
+    pub fn put_in_new_tab(&mut self, id: u64, window: u64, at: usize) -> Option<u64> {
+        let tab = self.next_id();
+        let index = self.window(window)?;
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.is_floating = false;
+        }
+        let window = &mut self.windows[index];
+        let at = at.min(window.tabs.len());
+        window.tabs.insert(at, Tab::new(tab, Node::Pane(id), id));
+        window.active = at;
+        self.window_changed(id);
+        Some(tab)
+    }
+
+    /// Moves a session next to another one: "left", "right", "above" or "below" it.
+    pub fn move_session_beside(&mut self, id: u64, to: u64, side: &str) {
+        let locked = |id: u64| self.window_of(id).map_or(true, |index| self.windows[index].is_locked);
+        if id == to || locked(id) || locked(to) {
+            return;
+        }
+        self.take_pane(id);
+        let Some(index) = self.window_of(to) else {
+            return;
+        };
+        let Some(at) = self.windows[index].tabs.iter().position(|it| panes_of(it).contains(&to)) else {
+            return;
+        };
+        let tab = &mut self.windows[index].tabs[at];
+        let is_float = tab.floats.iter().any(|it| it.id == to);
+        if is_float {
+            tab.floats.push(Float { id, x: 0.15, y: 0.15, width: 0.7, height: 0.7 });
+        } else if let Some(root) = &mut tab.root {
+            root.split_at(to, id, side, 0.5);
+        }
+        tab.active = id;
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.is_floating = is_float;
+        }
+        self.windows[index].active = at;
+        self.window_changed(id);
+    }
+
+    /// Two panes change their places, also in different windows.
+    pub fn swap_panes(&mut self, one: u64, two: u64) {
+        if one == two {
+            return;
+        }
+        let with = move |id: u64| if id == one { two } else if id == two { one } else { id };
+        let mut windows = Vec::new();
+        for (index, window) in self.windows.iter_mut().enumerate() {
+            for tab in window.tabs.iter_mut() {
+                let all = panes_of(tab);
+                if !all.contains(&one) && !all.contains(&two) {
+                    continue;
+                }
+                windows.push(index);
+                if let Some(root) = &mut tab.root {
+                    root.exchange(&with);
+                }
+                tab.floats.iter_mut().for_each(|it| it.id = with(it.id));
+                // The keyboard stays with its session if that is still there.
+                if !panes_of(tab).contains(&tab.active) {
+                    tab.active = with(tab.active);
+                }
+            }
+        }
+        for index in windows {
+            self.windows[index].shown.clear();
+            self.arrange(index);
+            self.refresh_title(index);
+        }
+    }
+
+    /// The user has chosen the pane that a session should be beside.
+    pub fn picked(&mut self, id: u64, to: u64, x: f64, y: f64) {
+        self.windows.iter_mut().for_each(|it| it.is_picking = None);
+        let area = self.window_of(to).and_then(|index| self.windows[index].panes(self.windows[index].active).into_iter().find(|it| it.0 == to)).map(|it| it.1);
+        let side = area.map_or("right", |area| {
+            // The nearest edge.
+            let (left, top) = ((x - area.x as f64) / area.width as f64, (y - area.y as f64) / area.height as f64);
+            let edges = [("left", left), ("right", 1.0 - left), ("above", top), ("below", 1.0 - top)];
+            edges.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or("right", |it| it.0)
+        });
+        self.move_session_beside(id, to, side);
+    }
+
+    /// Shows a session, wherever it is.
+    pub fn reveal_session(&mut self, id: u64) {
+        if self.buried.contains(&id) {
+            self.unbury(id);
+        }
+        self.show_peer(id);
+        if let Some(index) = self.window_of(id) {
+            if let Some(at) = self.windows[index].tabs.iter().position(|it| panes_of(it).contains(&id)) {
+                self.show_tab(index, at);
+                self.focus_pane(index, id);
+                self.requests.push(Request::Raise(self.windows[index].id));
+            }
+        }
+    }
+
+    // ---- Groups ----
+
+    pub fn next_color(&self, index: usize) -> u32 {
+        let used: Vec<u32> = self.windows[index].groups.iter().map(|it| it.color).collect();
+        TAB_COLORS.iter().map(|it| it.1).skip(4).chain(TAB_COLORS.iter().map(|it| it.1).take(4)).find(|it| !used.contains(it)).unwrap_or(TAB_COLORS[4].1)
+    }
+
+    /// Makes a group with a tab in it, inside of the tab's group if that is wanted.
+    pub fn group_tab(&mut self, tab: u64, name: &str, is_sub: bool) -> Option<u64> {
+        let (index, at) = self.tab_place(tab)?;
+        let id = self.next_id();
+        let color = self.next_color(index);
+        let window = &mut self.windows[index];
+        let old = window.tabs[at].group;
+        let parent = if is_sub { old } else { 0 };
+        window.groups.push(Group { id, name: String::from(name), color, parent, is_collapsed: false });
+        window.tabs[at].group = id;
+        window.tabs[at].is_pinned = false;
+        self.tidy_groups(index);
+        self.windows[index].is_bar_stale = true;
+        self.redraw(index);
+        self.menus_changed();
+        Some(id)
+    }
+
+    pub fn add_to_group(&mut self, tab: u64, group: u64) {
+        if let Some((index, at)) = self.tab_place(tab) {
+            let window = &mut self.windows[index];
+            window.tabs[at].group = group;
+            window.tabs[at].is_pinned = false;
+            self.tidy_groups(index);
+            self.windows[index].is_bar_stale = true;
+            self.redraw(index);
+            self.menus_changed();
+        }
+    }
+
+    pub fn ungroup_tab(&mut self, tab: u64) {
+        if let Some((index, at)) = self.tab_place(tab) {
+            let window = &mut self.windows[index];
+            let parent = window.group(window.tabs[at].group).map_or(0, |it| it.parent);
+            window.tabs[at].group = parent;
+            self.tidy_groups(index);
+            self.windows[index].is_bar_stale = true;
+            self.redraw(index);
+            self.menus_changed();
+        }
+    }
+
+    /// Tabs of a group are beside each other, and groups without tabs go.
+    pub fn tidy_groups(&mut self, index: usize) {
+        let Some(window) = self.windows.get_mut(index) else {
+            return;
+        };
+        if window.groups.is_empty() {
+            window.tabs.iter_mut().for_each(|it| it.group = 0);
+            return;
+        }
+        let active = window.tabs.get(window.active).map(|it| it.id);
+        let known: Vec<(u64, u64)> = window.groups.iter().map(|it| (it.id, it.parent)).collect();
+        let outer = |group: u64| known.iter().find(|it| it.0 == group).map_or(0, |it| if it.1 == 0 { it.0 } else { it.1 });
+        for tab in window.tabs.iter_mut().filter(|it| !known.iter().any(|known| known.0 == it.group)) {
+            tab.group = 0;
+        }
+        // By where the first tab of each group is.
+        let order = |tabs: &[Tab], wanted: &dyn Fn(&Tab) -> u64, own: u64| tabs.iter().position(|it| wanted(it) == own).unwrap_or(0);
+        let places: Vec<(usize, usize)> = window
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(at, tab)| {
+                let first = if tab.group == 0 { at } else { order(&window.tabs, &|it| outer(it.group), outer(tab.group)) };
+                (first, if tab.group == 0 { at } else { order(&window.tabs, &|it| it.group, tab.group) })
+            })
+            .collect();
+        let mut all: Vec<((usize, usize, usize), Tab)> = std::mem::take(&mut window.tabs).into_iter().enumerate().map(|(at, tab)| ((places[at].0, places[at].1, at), tab)).collect();
+        all.sort_by_key(|it| it.0);
+        window.tabs = all.into_iter().map(|it| it.1).collect();
+        window.active = active.and_then(|id| window.tabs.iter().position(|it| it.id == id)).unwrap_or(window.active.min(window.tabs.len().saturating_sub(1)));
+        let used: Vec<u64> = window.tabs.iter().map(|it| it.group).collect();
+        let is_used = |id: u64| used.contains(&id) || known.iter().any(|it| it.1 == id && used.contains(&it.0));
+        window.groups.retain(|it| is_used(it.id));
+        // The tab in front is never hidden.
+        let front = window.tabs.get(window.active).map_or(0, |it| it.group);
+        let parent = window.group(front).map_or(0, |it| it.parent);
+        for group in window.groups.iter_mut().filter(|it| it.id == front || it.id == parent) {
+            group.is_collapsed = false;
+        }
+    }
+
+    pub fn next_group(&mut self, index: usize, forward: bool) {
+        let window = &self.windows[index];
+        let count = window.tabs.len();
+        let own = window.tabs[window.active].group;
+        for step in 1..count {
+            let at = (window.active + if forward { step } else { count - step }) % count;
+            if window.tabs[at].group != own {
+                // Backwards, the group's first tab is what is meant.
+                let group = window.tabs[at].group;
+                let at = if forward || group == 0 { at } else { window.tabs.iter().position(|it| it.group == group).unwrap_or(at) };
+                return self.show_tab(index, at);
+            }
+        }
+    }
+
+    pub fn change_group(&mut self, group: u64, what: &str, value: &str) {
+        let Some(index) = self.windows.iter().position(|it| it.group(group).is_some()) else {
+            return;
+        };
+        let next = self.next_color(index);
+        let window = &mut self.windows[index];
+        let front = window.tabs.get(window.active).map_or(0, |it| it.group);
+        let holds_front = window.is_in_group(front, group);
+        let other = window.tabs.iter().position(|it| !window.is_in_group(it.group, group));
+        let has_children = window.groups.iter().any(|it| it.parent == group);
+        let parents: Vec<u64> = window.groups.iter().filter(|it| it.parent == 0).map(|it| it.id).collect();
+        let mut show = None;
+        if let Some(own) = window.groups.iter_mut().find(|it| it.id == group) {
+            match what {
+                "name" => own.name = String::from(value),
+                "color" => own.color = crate::parser::parse_color(value).unwrap_or(next),
+                "collapsed" => {
+                    let on = matches!(value, "true" | "1" | "yes") || value == "toggle" && !own.is_collapsed;
+                    // The only tabs of a window can't be hidden, and the tab in front can't either.
+                    if on && holds_front {
+                        show = other;
+                    }
+                    own.is_collapsed = on && (!holds_front || other.is_some());
+                }
+                "parent" => {
+                    let parent = value.parse::<u64>().unwrap_or(0);
+                    if parent == 0 || parents.contains(&parent) && parent != group && !has_children {
+                        own.parent = parent;
+                    }
+                }
+                _ => {}
+            }
+        }
+        window.is_bar_stale = true;
+        if let Some(at) = show {
+            self.show_tab(index, at);
+            if let Some(own) = self.windows[index].groups.iter_mut().find(|it| it.id == group) {
+                own.is_collapsed = true;
+            }
+        }
+        self.tidy_groups(index);
+        self.redraw(index);
+        self.menus_changed();
+    }
+
+    // ---- Menus ----
+
+    /// What a click with the right button on a tab offers.
+    pub fn tab_menu(&mut self, tab: u64) -> Vec<MenuItem> {
+        let Some((index, at)) = self.tab_place(tab) else {
+            return Vec::new();
+        };
+        let window = &self.windows[index];
+        let (count, own) = (window.tabs.len(), window.tabs[at].group);
+        let (is_pinned, is_locked) = (window.tabs[at].is_pinned, window.is_locked);
+        let groups: Vec<(u64, String)> = window.groups.iter().map(|it| (it.id, it.name.clone())).collect();
+        let color = self.sessions.get(&window.tabs[at].active).and_then(|it| it.tab_color);
+        let is_side = matches!(self.config.values.get("tab_bar_place"), "left" | "right");
+        let deed = |what: &str| Deed::new("choose", &format!("tab:{} {}", what, tab));
+        let mut to = vec![
+            self.item(1, if is_side { "New Tab Below" } else { "New Tab to the Right" }, deed("new")),
+            self.item(1, "Duplicate Tab", deed("duplicate")),
+            self.item(1, "Rename Tab…", deed("rename")),
+            line(1),
+        ];
+        let mut pin = self.item(1, "Pin Tab", deed("pin"));
+        pin.checked = Some(is_pinned);
+        to.push(pin);
+        to.push(submenu(1, "Tab Color"));
+        let mut none = self.item(2, "None", deed("color:"));
+        none.checked = Some(color.is_none());
+        to.push(none);
+        for (name, value) in TAB_COLORS {
+            let mut item = self.item(2, name, deed(&format!("color:#{:06x}", value & 0xffffff)));
+            item.checked = Some(color == Some(value));
+            to.push(item);
+        }
+        to.push(submenu(1, "Add Tab to Group"));
+        to.push(self.item(2, "New Group…", deed("group")));
+        if !groups.is_empty() {
+            to.push(line(2));
+        }
+        for (id, name) in groups {
+            let mut item = self.item(2, &name, deed(&format!("into:{}", id)));
+            item.checked = Some(id == own);
+            to.push(item);
+        }
+        if own != 0 {
+            to.push(self.item(1, "Move Tab to New Sub-group…", deed("subgroup")));
+            to.push(self.item(1, "Remove Tab from Group", deed("ungroup")));
+        }
+        to.push(line(1));
+        to.push(self.item(1, "Move to New Window", deed("window")));
+        to.push(line(1));
+        to.push(self.item(1, "Close Tab", deed("close")));
+        to.push(self.item(1, "Close Other Tabs", deed("others")));
+        to.push(self.item(1, if is_side { "Close Tabs Below" } else { "Close Tabs to the Right" }, deed("after")));
+        for item in to.iter_mut() {
+            let needs_more = matches!(item.label.as_str(), "Move to New Window" | "Close Other Tabs");
+            let is_last = item.label.starts_with("Close Tabs") && at + 1 == count;
+            if needs_more && count < 2 || is_last || is_locked && !matches!(item.label.as_str(), "Rename Tab…" | "-") {
+                item.is_on = false;
+            }
+        }
+        to
+    }
+
+    pub fn tab_menu_chosen(&mut self, what: &str) {
+        let Some((what, tab)) = what.rsplit_once(' ').and_then(|(what, tab)| Some((what, tab.parse::<u64>().ok()?))) else {
+            return;
+        };
+        let Some((index, at)) = self.tab_place(tab) else {
+            return;
+        };
+        let active = self.windows[index].tabs[at].active;
+        match what {
+            "new" => {
+                self.show_tab(index, at);
+                let profile = self.config.profiles[self.config.main].clone();
+                let folder = self.folder_for(&profile, Some(active), "tab");
+                self.open_tab_at(index, folder, &profile, at + 1);
+            }
+            "duplicate" => {
+                self.show_tab(index, at);
+                self.duplicate_tab(index);
+            }
+            "rename" => {
+                self.show_tab(index, at);
+                self.act(index, Action::TabTitle);
+            }
+            "pin" => self.pin_tab(tab),
+            "group" | "subgroup" => {
+                let title = self.tab_title(index, at);
+                self.ask_text(Ask::GroupTab(tab, what == "subgroup"), "Name of the group:", &title);
+            }
+            "ungroup" => self.ungroup_tab(tab),
+            "window" => drop(self.tab_to_window(tab)),
+            "close" => self.ask_to_close(index, Closing::Tab(tab)),
+            "others" => self.ask_to_close(index, Closing::Others(tab)),
+            "after" => self.ask_to_close(index, Closing::After(tab)),
+            _ => match what.split_once(':') {
+                Some(("color", color)) => {
+                    let color = crate::parser::parse_color(color);
+                    if let Some(session) = self.sessions.get_mut(&active) {
+                        session.tab_color = color;
+                    }
+                    self.session_changed(active);
+                }
+                Some(("into", group)) => self.add_to_group(tab, group.parse().unwrap_or(0)),
+                _ => {}
+            },
+        }
+        self.redraw(index.min(self.windows.len().saturating_sub(1)));
+    }
+
+    /// What a click with the right button on a group's name offers.
+    pub fn group_menu(&mut self, group: u64) -> Vec<MenuItem> {
+        let Some(index) = self.windows.iter().position(|it| it.group(group).is_some()) else {
+            return Vec::new();
+        };
+        let window = &self.windows[index];
+        let Some(own) = window.group(group).cloned() else {
+            return Vec::new();
+        };
+        let others: Vec<(u64, String)> = window.groups.iter().filter(|it| it.id != group && it.parent == 0).map(|it| (it.id, it.name.clone())).collect();
+        let has_children = window.groups.iter().any(|it| it.parent == group);
+        let deed = |what: &str| Deed::new("choose", &format!("group:{} {}", what, group));
+        let mut to = vec![
+            self.item(1, "New Tab in Group", deed("new")),
+            self.item(1, if own.is_collapsed { "Expand Group" } else { "Collapse Group" }, deed("collapse")),
+            self.item(1, "Rename Group…", deed("rename")),
+            submenu(1, "Color"),
+        ];
+        for (name, value) in TAB_COLORS {
+            let mut item = self.item(2, name, deed(&format!("color:#{:06x}", value & 0xffffff)));
+            item.checked = Some(own.color == value);
+            to.push(item);
+        }
+        to.push(line(1));
+        to.push(self.item(1, "Duplicate Group", deed("duplicate")));
+        to.push(self.item(1, "Move Group to New Window", deed("window")));
+        if own.parent != 0 {
+            to.push(self.item(1, "Move Group Out of Parent Group", deed("into:0")));
+        } else if !others.is_empty() && !has_children {
+            to.push(submenu(1, "Move Group Into"));
+            for (id, name) in others {
+                to.push(self.item(2, &name, deed(&format!("into:{}", id))));
+            }
+        }
+        to.push(self.item(1, "Save Group as Window Arrangement…", deed("save")));
+        to.push(line(1));
+        to.push(self.item(1, "Remove All Tabs from Group", deed("ungroup")));
+        to.push(self.item(1, "Close Group", deed("close")));
+        to.push(self.item(1, "Close Other Tabs", deed("others")));
+        to
+    }
+
+    pub fn group_menu_chosen(&mut self, what: &str) {
+        let Some((what, group)) = what.rsplit_once(' ').and_then(|(what, id)| Some((what, id.parse::<u64>().ok()?))) else {
+            return;
+        };
+        let Some(index) = self.windows.iter().position(|it| it.group(group).is_some()) else {
+            return;
+        };
+        let window = &self.windows[index];
+        let tabs: Vec<u64> = window.tabs.iter().filter(|it| window.is_in_group(it.group, group)).map(|it| it.id).collect();
+        let last = window.tabs.iter().rposition(|it| window.is_in_group(it.group, group)).unwrap_or(0);
+        match what {
+            "new" => {
+                let active = self.windows[index].tabs[last].active;
+                let profile = self.config.profiles[self.config.main].clone();
+                let folder = self.folder_for(&profile, Some(active), "tab");
+                self.open_tab_at(index, folder, &profile, last + 1);
+                let active = self.windows[index].active;
+                self.windows[index].tabs[active].group = group;
+                self.tidy_groups(index);
+            }
+            "collapse" => self.change_group(group, "collapsed", "toggle"),
+            "rename" => {
+                let name = self.windows[index].group(group).map_or(String::new(), |it| it.name.clone());
+                self.ask_text(Ask::GroupName(group), "Name of the group:", &name);
+            }
+            "duplicate" => {
+                let Some(old) = self.windows[index].group(group).cloned() else {
+                    return;
+                };
+                let new = self.next_id();
+                self.windows[index].groups.push(Group { id: new, ..old });
+                for tab in tabs {
+                    if let Some((index, at)) = self.tab_place(tab) {
+                        self.show_tab(index, at);
+                        self.duplicate_tab(index);
+                        let active = self.windows[index].active;
+                        self.windows[index].tabs[active].group = new;
+                    }
+                }
+                self.tidy_groups(index);
+            }
+            "window" => {
+                let Some(own) = self.windows[index].group(group).cloned() else {
+                    return;
+                };
+                let children: Vec<Group> = self.windows[index].groups.iter().filter(|it| it.parent == group).cloned().collect();
+                let groups: Vec<u64> = self.windows[index].tabs.iter().filter(|it| tabs.contains(&it.id)).map(|it| it.group).collect();
+                let to = self.open_empty_window();
+                if let Some(index) = self.window(to) {
+                    self.windows[index].groups.push(Group { parent: 0, ..own });
+                    self.windows[index].groups.extend(children);
+                }
+                for (tab, group) in tabs.into_iter().zip(groups) {
+                    self.place_tab(tab, to, usize::MAX);
+                    if let Some((index, at)) = self.tab_place(tab) {
+                        self.windows[index].tabs[at].group = group;
+                    }
+                }
+                if let Some(index) = self.window(to) {
+                    self.tidy_groups(index);
+                }
+            }
+            "save" => self.ask_text(Ask::SaveGroup(group), "Name of the arrangement:", ""),
+            "ungroup" => {
+                let parent = self.windows[index].group(group).map_or(0, |it| it.parent);
+                self.windows[index].tabs.iter_mut().filter(|it| it.group == group).for_each(|it| it.group = parent);
+                self.windows[index].groups.iter_mut().filter(|it| it.parent == group).for_each(|it| it.parent = 0);
+                self.tidy_groups(index);
+                self.menus_changed();
+            }
+            "close" => self.ask_to_close(index, Closing::Group(group)),
+            "others" => {
+                let others: Vec<u64> = self.windows[index].tabs.iter().filter(|it| !tabs.contains(&it.id) && !it.is_pinned).map(|it| it.id).collect();
+                for tab in others {
+                    if let Some((index, _)) = self.tab_place(tab) {
+                        self.ask_to_close(index, Closing::Tab(tab));
+                    }
+                }
+            }
+            _ => match what.split_once(':') {
+                Some(("color", color)) => self.change_group(group, "color", color),
+                Some(("into", parent)) => self.change_group(group, "parent", parent),
+                _ => {}
+            },
+        }
+        if index < self.windows.len() {
+            self.windows[index].is_bar_stale = true;
+            self.redraw(index);
+        }
+    }
+
+    /// Some tabs as an arrangement.
+    pub fn group_text(&self, group: u64) -> String {
+        let Some(index) = self.windows.iter().position(|it| it.group(group).is_some()) else {
+            return String::new();
+        };
+        let window = &self.windows[index];
+        let text = self.window_text(index);
+        let first = text.lines().next().unwrap_or("");
+        let mut out = format!("{}\n", first);
+        for line in text.lines().filter(|it| it.starts_with("group ")) {
+            out.push_str(&format!("{}\n", line));
+        }
+        for (at, _) in window.tabs.iter().enumerate().filter(|it| window.is_in_group(it.1.group, group)) {
+            out.push_str(&self.tab_text(index, at));
+        }
+        out
+    }
+
+    /// The other panes of a session's tab and how many there are.
+    pub fn tab_of_session(&self, index: usize, id: u64) -> Option<(usize, usize)> {
+        let window = &self.windows[index];
+        window.tabs.iter().enumerate().find(|it| panes_of(it.1).contains(&id)).map(|(at, tab)| (at, panes_of(tab).len()))
+    }
+
+    pub fn folder_in_front(&self) -> String {
+        self.front_session().and_then(|id| self.sessions.get(&id)).map_or(crate::app::home(), folder_of)
+    }
+}

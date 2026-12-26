@@ -1,0 +1,129 @@
+//! Smaller things of the menus: copying parts of commands, printing, duplicating, and the size of a window.
+
+use crate::actions::Action::{self, *};
+use crate::app::{App, Request};
+use crate::screen::OUTPUT;
+use crate::session::Session;
+
+/// How much larger or smaller a window gets each time, in columns and rows.
+const STEP: (f32, f32) = (4.0, 2.0);
+
+/// What a part of the text has: the commands in it, what they printed, or both but not the prompts.
+pub fn parts_of(session: &Session, from: u64, to: u64, has_commands: bool, has_output: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (line, id) in session.commands() {
+        let Some((_, end)) = session.command_lines(id).filter(|it| line < to && it.1 > from) else {
+            continue;
+        };
+        if let Some(command) = session.command(id).filter(|it| has_commands && line >= from && !it.text.is_empty()) {
+            parts.push(format!("{}\n", command.text.trim_end()));
+        }
+        // It is below the prompt. A mark on that line is of the command before, if that one has printed nothing.
+        let first = (line + 1..end).find(|it| session.screen.line(*it).map_or(false, |row| row.mark & OUTPUT != 0));
+        if let Some(first) = first.filter(|_| has_output) {
+            let text = session.text_between(first.max(from), end.min(to));
+            if !text.trim().is_empty() {
+                parts.push(format!("{}\n", text.trim_end_matches('\n')));
+            }
+        }
+    }
+    String::from(parts.concat().trim_end_matches('\n'))
+}
+
+impl App {
+    /// Does one of them. The others stay with `act`.
+    pub fn act_more(&mut self, index: usize, id: u64, action: Action) {
+        let window = self.windows[index].id;
+        match action {
+            CopyCommands | CopyOutput | CopyNoPrompts => {
+                let text = self.sessions.get(&id).and_then(|session| {
+                    let own = session.selected().map(|(from, to)| (from.0, to.0 + 1)).or(session.chosen.and_then(|it| session.command_lines(it)))?;
+                    Some(parts_of(session, own.0, own.1, action != CopyOutput, action != CopyCommands))
+                });
+                match text.filter(|it| !it.is_empty()) {
+                    Some(text) => self.copy(0, text),
+                    None => self.say(id, "There is none in what is selected. Commands are known once shell integration is on."),
+                }
+            }
+            PrintScreen | PrintSelection | PrintAll => {
+                let text = self.sessions.get(&id).map_or(String::new(), |it| match action {
+                    PrintSelection => it.selected_text().unwrap_or(String::new()),
+                    PrintAll => it.text_between(it.screen.span().0, it.screen.span().1),
+                    _ => it.text_between(it.top(), it.top() + it.screen.rows as u64),
+                });
+                if !text.trim().is_empty() {
+                    self.requests.push(Request::Print(window, String::from(text.trim_end())));
+                }
+            }
+            DuplicateSession | DuplicateToWindow | DuplicateBeside | DuplicateBelow | DuplicateFloating => {
+                let Some((profile, folder)) = self.sessions.get(&id).map(|it| (self.config.profile(&it.profile.name), crate::app::folder_of(it))) else {
+                    return;
+                };
+                // Where the first one is now, whatever the profile says about new ones.
+                self.next_folder = Some(folder).filter(|it| !it.is_empty());
+                match action {
+                    DuplicateToWindow => self.new_window_with(&profile, Some(id)),
+                    DuplicateBeside | DuplicateBelow => self.split_with(index, id, &profile, action == DuplicateBeside),
+                    DuplicateFloating => {
+                        self.open_float(id, &profile, None);
+                    }
+                    _ => self.new_tab(index, Some(id), &profile),
+                }
+                self.next_folder = None;
+            }
+            NewTabBeside => {
+                let (before, count) = (self.windows[index].active, self.windows[index].tabs.len());
+                let profile = self.config.profiles[self.config.main].clone();
+                self.new_tab(index, Some(id), &profile);
+                let window = &mut self.windows[index];
+                if window.tabs.len() > count && window.active > before + 1 {
+                    let tab = window.tabs.remove(window.active);
+                    window.tabs.insert(before + 1, tab);
+                    window.active = before + 1;
+                    window.is_bar_stale = true;
+                    self.redraw(index);
+                }
+            }
+            Wider | Narrower | Taller | Shorter => {
+                let Some(cell) = self.sessions.get(&id).map(|it| it.screen.cell) else {
+                    return;
+                };
+                let own = &self.windows[index];
+                let (wide, tall) = (STEP.0 * cell.0 as f32 / own.scale, STEP.1 * cell.1 as f32 / own.scale);
+                let (width, height) = match action {
+                    Wider => (own.width + wide, own.height),
+                    Narrower => ((own.width - wide).max(200.0), own.height),
+                    Taller => (own.width, own.height + tall),
+                    _ => (own.width, (own.height - tall).max(100.0)),
+                };
+                self.requests.push(Request::Resize(window, width.ceil() as i32, height.ceil() as i32));
+            }
+            RestoreSize => {
+                let Some((columns, rows)) = self.sessions.get(&id).map(|it| (it.profile.columns, it.profile.rows)) else {
+                    return;
+                };
+                self.windows[index].zoom = 0.0;
+                self.arrange(index);
+                self.resize_to(index, id, columns, rows);
+                self.redraw(index);
+            }
+            OpaqueActive => {
+                self.toggle_setting("opaque_active");
+                for index in 0..self.windows.len() {
+                    self.windows[index].is_stale = true;
+                    self.redraw(index);
+                }
+            }
+            ClearFind => {
+                self.windows[index].is_finding = false;
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.search = None;
+                }
+                self.windows[index].is_stale = true;
+                self.menus_changed();
+                self.redraw(index);
+            }
+            _ => {}
+        }
+    }
+}

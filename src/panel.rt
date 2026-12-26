@@ -1,0 +1,1161 @@
+//! The settings window for Cascabel, which has no toolkit of its own to make one with. settings.rt describes what is in it,
+//! and this draws that as macOS does, and says what a click or a key in it changes. The other desktops have ui/ for this.
+
+use crate::actions;
+use crate::draw::{self, Label};
+use crate::icons;
+use crate::keys::{self, CONTROL, LOGO, SHIFT};
+use crate::layout::Area;
+use crate::paint::Picture;
+use crate::theme::Palette;
+
+pub const SIZE: (i32, i32) = (1010, 700);
+
+const TOOLBAR: f32 = 74.0;
+pub const TEXT: f32 = 13.0;
+pub const SMALL: f32 = 11.0;
+const ROW: f32 = 30.0;
+const SIDE: f32 = 220.0;
+const FIELD: f32 = 230.0;
+const SLIDER: f32 = 190.0;
+const WELL: (f32, f32) = (44.0, 20.0);
+
+/// A line of the description.
+#[derive(Clone, PartialEq)]
+struct Item {
+    kind: String,
+    name: String,
+    value: String,
+    is_on: bool,
+    label: String,
+    more: String,
+}
+
+impl Item {
+    fn options(&self) -> Vec<(String, String)> {
+        let split = |part: &str| part.split_once('=').map_or((String::from(part), String::from(part)), |it| (String::from(it.0), String::from(it.1)));
+        self.more.split('|').filter(|it| !it.is_empty()).map(split).collect()
+    }
+
+    /// The least and the most of a number.
+    fn range(&self) -> (f32, f32) {
+        let part = |at: usize| self.more.split('|').nth(at).and_then(|it| it.parse::<f32>().ok()).unwrap_or(0.0);
+        (part(0), part(1))
+    }
+
+    fn is(&self, kind: &str) -> bool {
+        self.kind == kind
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
+    }
+}
+
+pub fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect { x, y, width, height }
+}
+
+/// What a click does.
+#[derive(Clone, PartialEq)]
+enum Does {
+    Page(usize),
+    Tab(usize),
+    Set(String, String),
+    /// Takes the keyboard for a field: its name, and what is in it.
+    Type(String, String),
+    /// A field's own button, which uses what is in the field.
+    Use(String),
+    /// Opens a menu below or above: the setting, its choices, and which is chosen.
+    Menu(String, Vec<(String, String)>, String),
+    /// Slides between two values. The rectangle is its track.
+    Slide(String, f32, f32, Rect),
+    Record(String),
+    Pick(String, u32),
+    /// In the picker: a colour, by its hue or by how strong and how bright it is.
+    Hue(Rect),
+    Shade(Rect),
+    Nothing,
+}
+
+/// What is open over the page.
+enum Over {
+    None,
+    Menu { name: String, options: Vec<(String, String)>, chosen: String, at: Rect, first: usize },
+    /// A name, and the colour as hue, strength and brightness from 0 to 1.
+    Picker { name: String, color: [f32; 3], at: Rect },
+}
+
+/// What the app has to do after something happened here.
+pub enum Wish {
+    Set(String, String),
+    Close,
+}
+
+pub struct Panel {
+    pub id: u64,
+    width: f32,
+    height: f32,
+    scale: f32,
+    items: Vec<Item>,
+    page: usize,
+    /// The tab of each page, and how far each tab was scrolled, in points.
+    tabs: Vec<usize>,
+    scroll: f32,
+    /// How high what is in the frame is, and its room.
+    long: (f32, f32),
+    /// The field that is being typed in: its name, its text, and whether all of that is selected.
+    typing: Option<(String, String, bool)>,
+    search: String,
+    recording: Option<String>,
+    over: Over,
+    drag: Option<Does>,
+    pointer: (f32, f32),
+    spots: Vec<(Rect, Does)>,
+    /// What the last search found, which is lit up until something else happens.
+    found: String,
+    picture: Picture,
+    pub is_stale: bool,
+    pub has_focus: bool,
+}
+
+/// One drawing, in points.
+pub struct Pen<'a> {
+    pub on: Picture,
+    pub scale: f32,
+    pub palette: &'a Palette,
+    pub label: &'a Label,
+    pub bold: &'a Label,
+}
+
+impl<'a> Pen<'a> {
+    /// Shapes are drawn on a small picture first, since drawing one takes as long as its picture is large.
+    pub fn shape(&mut self, at: Rect, line: Option<f32>, radius: f32, color: u32) {
+        let s = self.scale;
+        let (x, y) = ((at.x * s).floor(), (at.y * s).floor());
+        let mut small = Picture::new((at.width * s).ceil() as usize + 2, (at.height * s).ceil() as usize + 2);
+        let (left, top, wide, tall, radii) = (at.x * s - x, at.y * s - y, at.width * s, at.height * s, [radius * s; 4]);
+        match line {
+            Some(line) => small.round_line(left, top, wide, tall, radii, line * s, color),
+            None => small.round(left, top, wide, tall, radii, color),
+        }
+        draw::put(&mut self.on, &small, x as i32, y as i32);
+    }
+
+    pub fn round(&mut self, at: Rect, radius: f32, color: u32) {
+        self.shape(at, None, radius, color);
+    }
+
+    pub fn outline(&mut self, at: Rect, radius: f32, color: u32) {
+        self.shape(at, Some(1.0), radius, color);
+    }
+
+    pub fn text(&mut self, text: &str, size: f32, x: f32, y: f32, color: u32) {
+        self.label.draw(&mut self.on, text, size, self.scale, x, y, color);
+    }
+
+    pub fn path(&mut self, points: &[(f32, f32)], thick: f32, color: u32) {
+        let s = self.scale;
+        for pair in points.windows(2) {
+            self.on.stroke((pair[0].0 * s, pair[0].1 * s), (pair[1].0 * s, pair[1].1 * s), thick * s, color);
+        }
+    }
+
+    /// Something that is lighter than what is below it in the dark, and darker otherwise.
+    pub fn shade(&self, share: u32) -> u32 {
+        share << 24 | if self.palette.is_dark { 0xffffff } else { 0 }
+    }
+
+    /// A button's face.
+    pub fn button(&mut self, at: Rect, is_on: bool) {
+        let face = if self.palette.is_dark { 0xff48484b } else { 0xffffffff };
+        self.round(at, 6.0, if is_on { face } else { face & 0xffffff | 0x60000000 });
+        self.outline(at, 6.0, self.palette.control_line);
+    }
+
+    /// The two arrows of something with choices, on the accent.
+    pub fn chevrons(&mut self, x: f32, y: f32, is_on: bool) {
+        let accent = self.palette.accent;
+        self.round(rect(x - 8.0, y - 8.0, 16.0, 16.0), 4.5, if is_on { accent } else { self.shade(0x20) });
+        for way in [-1.0, 1.0] {
+            self.path(&[(x - 2.6, y + 1.6 * way), (x, y + 4.4 * way), (x + 2.6, y + 1.6 * way)], 1.3, 0xffffffff);
+        }
+    }
+
+    pub fn check(&mut self, x: f32, y: f32, is_set: bool, is_on: bool, is_round: bool) {
+        let at = rect(x, y - 7.0, 14.0, 14.0);
+        let radius = if is_round { 7.0 } else { 3.5 };
+        let accent = if is_on { self.palette.accent } else { self.palette.accent & 0xffffff | 0x70000000 };
+        if is_set {
+            self.round(at, radius, accent);
+            if is_round {
+                self.round(rect(x + 4.5, y - 2.5, 5.0, 5.0), 2.5, 0xffffffff);
+            } else {
+                self.path(&[(x + 3.6, y + 0.3), (x + 6.0, y + 3.0), (x + 10.4, y - 3.2)], 1.6, 0xffffffff);
+            }
+        } else {
+            self.round(at, radius, if self.palette.is_dark { 0x24ffffff } else { 0xffffffff });
+            self.outline(at, radius, self.shade(if is_on { 0x38 } else { 0x20 }));
+        }
+    }
+}
+
+pub fn color_of(text: &str) -> u32 {
+    crate::parser::parse_color(text).unwrap_or(0xff000000)
+}
+
+/// From hue, strength and brightness, each from 0 to 1.
+fn from_hsv(color: [f32; 3]) -> u32 {
+    let part = |shift: f32| {
+        let k = (shift + color[0] * 6.0) % 6.0;
+        let share = color[2] - color[2] * color[1] * k.min(4.0 - k).min(1.0).max(0.0);
+        (share * 255.0).round() as u32
+    };
+    0xff000000 | part(5.0) << 16 | part(3.0) << 8 | part(1.0)
+}
+
+fn to_hsv(color: u32) -> [f32; 3] {
+    let (r, g, b) = ((color >> 16 & 255) as f32 / 255.0, (color >> 8 & 255) as f32 / 255.0, (color & 255) as f32 / 255.0);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let span = most - least;
+    let hue = if span == 0.0 {
+        0.0
+    } else if most == r {
+        ((g - b) / span + 6.0) % 6.0
+    } else if most == g {
+        (b - r) / span + 2.0
+    } else {
+        (r - g) / span + 4.0
+    };
+    [hue / 6.0, if most == 0.0 { 0.0 } else { span / most }, most]
+}
+
+fn spell(color: u32) -> String {
+    format!("#{:06x}", color & 0xffffff)
+}
+
+impl Panel {
+    pub fn new(id: u64) -> Panel {
+        Panel {
+            id,
+            width: SIZE.0 as f32,
+            height: SIZE.1 as f32,
+            scale: 1.0,
+            items: Vec::new(),
+            page: 0,
+            tabs: Vec::new(),
+            scroll: 0.0,
+            long: (0.0, 0.0),
+            typing: None,
+            search: String::new(),
+            recording: None,
+            over: Over::None,
+            drag: None,
+            pointer: (-1.0, -1.0),
+            spots: Vec::new(),
+            found: String::new(),
+            picture: Picture::new(1, 1),
+            is_stale: true,
+            has_focus: false,
+        }
+    }
+
+    pub fn describe(&mut self, text: &str) {
+        let mut wanted = String::new();
+        self.items.clear();
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 7 {
+                continue;
+            }
+            let own = |at: usize| String::from(fields[at]);
+            if fields[0] == "go" {
+                wanted = own(1);
+                continue;
+            }
+            self.items.push(Item { kind: own(0), name: own(1), value: own(2), is_on: fields[3] == "1", label: own(4), more: own(5) });
+        }
+        let pages = self.items.iter().filter(|it| it.is("page")).count();
+        self.tabs.resize(pages, 0);
+        self.is_stale = true;
+        if !wanted.is_empty() {
+            self.turn_to(&wanted);
+        }
+    }
+
+    /// Shows a page, or a tab of one, as in `profiles/colors`.
+    fn turn_to(&mut self, place: &str) {
+        let (name, tab) = place.split_once('/').unwrap_or((place, ""));
+        let Some(start) = self.items.iter().position(|it| it.is("page") && it.name == name) else {
+            return;
+        };
+        self.page = self.items[..start].iter().filter(|it| it.is("page")).count();
+        let own = self.items[start + 1..].iter().take_while(|it| !it.is("page")).filter(|it| it.is("tab"));
+        if let Some(at) = own.map(|it| it.name.as_str()).position(|it| it == tab) {
+            self.tabs[self.page] = at;
+        }
+        self.scroll = 0.0;
+    }
+
+    pub fn resize(&mut self, width: i32, height: i32, scale: f32) {
+        (self.width, self.height, self.scale) = (width.max(1) as f32, height.max(1) as f32, scale.max(0.5).min(8.0));
+        self.is_stale = true;
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    // ---- What was typed ----
+
+    /// A field's text is used once the keyboard goes somewhere else.
+    fn finish(&mut self) -> Vec<Wish> {
+        let Some((name, text, _)) = self.typing.take() else {
+            return Vec::new();
+        };
+        let old = self.items.iter().find(|it| it.name == name).map(|it| it.value.clone());
+        if name == "?" || name == "#" || name.starts_with(['<', '>']) || self.items.iter().any(|it| it.is("ask") && it.name == name) || old.as_deref() == Some(text.as_str()) {
+            return Vec::new();
+        }
+        vec![Wish::Set(name, text)]
+    }
+
+    pub fn key(&mut self, sym: u32, held: u32, text: &str) -> Vec<Wish> {
+        self.is_stale = true;
+        if let Some(name) = self.recording.clone() {
+            if sym == keys::ESCAPE {
+                self.recording = None;
+                return Vec::new();
+            }
+            if sym == keys::BACKSPACE && held & (CONTROL | LOGO | SHIFT | keys::ALT) == 0 {
+                self.recording = None;
+                return vec![Wish::Set(name, String::from("none"))];
+            }
+            // Cascabel sends ⌘ as Control when it doesn't know the shortcut itself.
+            let held = if held & LOGO == 0 && held & CONTROL != 0 { held & !CONTROL | LOGO } else { held };
+            return actions::shortcut(sym, held).map_or(Vec::new(), |keys| self.record(keys));
+        }
+        let is_plain = held & (CONTROL | LOGO | keys::ALT) == 0;
+        if held & (CONTROL | LOGO) != 0 {
+            if let (Some((_, _, is_all)), 0x61) = (&mut self.typing, sym) {
+                *is_all = true;
+            }
+            return Vec::new();
+        }
+        match sym {
+            keys::ESCAPE => {
+                if !matches!(self.over, Over::None) {
+                    self.over = Over::None;
+                } else if self.typing.is_some() {
+                    self.typing = None;
+                    self.search.clear();
+                } else {
+                    return vec![Wish::Close];
+                }
+            }
+            keys::RETURN | keys::PAD_RETURN => return self.enter(),
+            keys::BACKSPACE => {
+                if let Some((_, text, is_all)) = &mut self.typing {
+                    if std::mem::take(is_all) {
+                        text.clear();
+                    } else {
+                        text.pop();
+                    }
+                }
+                self.typed();
+            }
+            _ if is_plain && !text.is_empty() && !text.chars().any(|it| it.is_control()) => self.text(text),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// The shortcut that was pressed, also if the desktop took it for a menu's entry.
+    pub fn record(&mut self, keys: (u32, u32)) -> Vec<Wish> {
+        self.is_stale = true;
+        self.recording.take().map_or(Vec::new(), |name| vec![Wish::Set(name, actions::spell(keys))])
+    }
+
+    pub fn text(&mut self, text: &str) {
+        self.is_stale = true;
+        if let Some((_, own, is_all)) = &mut self.typing {
+            if std::mem::take(is_all) {
+                own.clear();
+            }
+            own.extend(text.chars().filter(|it| !it.is_control()));
+        }
+        self.typed();
+    }
+
+    /// Searching shows what it finds at once, and a colour's field changes the colour in the picker.
+    fn typed(&mut self) {
+        let Some((name, text, _)) = &self.typing else {
+            return;
+        };
+        if name == "?" {
+            self.search = text.clone();
+        } else if name == "#" {
+            let color = crate::parser::parse_color(text);
+            if let (Some(new), Over::Picker { color, .. }) = (color, &mut self.over) {
+                *color = to_hsv(new);
+            }
+        }
+    }
+
+    fn enter(&mut self) -> Vec<Wish> {
+        let Some((name, text, _)) = self.typing.clone() else {
+            return Vec::new();
+        };
+        if name == "?" {
+            self.find(&text);
+            return Vec::new();
+        }
+        self.typing = None;
+        if name == "#" {
+            let Over::Picker { name, color, .. } = std::mem::replace(&mut self.over, Over::None) else {
+                return Vec::new();
+            };
+            return vec![Wish::Set(name, spell(from_hsv(color)))];
+        }
+        if text.is_empty() && self.items.iter().any(|it| it.is("ask") && it.name == name) {
+            return Vec::new();
+        }
+        // A path for a file: "<!preset" reads it, and ">!preset" writes it.
+        if let Some(sign) = name.chars().next().filter(|it| matches!(it, '<' | '>')) {
+            return vec![Wish::Set(String::from(&name[1..]), format!("{}{}", sign, crate::config::full_path(&text)))];
+        }
+        vec![Wish::Set(name, text)]
+    }
+
+    /// Goes to the first setting that is called this, or else has these words.
+    fn find(&mut self, wanted: &str) {
+        let wanted = wanted.to_lowercase();
+        if wanted.is_empty() {
+            return;
+        }
+        for round in 0..3 {
+            let (mut page, mut tab) = (0, 0);
+            let (mut pages, mut tabs) = (0, 0);
+            for item in self.items.iter() {
+                if item.is("page") {
+                    (page, tab, pages, tabs) = (pages, 0, pages + 1, 0);
+                } else if item.is("tab") {
+                    (tab, tabs) = (tabs, tabs + 1);
+                }
+                let name = item.label.to_lowercase();
+                if name.is_empty() || ["page", "tab", "title", "note", "raw", "side"].contains(&item.kind.as_str()) {
+                    continue;
+                }
+                let is_it = match round {
+                    0 => name.trim_end_matches([':', '…']) == wanted.trim_end_matches(':'),
+                    1 => name.contains(&wanted),
+                    _ => item.more.to_lowercase().contains(&wanted),
+                };
+                if is_it {
+                    self.found = item.name.clone();
+                    self.page = page;
+                    self.tabs[page] = tab;
+                    self.scroll = 0.0;
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- The pointer ----
+
+    pub fn moved(&mut self, x: f64, y: f64) -> (i32, Vec<Wish>) {
+        self.pointer = (x as f32, y as f32);
+        if let Some(does) = self.drag.clone() {
+            return (0, self.slide(&does));
+        }
+        if matches!(self.over, Over::Menu { .. }) {
+            self.is_stale = true;
+        }
+        let does = self.spots.iter().rev().find(|it| it.0.has(self.pointer.0, self.pointer.1)).map(|it| &it.1);
+        (matches!(does, Some(Does::Type(..))) as i32, Vec::new())
+    }
+
+    fn slide(&mut self, does: &Does) -> Vec<Wish> {
+        self.is_stale = true;
+        let (x, y) = self.pointer;
+        let share = |track: &Rect| ((x - track.x) / track.width).max(0.0).min(1.0);
+        match does {
+            Does::Slide(name, least, most, track) => {
+                let value = (least + share(track) * (most - least)).round();
+                let text = format!("{:.0}", value);
+                let item = self.items.iter_mut().find(|it| it.name == *name);
+                if item.as_ref().map_or(true, |it| it.value == text) {
+                    return Vec::new();
+                }
+                return vec![Wish::Set(name.clone(), text)];
+            }
+            Does::Hue(track) => {
+                if let Over::Picker { color, .. } = &mut self.over {
+                    color[0] = share(track).min(0.9999);
+                }
+            }
+            Does::Shade(field) => {
+                if let Over::Picker { color, .. } = &mut self.over {
+                    (color[1], color[2]) = (share(field), 1.0 - ((y - field.y) / field.height).max(0.0).min(1.0));
+                }
+            }
+            _ => {}
+        }
+        if let Over::Picker { color, .. } = &self.over {
+            self.typing = Some((String::from("#"), spell(from_hsv(*color)), true));
+        }
+        Vec::new()
+    }
+
+    pub fn released(&mut self) {
+        self.drag = None;
+    }
+
+    pub fn pressed(&mut self, x: f64, y: f64) -> Vec<Wish> {
+        self.pointer = (x as f32, y as f32);
+        self.is_stale = true;
+        self.found.clear();
+        let does = self.spots.iter().rev().find(|it| it.0.has(self.pointer.0, self.pointer.1)).map(|it| it.1.clone());
+        self.recording = self.recording.take().filter(|it| does == Some(Does::Record(it.clone())));
+        let mut wishes = if matches!(&does, Some(Does::Use(_) | Does::Hue(_) | Does::Shade(_) | Does::Nothing)) { Vec::new() } else { self.finish() };
+        let at = self.spots.iter().rev().find(|it| it.0.has(self.pointer.0, self.pointer.1)).map(|it| it.0).unwrap_or_default();
+        // A click beside a menu closes it, and does nothing else.
+        if !matches!(self.over, Over::None) && !matches!(&does, Some(Does::Set(..) | Does::Hue(_) | Does::Shade(_) | Does::Type(..) | Does::Nothing)) {
+            self.over = Over::None;
+            return wishes;
+        }
+        match does {
+            Some(Does::Page(page)) => (self.page, self.scroll) = (page, 0.0),
+            Some(Does::Tab(tab)) => (self.tabs[self.page], self.scroll) = (tab, 0.0),
+            Some(Does::Set(name, value)) => {
+                self.over = Over::None;
+                if value == "<" || value == ">" {
+                    // The path is typed where the menu was opened.
+                    self.typing = Some((format!("{}{}", value, name), String::from(if value == "<" { "~/Downloads/" } else { "~/Colors.itermcolors" }), false));
+                } else {
+                    wishes.push(Wish::Set(name, value));
+                }
+            }
+            Some(Does::Type(name, text)) => {
+                let is_search = name == "?";
+                self.typing = Some((name, text, true));
+                if is_search {
+                    self.typed();
+                }
+            }
+            Some(Does::Use(name)) => {
+                if self.typing.as_ref().map_or(false, |it| it.0 == name) {
+                    wishes.extend(self.enter());
+                }
+            }
+            Some(Does::Menu(name, options, chosen)) => {
+                let first = options.iter().position(|it| it.0 == chosen).map_or(0, |it| it.saturating_sub(12));
+                self.over = Over::Menu { name, options, chosen, at, first };
+            }
+            Some(Does::Pick(name, color)) => {
+                self.over = Over::Picker { name, color: to_hsv(color), at };
+                self.typing = Some((String::from("#"), spell(color), true));
+            }
+            Some(Does::Record(name)) => self.recording = if self.recording.is_some() { None } else { Some(name) },
+            Some(does @ (Does::Slide(..) | Does::Hue(_) | Does::Shade(_))) => {
+                self.drag = Some(does.clone());
+                wishes.extend(self.slide(&does));
+            }
+            Some(Does::Nothing) | None => {}
+        }
+        wishes
+    }
+
+    pub fn scrolled(&mut self, dy: f64) {
+        self.is_stale = true;
+        if let Over::Menu { first, options, .. } = &mut self.over {
+            let most = options.len().saturating_sub(MENU_ROWS);
+            *first = first.saturating_add_signed((dy / 24.0).round() as isize).min(most);
+            return;
+        }
+        self.scroll = (self.scroll + dy as f32).min((self.long.0 - self.long.1).max(0.0)).max(0.0);
+    }
+
+    // ---- Drawing ----
+
+    pub fn draw(&mut self, label: &Label, bold: &Label, palette: &Palette) -> (usize, usize, &[u32]) {
+        let (width, height) = ((self.width * self.scale).round() as usize, (self.height * self.scale).round() as usize);
+        if self.is_stale || self.picture.width != width || self.picture.height != height {
+            self.is_stale = false;
+            self.spots.clear();
+            let mut pen = Pen { on: Picture::new(width, height), scale: self.scale, palette, label, bold };
+            draw::paint(&mut pen.on, Area { x: 0, y: 0, width: width as i32, height: height as i32 }, palette.window | 0xff000000, 1.0);
+            self.draw_toolbar(&mut pen);
+            self.draw_page(&mut pen);
+            self.draw_over(&mut pen);
+            self.picture = pen.on;
+        }
+        (width, height, &self.picture.pixels)
+    }
+
+    fn draw_toolbar(&mut self, pen: &mut Pen) {
+        let line = pen.shade(0x18);
+        pen.round(rect(0.0, TOOLBAR, self.width, 1.0), 0.0, line);
+        let pages: Vec<(String, String)> = self.items.iter().filter(|it| it.is("page")).map(|it| (it.name.clone(), it.label.clone())).collect();
+        let mut x = 14.0;
+        for (index, (name, title)) in pages.iter().enumerate() {
+            let wide = (pen.label.width(title, SMALL + 0.5) + 20.0).max(64.0);
+            let at = rect(x, 8.0, wide, 56.0);
+            let is_chosen = index == self.page;
+            let color = if is_chosen { pen.palette.accent } else { pen.palette.faint_text | 0xb0000000 };
+            if is_chosen {
+                pen.round(at, 9.0, pen.palette.accent & 0xffffff | 0x20000000);
+                pen.outline(at, 9.0, pen.shade(0x20));
+            }
+            let side = (26.0 * self.scale).round() as usize;
+            let icon = icons::draw(name, side, color | 0xff000000);
+            draw::put(&mut pen.on, &icon, ((x + wide / 2.0 - 13.0) * self.scale) as i32, (13.0 * self.scale) as i32);
+            let left = x + (wide - pen.label.width(title, SMALL + 0.5)) / 2.0;
+            pen.text(title, SMALL + 0.5, left, 57.0, color);
+            self.spots.push((at, Does::Page(index)));
+            x += wide + 4.0;
+        }
+        let at = rect(self.width - 14.0 - 210.0, 22.0, 210.0, 28.0);
+        let search = self.search.clone();
+        self.field(pen, at, "?", &search, "Search", true, 14.0);
+    }
+
+    /// A field for text. While it is typed in, that shows, with a caret behind it.
+    fn field(&mut self, pen: &mut Pen, at: Rect, name: &str, value: &str, hint: &str, is_on: bool, radius: f32) {
+        let own = self.typing.as_ref().filter(|it| it.0 == name).cloned();
+        pen.round(at, radius, if pen.palette.is_dark { 0x40000000 } else { 0xffffffff });
+        let ring = if own.is_some() { pen.palette.accent } else { pen.shade(0x28) };
+        pen.outline(at, radius, ring);
+        if own.is_some() {
+            pen.outline(rect(at.x - 1.0, at.y - 1.0, at.width + 2.0, at.height + 2.0), radius + 1.0, ring & 0xffffff | 0x90000000);
+        }
+        let text = own.as_ref().map_or(value, |it| it.1.as_str());
+        let base = at.y + at.height / 2.0 + 4.6;
+        let left = at.x + radius.max(8.0);
+        let room = at.width - 2.0 * radius.max(8.0);
+        // The end is where the typing is.
+        let mut shown = String::from(text);
+        while !shown.is_empty() && pen.label.width(&shown, TEXT) > room {
+            shown.remove(0);
+        }
+        if own.is_none() {
+            shown = pen.label.shorten(text, TEXT, room);
+        }
+        let wide = pen.label.width(&shown, TEXT);
+        if own.as_ref().map_or(false, |it| it.2) && !shown.is_empty() {
+            pen.round(rect(left - 1.0, at.y + 5.0, wide + 2.0, at.height - 10.0), 2.0, pen.palette.accent & 0xffffff | 0x70000000);
+        }
+        let color = if is_on { pen.palette.text } else { pen.palette.faint_text & 0xffffff | 0x50000000 };
+        if shown.is_empty() {
+            pen.text(hint, TEXT, left, base, pen.palette.faint_text & 0xffffff | 0x60000000);
+        } else {
+            pen.text(&shown, TEXT, left, base, color);
+        }
+        if own.is_some() && !own.map_or(false, |it| it.2) {
+            pen.round(rect(left + wide + 0.5, at.y + 6.0, 1.5, at.height - 12.0), 0.0, pen.palette.accent);
+        }
+        if is_on {
+            self.spots.push((at, Does::Type(String::from(name), String::from(value))));
+        }
+    }
+
+    /// The items of the page, from its first to the next page.
+    fn page_items(&self) -> Vec<Item> {
+        let starts: Vec<usize> = (0..self.items.len()).filter(|at| self.items[*at].is("page")).collect();
+        let Some(start) = starts.get(self.page) else {
+            return Vec::new();
+        };
+        let end = starts.get(self.page + 1).copied().unwrap_or(self.items.len());
+        self.items[start + 1..end].to_vec()
+    }
+
+    fn draw_page(&mut self, pen: &mut Pen) {
+        let mut items = self.page_items();
+        let (mut left, bottom) = (16.0, self.height - 16.0);
+        if items.first().map_or(false, |it| it.is("side")) {
+            let end = items.iter().position(|it| it.is("main")).unwrap_or(items.len());
+            let side: Vec<Item> = items.drain(..end).collect();
+            self.draw_side(pen, &side[1..], rect(left, TOOLBAR + 30.0, SIDE, bottom - TOOLBAR - 30.0));
+            items.remove(0);
+            left += SIDE + 14.0;
+        }
+        let tabs: Vec<String> = items.iter().filter(|it| it.is("tab")).map(|it| it.label.clone()).collect();
+        let top = TOOLBAR + if tabs.is_empty() { 16.0 } else { 30.0 };
+        let frame = rect(left, top, self.width - left - 16.0, bottom - top);
+        pen.round(frame, 9.0, pen.shade(0x09));
+        pen.outline(frame, 9.0, pen.shade(0x20));
+        let tab = self.tabs.get(self.page).copied().unwrap_or(0).min(tabs.len().saturating_sub(1));
+
+        // What is in the frame has a picture of its own, which the frame cuts.
+        let inside = rect(frame.x + 1.0, frame.y + if tabs.is_empty() { 1.0 } else { 15.0 }, frame.width - 2.0, frame.height - if tabs.is_empty() { 2.0 } else { 16.0 });
+        let starts: Vec<usize> = (0..items.len()).filter(|at| items[*at].is("tab")).collect();
+        let shown = match starts.get(tab) {
+            Some(start) => items[start + 1..starts.get(tab + 1).copied().unwrap_or(items.len())].to_vec(),
+            None => items,
+        };
+        let s = self.scale;
+        let size = ((inside.width * s) as usize, (inside.height * s) as usize);
+        let whole = std::mem::replace(&mut pen.on, Picture::new(size.0.max(1), size.1.max(1)));
+        let old = std::mem::take(&mut self.spots);
+        let long = self.draw_form(pen, &shown, inside.width, 14.0 - self.scroll) + self.scroll + 14.0;
+        self.long = (long, inside.height);
+        if long > inside.height {
+            // How far this is scrolled.
+            let share = inside.height / long;
+            let bar = rect(inside.width - 9.0, 4.0 + self.scroll * share * (inside.height - 8.0) / inside.height, 5.0, share * (inside.height - 8.0));
+            pen.round(bar, 2.5, pen.shade(0x40));
+        }
+        let form = std::mem::replace(&mut pen.on, whole);
+        draw::put(&mut pen.on, &form, (inside.x * s).round() as i32, (inside.y * s).round() as i32);
+        let new = std::mem::replace(&mut self.spots, old);
+        for (at, does) in new {
+            let moved = rect(at.x + inside.x, at.y + inside.y, at.width, at.height);
+            let (from, to) = (moved.y.max(inside.y), (moved.y + moved.height).min(inside.y + inside.height));
+            if to > from {
+                let does = match does {
+                    Does::Slide(name, least, most, track) => Does::Slide(name, least, most, rect(track.x + inside.x, track.y + inside.y, track.width, track.height)),
+                    does => does,
+                };
+                self.spots.push((rect(moved.x, from, moved.width, to - from), does));
+            }
+        }
+
+        // The tabs stand on the frame's upper edge.
+        let wides: Vec<f32> = tabs.iter().map(|it| pen.label.width(it, TEXT) + 28.0).collect();
+        let all: f32 = wides.iter().sum();
+        let mut x = frame.x + (frame.width - all) / 2.0;
+        let ground = draw::mix(pen.palette.window | 0xff000000, if pen.palette.is_dark { 0xffffffff } else { 0xff000000 }, 0.12);
+        if !tabs.is_empty() {
+            pen.round(rect(x, frame.y - 13.0, all, 26.0), 7.0, ground);
+        }
+        for (index, (title, wide)) in tabs.iter().zip(wides.iter()).enumerate() {
+            let at = rect(x, frame.y - 13.0, *wide, 26.0);
+            if index == tab {
+                pen.round(at, 7.0, pen.palette.accent);
+            }
+            pen.text(title, TEXT, x + 14.0, frame.y + 4.6, if index == tab { 0xffffffff } else { pen.palette.text });
+            self.spots.push((at, Does::Tab(index)));
+            x += wide;
+        }
+    }
+
+    /// The list beside the tabs, with its buttons below.
+    fn draw_side(&mut self, pen: &mut Pen, items: &[Item], at: Rect) {
+        let list = rect(at.x, at.y, at.width, at.height - 36.0);
+        if let Some(item) = items.iter().find(|it| it.is("list")) {
+            self.draw_list(pen, item, list);
+        }
+        let mut x = at.x;
+        for item in items.iter().filter(|it| it.is("button") || it.is("menu")) {
+            x += self.draw_button(pen, item, x, at.y + at.height - 14.0) + 6.0;
+        }
+    }
+
+    fn draw_list(&mut self, pen: &mut Pen, item: &Item, at: Rect) {
+        pen.bold.draw(&mut pen.on, &item.label, SMALL, pen.scale, at.x + 4.0, at.y - 7.0, pen.palette.faint_text);
+        pen.round(at, 6.0, if pen.palette.is_dark { 0x30000000 } else { 0xffffffff });
+        pen.outline(at, 6.0, pen.shade(0x20));
+        for (index, (value, label)) in item.options().iter().enumerate() {
+            let row = rect(at.x + 4.0, at.y + 4.0 + index as f32 * 24.0, at.width - 8.0, 24.0);
+            if row.y + row.height > at.y + at.height {
+                break;
+            }
+            let is_chosen = *value == item.value;
+            if is_chosen {
+                pen.round(row, 5.0, pen.palette.accent);
+            }
+            let label = pen.label.shorten(label, TEXT, row.width - 16.0);
+            pen.text(&label, TEXT, row.x + 8.0, row.y + 16.6, if is_chosen { 0xffffffff } else { pen.palette.text });
+            self.spots.push((row, Does::Set(item.name.clone(), value.clone())));
+        }
+    }
+
+    /// Returns how wide it is.
+    fn draw_button(&mut self, pen: &mut Pen, item: &Item, x: f32, middle: f32) -> f32 {
+        let is_menu = item.is("menu");
+        let wide = (pen.label.width(&item.label, TEXT) + 24.0 + if is_menu { 18.0 } else { 0.0 }).max(30.0);
+        let at = rect(x, middle - 12.0, wide, 24.0);
+        pen.button(at, item.is_on);
+        let color = if item.is_on { pen.palette.text } else { pen.palette.faint_text & 0xffffff | 0x50000000 };
+        let left = if is_menu { x + 12.0 } else { x + (wide - pen.label.width(&item.label, TEXT)) / 2.0 };
+        pen.text(&item.label, TEXT, left, middle + 4.6, color);
+        if is_menu {
+            pen.chevrons(x + wide - 13.0, middle, item.is_on);
+        }
+        if item.is_on {
+            let does = if is_menu { Does::Menu(item.name.clone(), item.options(), String::from("\n")) } else { Does::Set(item.name.clone(), item.value.clone()) };
+            self.spots.push((at, does));
+        }
+        wide
+    }
+
+    fn well(&mut self, pen: &mut Pen, name: &str, value: &str, x: f32, middle: f32, is_on: bool) {
+        let at = rect(x, middle - WELL.1 / 2.0, WELL.0, WELL.1);
+        let color = color_of(value);
+        pen.round(at, 5.0, if is_on { color } else { color & 0xffffff | 0x60000000 });
+        pen.outline(at, 5.0, pen.shade(0x40));
+        if is_on {
+            self.spots.push((at, Does::Pick(String::from(name), color)));
+        }
+    }
+
+    /// Draws the items from `y` down, and returns where they end.
+    fn draw_form(&mut self, pen: &mut Pen, items: &[Item], width: f32, mut y: f32) -> f32 {
+        let mut left = 24.0;
+        let (mut column_top, mut column_end): (Option<f32>, f32) = (None, 0.0);
+        let mut at = 0;
+        let mut indent = self.indent(pen, items);
+        let mut widest: f32 = 0.0;
+        while at < items.len() {
+            let item = &items[at];
+            at += 1;
+            let is_lit = !self.found.is_empty() && item.name == self.found;
+            match item.kind.as_str() {
+                "column" => {
+                    // The next one is beside what was in this one.
+                    if let Some(top) = column_top {
+                        column_end = column_end.max(y);
+                        (y, left) = (top, left + widest + 34.0);
+                    } else {
+                        column_top = Some(y);
+                    }
+                    widest = 0.0;
+                    indent = self.indent(pen, &items[at..]);
+                    continue;
+                }
+                "end" => {
+                    (y, left, column_top) = (column_end.max(y) + 6.0, 24.0, None);
+                    indent = self.indent(pen, &items[at..]);
+                    continue;
+                }
+                "title" => {
+                    y += if at > 1 { 8.0 } else { 0.0 };
+                    pen.bold.draw(&mut pen.on, &item.label, TEXT, pen.scale, left, y + 14.0, pen.palette.text);
+                    y += 26.0;
+                    continue;
+                }
+                "note" => {
+                    for line in wrap(pen.label, &item.label, SMALL, width - 48.0) {
+                        pen.text(&line, SMALL, left, y + 12.0, pen.palette.faint_text);
+                        y += 16.0;
+                    }
+                    y += 8.0;
+                    continue;
+                }
+                "key" | "raw" => {
+                    // A table: what the first cell is called, and what the setting is called.
+                    if at < 2 || items[at - 2].kind != item.kind {
+                        let heads = if item.is("key") { ["Key Combination", "Action"] } else { ["Setting", "Value"] };
+                        pen.bold.draw(&mut pen.on, heads[0], SMALL, pen.scale, left + 8.0, y + 11.0, pen.palette.faint_text);
+                        pen.bold.draw(&mut pen.on, heads[1], SMALL, pen.scale, left + 208.0, y + 11.0, pen.palette.faint_text);
+                        y += 18.0;
+                    }
+                    let row = rect(left, y, width - 48.0, 27.0);
+                    if row.y + row.height > 0.0 && row.y < pen.on.height as f32 / pen.scale {
+                        if at % 2 == 0 {
+                            pen.round(row, 5.0, pen.shade(0x0a));
+                        }
+                        if is_lit {
+                            pen.round(row, 5.0, pen.palette.accent & 0xffffff | 0x50000000);
+                        }
+                        if item.is("key") {
+                            let is_waiting = self.recording.as_deref() == Some(item.name.as_str());
+                            let cell = rect(left + 4.0, y + 2.5, 184.0, 22.0);
+                            pen.button(cell, true);
+                            if is_waiting {
+                                pen.outline(cell, 6.0, pen.palette.accent);
+                            }
+                            let text = if is_waiting { "Press a key…" } else if item.value.is_empty() { "—" } else { &item.value };
+                            let middle = cell.x + (cell.width - pen.label.width(text, TEXT)) / 2.0;
+                            pen.text(text, TEXT, middle, y + 18.0, pen.palette.text);
+                            pen.text(&item.label, TEXT, left + 208.0, y + 18.0, pen.palette.text);
+                            self.spots.push((cell, Does::Record(item.name.clone())));
+                        } else {
+                            pen.text(&item.name, TEXT, left + 8.0, y + 18.0, pen.palette.text);
+                            self.field(pen, rect(left + 204.0, y + 2.0, width - 48.0 - 208.0, 23.0), &item.name, &item.value, "", true, 5.0);
+                        }
+                    }
+                    y += 28.0;
+                    continue;
+                }
+                "list" => {
+                    let tall = 230.0;
+                    self.draw_list(pen, item, rect(left, y + 20.0, width - 48.0, tall));
+                    y += tall + 30.0;
+                    continue;
+                }
+                "button" | "menu" => {
+                    let mut x = left;
+                    let mut next = item;
+                    loop {
+                        x += self.draw_button(pen, next, x, y + ROW / 2.0) + 6.0;
+                        match items.get(at).filter(|it| it.is("button") || it.is("menu")) {
+                            Some(item) => (next, at) = (item, at + 1),
+                            None => break,
+                        }
+                    }
+                    widest = widest.max(x - left);
+                    y += ROW + 4.0;
+                    // A path for a file that the menu asked for.
+                    if let Some((name, text, _)) = self.typing.clone().filter(|it| it.0.len() > 1 && it.0[1..] == item.name) {
+                        let field = rect(24.0, y.max(pen.on.height as f32 / pen.scale - 40.0), width - 48.0, 26.0);
+                        self.field(pen, field, &name, &text, "Path", true, 6.0);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            if is_lit {
+                pen.round(rect(left - 6.0, y, width - 2.0 * left + 12.0, ROW), 6.0, pen.palette.accent & 0xffffff | 0x40000000);
+            }
+            let middle = y + ROW / 2.0;
+            let color = if item.is_on { pen.palette.text } else { pen.palette.faint_text & 0xffffff | 0x60000000 };
+            let has_label = !item.label.is_empty() && !item.is("check");
+            if has_label {
+                pen.text(&item.label, TEXT, left, middle + 4.6, color);
+            }
+            let x = if has_label || item.is("heads") { left + indent } else { left };
+            let mut wide = 0.0;
+            match item.kind.as_str() {
+                "check" => {
+                    pen.check(x, middle, item.value == "yes", item.is_on, false);
+                    pen.text(&item.label, TEXT, x + 21.0, middle + 4.6, color);
+                    wide = 21.0 + pen.label.width(&item.label, TEXT);
+                    if item.is_on {
+                        let other = if item.value == "yes" { "no" } else { "yes" };
+                        self.spots.push((rect(x, y, wide, ROW), Does::Set(item.name.clone(), String::from(other))));
+                    }
+                }
+                "radio" => {
+                    let is_beside = item.more.len() < 52;
+                    let mut place = (x, middle);
+                    let options = item.options();
+                    for (index, (value, label)) in options.iter().enumerate() {
+                        pen.check(place.0, place.1, *value == item.value, item.is_on, true);
+                        pen.text(label, TEXT, place.0 + 20.0, place.1 + 4.6, color);
+                        let own = 20.0 + pen.label.width(label, TEXT);
+                        if item.is_on {
+                            self.spots.push((rect(place.0, place.1 - 12.0, own, 24.0), Does::Set(item.name.clone(), value.clone())));
+                        }
+                        if is_beside {
+                            place.0 += own + 18.0;
+                        } else if index + 1 < options.len() {
+                            place.1 += 24.0;
+                            y += 24.0;
+                        }
+                    }
+                }
+                "choice" => {
+                    let options = item.options();
+                    let label = options.iter().find(|it| it.0 == item.value).map_or(item.value.as_str(), |it| it.1.as_str());
+                    let widest = options.iter().map(|it| pen.label.width(&it.1, TEXT)).fold(60.0, f32::max).min(width - x - 80.0);
+                    let cell = rect(x, middle - 12.0, widest + 42.0, 24.0);
+                    pen.button(cell, item.is_on);
+                    let label = pen.label.shorten(label, TEXT, widest + 2.0);
+                    pen.text(&label, TEXT, x + 11.0, middle + 4.6, color);
+                    pen.chevrons(cell.x + cell.width - 13.0, middle, item.is_on);
+                    if item.is_on {
+                        self.spots.push((cell, Does::Menu(item.name.clone(), options, item.value.clone())));
+                    }
+                }
+                "number" => {
+                    let cell = rect(x, middle - 12.0, 76.0, 24.0);
+                    self.field(pen, cell, &item.name, &item.value, "", item.is_on, 5.0);
+                    let (least, most) = item.range();
+                    let value = item.value.parse::<f32>().unwrap_or(least);
+                    for (way, top) in [(1.0, middle - 12.0), (-1.0, middle)] {
+                        let part = rect(x + 81.0, top, 18.0, 12.0);
+                        pen.round(part, 3.0, if pen.palette.is_dark { 0xff48484b } else { 0xffffffff });
+                        pen.outline(part, 3.0, pen.palette.control_line);
+                        let (cx, cy) = (part.x + 9.0, part.y + 6.0);
+                        pen.path(&[(cx - 2.8, cy + 1.4 * way), (cx, cy - 1.4 * way), (cx + 2.8, cy + 1.4 * way)], 1.2, color);
+                        if item.is_on {
+                            let next = (value + way).max(least).min(most);
+                            let text = if next.fract() == 0.0 { format!("{:.0}", next) } else { format!("{:.1}", next) };
+                            self.spots.push((part, Does::Set(item.name.clone(), text)));
+                        }
+                    }
+                    let unit = item.more.split('|').nth(2).unwrap_or("");
+                    pen.text(unit, TEXT, x + 107.0, middle + 4.6, color);
+                }
+                "slider" => {
+                    let words: Vec<&str> = item.more.split('|').collect();
+                    let (from, to) = (words.get(2).copied().unwrap_or(""), words.get(3).copied().unwrap_or(""));
+                    let mut start = x;
+                    if !from.is_empty() {
+                        pen.text(from, SMALL, x, middle + 4.0, pen.palette.faint_text);
+                        start += pen.label.width(from, SMALL) + 10.0;
+                    }
+                    let (least, most) = item.range();
+                    let share = ((item.value.parse::<f32>().unwrap_or(least) - least) / (most - least).max(1.0)).max(0.0).min(1.0);
+                    let track = rect(start + 9.0, middle - 2.0, SLIDER - 18.0, 4.0);
+                    let knob = track.x + share * track.width;
+                    pen.round(rect(start, middle - 2.0, SLIDER, 4.0), 2.0, pen.shade(0x28));
+                    pen.round(rect(start, middle - 2.0, knob - start, 4.0), 2.0, pen.palette.accent);
+                    pen.round(rect(knob - 9.0, middle - 8.5, 18.0, 18.0), 9.0, 0x30000000);
+                    pen.round(rect(knob - 8.5, middle - 8.5, 17.0, 17.0), 8.5, 0xffffffff);
+                    let text = if to == "%" { format!("{} %", item.value) } else { String::from(to) };
+                    pen.text(&text, SMALL, start + SLIDER + 10.0, middle + 4.0, pen.palette.faint_text);
+                    self.spots.push((rect(start, middle - 12.0, SLIDER, 24.0), Does::Slide(item.name.clone(), least, most, track)));
+                }
+                "text" | "folder" | "file" | "area" | "ask" => {
+                    let start = if has_label { x } else { x + 21.0 };
+                    // Patterns for a file are nothing to show.
+                    let (hint, button) = if item.is("file") { ("", "") } else { item.more.split_once('|').unwrap_or((&item.more, "")) };
+                    let button_wide = if button.is_empty() { 0.0 } else { pen.label.width(button, TEXT) + 30.0 };
+                    let cell = rect(start, middle - 12.0, (width - 24.0 - start - button_wide).max(FIELD), 24.0);
+                    self.field(pen, cell, &item.name, &item.value, hint, item.is_on, 5.0);
+                    if !button.is_empty() {
+                        let part = rect(cell.x + cell.width + 8.0, middle - 12.0, button_wide - 8.0, 24.0);
+                        pen.button(part, true);
+                        pen.text(button, TEXT, part.x + (part.width - pen.label.width(button, TEXT)) / 2.0, middle + 4.6, pen.palette.text);
+                        self.spots.push((part, Does::Use(item.name.clone())));
+                    }
+                }
+                "color" => {
+                    self.well(pen, &item.name, &item.value, x, middle, true);
+                    wide = indent + WELL.0;
+                }
+                "maybe" => {
+                    let is_set = item.more == "1";
+                    self.well(pen, &item.name, &item.value, x, middle, is_set);
+                    pen.check(x + WELL.0 + 8.0, middle, is_set, true, false);
+                    let value = if is_set { String::new() } else { item.value.clone() };
+                    self.spots.push((rect(x + WELL.0 + 4.0, y, 24.0, ROW), Does::Set(item.name.clone(), value)));
+                    wide = indent + WELL.0 + 24.0;
+                }
+                "pair" => {
+                    for (index, (name, value)) in item.name.split(',').zip(item.value.split(',')).enumerate() {
+                        self.well(pen, name, value, x + index as f32 * (WELL.0 + 10.0), middle, true);
+                    }
+                    wide = indent + 2.0 * WELL.0 + 10.0;
+                }
+                "heads" => {
+                    for (index, head) in item.more.split('|').enumerate() {
+                        let start = x + index as f32 * (WELL.0 + 10.0) + (WELL.0 - pen.label.width(head, SMALL)) / 2.0;
+                        pen.text(head, SMALL, start, middle + 4.0, pen.palette.faint_text);
+                    }
+                    y -= 8.0;
+                }
+                _ => {}
+            }
+            widest = widest.max(wide);
+            y += ROW;
+        }
+        y.max(column_end)
+    }
+
+    /// How far to the right controls start: behind the widest of the labels, up to the next column.
+    fn indent(&self, pen: &Pen, items: &[Item]) -> f32 {
+        let own = items.iter().take_while(|it| !it.is("column") && !it.is("end"));
+        let labels = own.filter(|it| !it.label.is_empty() && !["check", "title", "note", "button", "menu", "list", "key", "raw"].contains(&it.kind.as_str()));
+        labels.map(|it| pen.label.width(&it.label, TEXT)).fold(0.0, f32::max) + 14.0
+    }
+
+    fn draw_over(&mut self, pen: &mut Pen) {
+        match &self.over {
+            Over::None => {}
+            Over::Menu { name, options, chosen, at, first } => {
+                let shown: Vec<&(String, String)> = options.iter().skip(*first).take(MENU_ROWS).collect();
+                let high = |it: &(String, String)| if it.0 == "-" { 11.0 } else { 24.0 };
+                let tall = shown.iter().map(|it| high(it)).sum::<f32>() + 10.0;
+                let wide = options.iter().map(|it| pen.label.width(&it.1, TEXT)).fold(80.0, f32::max) + 46.0;
+                // Below what was clicked, or as far up as it has to be.
+                let menu = rect(at.x.min(self.width - wide - 8.0), (at.y + at.height + 3.0).min(self.height - tall - 8.0).max(8.0), wide, tall);
+                pen.round(rect(menu.x - 1.0, menu.y + 2.0, menu.width + 2.0, menu.height + 2.0), 9.0, 0x40000000);
+                pen.round(menu, 8.0, pen.palette.menu | 0xff000000);
+                pen.outline(menu, 8.0, pen.palette.menu_line);
+                self.spots.push((menu, Does::Nothing));
+                let mut y = menu.y + 5.0;
+                for it in shown {
+                    let row = rect(menu.x + 5.0, y, wide - 10.0, high(it));
+                    y += row.height;
+                    if it.0 == "-" {
+                        pen.round(rect(row.x + 8.0, row.y + 5.0, row.width - 16.0, 1.0), 0.0, pen.palette.menu_line);
+                        continue;
+                    }
+                    let is_under = row.has(self.pointer.0, self.pointer.1);
+                    if is_under {
+                        pen.round(row, 5.0, pen.palette.accent);
+                    }
+                    let color = if is_under { 0xffffffff } else { pen.palette.text };
+                    if it.0 == *chosen {
+                        let (x, middle) = (row.x + 6.0, row.y + 12.0);
+                        pen.path(&[(x + 1.0, middle + 0.5), (x + 3.8, middle + 3.4), (x + 8.6, middle - 3.6)], 1.6, color);
+                    }
+                    pen.text(&it.1, TEXT, row.x + 22.0, row.y + 16.6, color);
+                    self.spots.push((row, Does::Set(name.clone(), it.0.clone())));
+                }
+            }
+            Over::Picker { name, color, at } => {
+                let (name, color) = (name.clone(), *color);
+                let (wide, tall) = (236.0, 232.0);
+                let card = rect(at.x.min(self.width - wide - 8.0), (at.y + at.height + 5.0).min(self.height - tall - 8.0).max(8.0), wide, tall);
+                pen.round(rect(card.x - 1.0, card.y + 2.0, wide + 2.0, tall + 2.0), 11.0, 0x40000000);
+                pen.round(card, 10.0, pen.palette.menu | 0xff000000);
+                pen.outline(card, 10.0, pen.palette.menu_line);
+                self.spots.push((card, Does::Nothing));
+                let shades = rect(card.x + 12.0, card.y + 12.0, wide - 24.0, 134.0);
+                let hues = rect(card.x + 12.0, card.y + 156.0, wide - 24.0, 14.0);
+                let s = pen.scale;
+                let mut fill = |area: Rect, of: &dyn Fn(f32, f32) -> u32| {
+                    let mut small = Picture::new((area.width * s) as usize, (area.height * s) as usize);
+                    let (columns, rows) = (small.width, small.height);
+                    for (index, pixel) in small.pixels.iter_mut().enumerate() {
+                        *pixel = of((index % columns) as f32 / columns as f32, (index / columns) as f32 / rows as f32);
+                    }
+                    draw::put(&mut pen.on, &small, (area.x * s) as i32, (area.y * s) as i32);
+                };
+                fill(shades, &|x, y| from_hsv([color[0], x, 1.0 - y]));
+                fill(hues, &|x, _| from_hsv([x, 1.0, 1.0]));
+                let own = from_hsv(color);
+                for (x, y, fill) in [
+                    (shades.x + color[1] * shades.width, shades.y + (1.0 - color[2]) * shades.height, own),
+                    (hues.x + color[0] * hues.width, hues.y + 7.0, from_hsv([color[0], 1.0, 1.0])),
+                ] {
+                    pen.round(rect(x - 7.0, y - 7.0, 14.0, 14.0), 7.0, 0xffffffff);
+                    pen.round(rect(x - 5.0, y - 5.0, 10.0, 10.0), 5.0, fill);
+                }
+                self.spots.push((shades, Does::Shade(shades)));
+                self.spots.push((hues, Does::Hue(hues)));
+                let middle = card.y + 201.0;
+                self.field(pen, rect(card.x + 12.0, middle - 13.0, 100.0, 26.0), "#", &spell(own), "", true, 6.0);
+                let done = rect(card.x + wide - 76.0, middle - 13.0, 64.0, 26.0);
+                pen.round(done, 6.0, pen.palette.accent);
+                let left = done.x + (done.width - pen.label.width("Done", TEXT)) / 2.0;
+                pen.text("Done", TEXT, left, middle + 4.6, 0xffffffff);
+                self.spots.push((done, Does::Set(name, spell(own))));
+            }
+        }
+    }
+}
+
+/// How many entries of a menu show at once. The wheel shows the others.
+const MENU_ROWS: usize = 24;
+
+/// Text in lines that fit.
+pub fn wrap(label: &Label, text: &str, size: f32, room: f32) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split(' ') {
+        let last = lines.len() - 1;
+        let longer = if lines[last].is_empty() { String::from(word) } else { format!("{} {}", lines[last], word) };
+        if label.width(&longer, size) > room && !lines[last].is_empty() {
+            lines.push(String::from(word));
+        } else {
+            lines[last] = longer;
+        }
+    }
+    lines
+}

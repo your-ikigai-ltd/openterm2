@@ -1,0 +1,616 @@
+//! Starts and ends: the first window, new sessions with their programs, and what happens when a program is over.
+
+use std::rc::Rc;
+
+use crate::app::{App, Closing, Request, folder_of, home, panes_of, prepare, data_folder, spell_date};
+use crate::boards::Kind;
+use crate::config::{self, Profile};
+use crate::json::Json;
+use crate::paste::shell_word;
+use crate::pty::{Pty, Size};
+use crate::session::{Session, clock};
+use crate::vars::About;
+
+/// How a program ended that was too quick to have been of any use.
+const QUICK: f64 = 2.0;
+
+impl App {
+    /// What opens when the app starts.
+    pub fn open_first(&mut self) {
+        self.watch_settings();
+        self.load_remembered();
+        if self.config.is_on("save_history") {
+            self.history.load();
+            self.load_pages();
+        }
+        self.start_server();
+        self.find_orphans();
+        let first = std::mem::take(&mut self.hotkeys.first);
+        if !first.is_empty() {
+            self.toggle_hotkey_window(&first, "");
+        }
+        let is_plain = self.command.is_empty() && !self.has_folder;
+        let startup = self.setting("startup");
+        let is_open = match startup.as_str() {
+            _ if !self.windows.is_empty() || self.adopt() => true,
+            _ if !is_plain => false,
+            "arrangement" => {
+                let name = self.setting("default_arrangement");
+                !name.is_empty() && self.restore(&name)
+            }
+            "last" => self.restore_last(),
+            "nothing" => self.has_boards,
+            _ => false,
+        };
+        if !is_open || self.windows.is_empty() && self.config.values.get("startup") != "nothing" {
+            self.open_window();
+        }
+        self.start_own_scripts();
+        if self.config.is_on("open_profiles") && self.has_boards {
+            self.open_board(Kind::Profiles, 0);
+        }
+        if self.config.is_on("show_tips") && self.has_boards {
+            self.open_board(Kind::Tip, 0);
+        }
+        if self.config.is_on("toolbelt") && self.has_boards {
+            self.open_board(Kind::Toolbelt, 0);
+        }
+    }
+
+    pub fn open_window(&mut self) {
+        let profile = self.config.profiles[self.config.main].clone();
+        let before = self.front_session();
+        self.new_window_with(&profile, before);
+    }
+
+    /// What a profile says about the windows that it opens.
+    pub fn style_new_window(&mut self, index: usize, profile: &Rc<Profile>) {
+        let style = profile.values.text("window_style");
+        if style != "normal" && !style.is_empty() {
+            self.set_style(index, &style);
+        }
+        if profile.values.is_on("open_toolbelt") && self.has_boards {
+            let id = self.active_id(index).unwrap_or(0);
+            self.open_board(Kind::Toolbelt, id);
+        }
+    }
+
+    /// Full screen, at an edge of the screen, or without a title bar.
+    pub fn set_style(&mut self, index: usize, style: &str) {
+        let window = &mut self.windows[index];
+        let old = std::mem::replace(&mut window.style, String::from(style));
+        let id = window.id;
+        if old == style {
+            return;
+        }
+        if !old.is_empty() && old != "normal" {
+            self.requests.push(if old == "full" { Request::FullScreen(id) } else { Request::Style(id, old, false) });
+        }
+        if style != "normal" {
+            self.requests.push(if style == "full" { Request::FullScreen(id) } else { Request::Style(id, String::from(style), true) });
+        }
+        self.refresh_frame(index);
+        self.menus_changed();
+    }
+
+    /// Makes a window so large that a session gets these columns and rows.
+    pub fn resize_to(&mut self, index: usize, id: u64, columns: usize, rows: usize) {
+        let window = &self.windows[index];
+        let Some(session) = self.sessions.get(&id).filter(|_| window.tabs.get(window.active).map_or(false, |it| panes_of(it).len() == 1)) else {
+            return;
+        };
+        let (cell, scale) = (session.screen.cell, window.scale);
+        let more = |wanted: usize, now: usize, cell: usize| (wanted as f32 - now as f32) * cell as f32 / scale;
+        let width = window.width + more(columns.min(1000), session.screen.columns, cell.0);
+        let height = window.height + more(rows.min(500), session.screen.rows, cell.1);
+        self.requests.push(Request::Resize(window.id, width.ceil() as i32, height.ceil() as i32));
+    }
+
+    /// Where a new terminal starts. `what` is "window", "tab" or "pane".
+    pub fn folder_for(&mut self, profile: &Profile, before: Option<u64>, what: &str) -> String {
+        if let Some(folder) = self.next_folder.take() {
+            return folder;
+        }
+        let kind = match profile.values.get("start_in") {
+            "advanced" => profile.values.text(&format!("start_in_{}", what)),
+            other => String::from(other),
+        };
+        if kind == "reuse" || std::mem::take(&mut self.has_folder) {
+            // A folder on another computer says nothing here.
+            let before = before.and_then(|id| self.sessions.get(&id)).filter(|it| !it.is_remote());
+            return before.map_or(self.folder.clone(), folder_of);
+        }
+        let own = config::full_path(profile.values.get("folder"));
+        if kind == "folder" && std::path::Path::new(&own).is_dir() { own } else { home() }
+    }
+
+    pub fn start_session(&mut self, window: usize, folder: &str, profile: &Rc<Profile>) -> u64 {
+        let id = self.next_id();
+        let glyphs = self.glyphs_of(profile, self.windows[window].zoom, self.windows[window].scale);
+        let cell = (glyphs.borrow().wide, glyphs.borrow().tall);
+        let size: Size = (profile.columns, profile.rows, cell);
+        let mut session = Session::new(id, size, profile.scrollback, profile.colors(self.palette.is_dark), self.now());
+        session.own = std::mem::take(&mut self.next_own);
+        session.profile = profile.clone();
+        session.glyphs = Some(glyphs);
+        let tabs = &self.windows[window].tabs;
+        session.term_id = format!("w{}t{}p{}", window, tabs.len(), tabs.get(self.windows[window].active).map_or(0, |it| panes_of(it).len()));
+        session.triggers = crate::events::arm(profile);
+        session.tab_color = crate::parser::parse_color(profile.values.get("tab_color"));
+        session.shows_times = profile.shows_times;
+        prepare(&mut session, &self.config);
+        if let Some(mut saved) = self.next_saved.take() {
+            let process = saved.number("process").map(|it| it as i32);
+            session.adopts = process.filter(|it| self.orphans.iter().any(|pty| pty.process == *it));
+            if session.adopts.is_some() {
+                crate::keep::cut_at_prompt(&mut saved);
+            }
+            crate::keep::read_session(&mut session, &saved);
+            if session.adopts.is_some() {
+                // Scripts and the program itself know it by this name.
+                session.uuid = Some(saved.text("uuid")).filter(|it| !it.is_empty()).unwrap_or(std::mem::take(&mut session.uuid));
+                session.feed_aside(saved.text("modes").as_bytes(), self.now());
+            }
+        }
+        if profile.values.is_on("hold_input") {
+            // Nothing is sent until the user lets it go.
+            session.held_input = Some(Vec::new());
+        }
+        session.folder = String::from(folder);
+        session.born = self.now();
+        self.sessions.insert(id, session);
+        if self.starts_empty {
+            // Its program comes later, or runs somewhere else.
+            return id;
+        }
+        if profile.start() == "web" {
+            self.start_web(id);
+            let uuid = self.name_of_session(id);
+            self.server_event("session.new", &[("session", uuid)]);
+            return id;
+        }
+        self.start_in(id, folder);
+        if profile.values.is_on("log") {
+            self.start_own_log(id);
+        }
+        let uuid = self.name_of_session(id);
+        self.server_event("session.new", &[("session", uuid)]);
+        self.refresh_texts(id);
+        self.check_profile(id);
+        id
+    }
+
+    /// The log that a profile wants, in a file with a name of its own.
+    fn start_own_log(&mut self, id: u64) {
+        let Some(profile) = self.sessions.get(&id).map(|it| it.profile.clone()) else {
+            return;
+        };
+        let folder = profile.values.text("log_folder");
+        let folder = config::full_path(if folder.is_empty() { crate::settings::LOG_FOLDER } else { &folder });
+        let name = self.fill(id, profile.values.get("log_name")).replace('/', "-");
+        let name = if name.trim().is_empty() { format!("{}.log", spell_date(clock(), "%Y%m%d_%H%M%S")) } else { name };
+        let _ = std::fs::create_dir_all(&folder);
+        self.log_to(id, &format!("{}/{}", folder, name));
+    }
+
+    /// Asks the helper for terminals that a crash has left behind.
+    fn find_orphans(&mut self) {
+        if self.is_quiet || !self.config.is_on("keep_alive") {
+            return;
+        }
+        let Ok(folder) = std::env::var("XDG_RUNTIME_DIR") else {
+            return;
+        };
+        let place = format!("{}/openterm2", folder);
+        let _ = std::fs::create_dir_all(&place);
+        // It lies beside the app itself.
+        let program = std::env::current_exe().ok().and_then(|it| it.parent().map(|it| it.join("openterm2-keeper"))).unwrap_or_default();
+        self.orphans = crate::pty::start_keeper(&format!("{}/keeper", place), &program.to_string_lossy());
+        self.orphans.retain(|it| it.status().is_none());
+    }
+
+    /// Opens the windows from before a crash, with what still runs in them. Returns whether there were any.
+    fn adopt(&mut self) -> bool {
+        if self.orphans.is_empty() {
+            return false;
+        }
+        self.restore_last();
+        // Some may be newer than what was saved, and those come into tabs of their own.
+        while let Some(process) = self.orphans.first().map(|it| it.process) {
+            if self.windows.is_empty() {
+                let main = self.config.profiles[self.config.main].clone();
+                self.new_window(&main, None);
+            }
+            let folder = self.orphans[0].folder().unwrap_or_else(home);
+            let json = crate::json::map([("profile", self.config.profiles[self.config.main].name.as_str().into()), ("folder", folder.as_str().into()), ("process", process.into())]);
+            self.open_saved_tab(0, &json);
+            // Whatever became of it, it isn't tried again.
+            self.orphans.retain(|it| it.process != process);
+        }
+        !self.windows.is_empty()
+    }
+
+    /// Starts the shell of a terminal, or what its profile or the command line has instead.
+    pub fn start_in(&mut self, id: u64, folder: &str) {
+        let Some((profile, uuid, term_id, size)) = self.sessions.get(&id).map(|it| (it.profile.clone(), it.uuid.clone(), it.term_id.clone(), (it.screen.columns, it.screen.rows, it.screen.cell))) else {
+            return;
+        };
+        let pretends = self.config.is_on("pretend_iterm");
+        let program = if pretends { "iTerm.app" } else { "openTerm2" };
+        let name = format!("{}:{}", term_id, uuid);
+        let path = std::env::var("PATH").unwrap_or(String::from("/usr/local/bin:/usr/bin:/bin"));
+        let mut more: Vec<(String, Option<String>)> = [
+            ("TERM", profile.values.text("term")),
+            ("COLORTERM", String::from("truecolor")),
+            ("TERM_PROGRAM", String::from(program)),
+            ("TERM_PROGRAM_VERSION", String::from(if pretends { "3.6.0" } else { "0.1.0" })),
+            ("LC_TERMINAL", String::from(if pretends { "iTerm2" } else { "openTerm2" })),
+            ("LC_TERMINAL_VERSION", String::from("0.1.0")),
+            ("TERM_FEATURES", String::from(crate::parser::FEATURES)),
+            ("ITERM_SESSION_ID", name.clone()),
+            ("TERM_SESSION_ID", name),
+            ("ITERM_PROFILE", profile.name.clone()),
+            ("PATH", format!("{}:{}/utilities", path, data_folder())),
+            ("PWD", String::from(folder)),
+        ]
+        .into_iter()
+        .map(|it| (String::from(it.0), Some(it.1)))
+        .collect();
+        more.push((String::from("OPENTERM2_SOCKET"), Some(self.server.path.clone()).filter(|it| !it.is_empty())));
+        match profile.values.get("locale") {
+            "none" => more.push((String::from("LANG"), None)),
+            "auto" | "" => {}
+            own => more.push((String::from("LANG"), Some(String::from(own)))),
+        }
+        for name in ["COLUMNS", "LINES", "KITTY_WINDOW_ID", "KITTY_PID", "KITTY_LISTEN_ON", "VTE_VERSION", "WINDOWID", "TERMINFO", "GNOME_TERMINAL_SCREEN", "GNOME_TERMINAL_SERVICE", "TMUX", "TMUX_PANE"] {
+            more.push((String::from(name), None));
+        }
+        let is_shell = self.command.is_empty();
+        let command = if is_shell { shell(&profile, &mut more) } else { std::mem::take(&mut self.command) };
+        let text = if is_shell { self.fill(id, profile.values.get("send_text")) } else { String::new() };
+        let now = self.now();
+        // What still runs from before a crash goes on here.
+        let adopts = self.sessions.get_mut(&id).and_then(|it| it.adopts.take());
+        let own = adopts.and_then(|it| self.orphans.iter().position(|pty| pty.process == it)).map(|at| self.orphans.swap_remove(at));
+        let is_adopted = own.is_some();
+        let started = own.or_else(|| Pty::start(&command, &more, folder, size));
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        (session.folder, session.born) = (String::from(folder), now);
+        match started {
+            Some(mut pty) => {
+                self.requests.push(Request::Watch(pty.fd, true));
+                if pty.end >= 0 {
+                    self.requests.push(Request::Watch(pty.end, true));
+                }
+                if is_adopted {
+                    // It draws itself again once it hears that its terminal has another size.
+                    let (columns, rows, cell) = size;
+                    pty.resize((columns, rows + 1, cell));
+                    pty.resize(size);
+                } else if !text.is_empty() {
+                    pty.write(format!("{}\r", text).as_bytes());
+                }
+                session.pty = Some(pty);
+            }
+            None => session.feed(b"openTerm2 can't start a shell.\r\n", now),
+        }
+    }
+
+    pub fn session_ended(&mut self, id: u64, status: Option<i32>) {
+        let now = self.now();
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        session.ending = None;
+        if let Some(mut pty) = session.pty.take() {
+            self.requests.push(Request::Watch(pty.fd, false));
+            self.requests.push(Request::Watch(pty.end, false));
+            pty.close();
+            if status.is_none() {
+                self.leaving.push(pty.process);
+            }
+        }
+        let status = status.unwrap_or(0);
+        let is_quick = now - session.born < QUICK;
+        let (after, wants_word) = (session.profile.values.text("after_end"), session.profile.values.is_on("alert_close"));
+        if wants_word {
+            self.tell(id, "A session has ended", "");
+        }
+        let is_tmux = self.tmuxes.iter().any(|it| it.gateway == id);
+        if is_tmux {
+            self.tmux_event(id, crate::screen::Tmux::End);
+        }
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if after == "restart" && !is_quick {
+            session.feed(b"\r\n", now);
+            let folder = if std::path::Path::new(&session.folder).is_dir() { session.folder.clone() } else { home() };
+            self.start_in(id, &folder);
+        } else if status != 0 && is_quick || after != "close" {
+            // A command that fails at once has said why, and the window shouldn't take that away.
+            session.ended = Some(status);
+            let text = format!("\r\n\x1b[0;2m[The program ended with status {}. Press Return to close.]\x1b[0m", status);
+            session.feed(text.as_bytes(), now);
+            self.session_changed(id);
+            self.happened(id, "ended", &[]);
+        } else {
+            self.close_pane(id);
+        }
+        self.menus_changed();
+    }
+
+    // ---- Questions before something closes ----
+
+    /// What is running in these terminals, apart from their shells.
+    fn sessions_for(&self, window: usize, what: Closing) -> Vec<u64> {
+        let Some(own) = self.windows.get(window) else {
+            return Vec::new();
+        };
+        let tabs = |test: &dyn Fn(usize, u64, u64) -> bool| -> Vec<u64> { own.tabs.iter().enumerate().filter(|it| test(it.0, it.1.id, it.1.group)).flat_map(|it| panes_of(it.1)).collect() };
+        match what {
+            Closing::Pane(id) => vec![id],
+            Closing::Tab(tab) => tabs(&|_, id, _| id == tab),
+            Closing::Group(group) => tabs(&|_, _, own_group| own_group != 0 && own.is_in_group(own_group, group)),
+            Closing::Others(tab) => tabs(&|_, id, _| id != tab),
+            Closing::After(tab) => {
+                let at = own.tabs.iter().position(|it| it.id == tab).unwrap_or(usize::MAX);
+                tabs(&|index, _, _| index > at)
+            }
+            Closing::Window => tabs(&|_, _, _| true),
+            Closing::App => self.windows.iter().flat_map(|it| it.tabs.iter()).flat_map(panes_of).collect(),
+        }
+    }
+
+    /// Closes something, or first asks whether to, if a program is still running there.
+    pub fn ask_to_close(&mut self, window: usize, what: Closing) {
+        let sessions = self.sessions_for(window, what);
+        let jobs = self.jobs(&sessions);
+        let is_app = what == Closing::App;
+        let are_many = sessions.len() > 1 && self.config.is_on(if is_app { "confirm_quit" } else { "confirm_close_many" });
+        if jobs.is_empty() && !are_many {
+            return self.close(window, what);
+        }
+        let running: Vec<&String> = jobs.iter().filter(|it| !it.is_empty()).collect();
+        let text = match running.len() {
+            0 if is_app => String::from("Quit openTerm2?"),
+            0 if sessions.len() == 1 => String::from("Close this session?"),
+            0 => format!("Close these {} sessions?", sessions.len()),
+            1 => format!("“{}” is still running", running[0]),
+            count => format!("{} programs are still running", count),
+        };
+        let Some(window) = self.windows.get_mut(window) else {
+            return;
+        };
+        if self.has_own_controls {
+            // One question at a time.
+            if window.question.is_some() {
+                return;
+            }
+            self.requests.push(Request::Ask(window.id, text.clone()));
+        }
+        window.question = Some((what, text));
+        window.is_stale = true;
+    }
+
+    /// What the user said to the host's question.
+    pub fn answer(&mut self, id: u64, closes: bool) {
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        if let Some((what, _)) = self.windows[index].question.take() {
+            self.windows[index].is_stale = true;
+            self.redraw(index);
+            if closes {
+                self.close(index, what);
+            }
+        }
+    }
+
+    // ---- The app on the desktop ----
+
+    /// Makes this the terminal that other apps open, as xdg-terminal-exec(1) reads it.
+    pub fn make_default(&mut self) {
+        let folder = std::env::var("XDG_CONFIG_HOME").ok().filter(|it| !it.is_empty()).unwrap_or(format!("{}/.config", home()));
+        let path = format!("{}/xdg-terminals.list", folder);
+        let old = std::fs::read_to_string(&path).unwrap_or(String::new());
+        let mut lines = vec!["openterm2.desktop"];
+        lines.extend(old.lines().filter(|it| it.trim() != "openterm2.desktop"));
+        let text = if config::write_file(&path, &(lines.join("\n") + "\n")) { "Apps that open a terminal use openTerm2 now, if they follow the desktop's list of terminals." } else { "The desktop's list of terminals can't be written." };
+        self.show_alert("Default Terminal", text, Vec::new());
+    }
+
+    /// Turns shell integration on here, or says how to get it on another computer.
+    pub fn install_shell(&mut self, id: u64) {
+        let Some((is_remote, name)) = self.sessions.get(&id).map(|it| (it.is_remote(), it.profile.name.clone())) else {
+            return;
+        };
+        if is_remote {
+            return self.show_alert("Shell integration on another computer", "Connect with it2ssh in place of ssh. It takes the integration along, and installs nothing there.", Vec::new());
+        }
+        self.set_in_profile(&name, "shell_integration", "yes");
+        self.show_alert("Shell integration is on", &format!("New sessions with the profile “{}” load it by themselves, for bash, zsh, fish, tcsh, nu and xonsh.", name), Vec::new());
+    }
+
+    /// Opens the settings of the session's profile.
+    pub fn edit_session(&mut self, id: u64) {
+        if let Some(name) = self.sessions.get(&id).map(|it| it.profile.name.clone()) {
+            self.editor.show_profile(&name);
+            self.requests.push(Request::ShowSettings);
+            self.requests.push(Request::Settings);
+        }
+    }
+
+    /// The host says that a window is in full screen, or isn't any more, and the like.
+    pub fn window_state(&mut self, id: u64, name: &str, on: bool) {
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        match name {
+            "full" => {
+                self.windows[index].is_full = on;
+                self.refresh_frame(index);
+                self.redraw(index);
+            }
+            "maximized" => {
+                self.windows[index].is_maximized = on;
+                self.windows[index].is_bar_stale = true;
+                self.redraw(index);
+            }
+            "hidden" => self.is_hidden = on,
+            _ => {}
+        }
+        self.menus_changed();
+    }
+
+    /// An action by its name, for the host's own shortcuts and the command line.
+    pub fn run_by_name(&mut self, name: &str) {
+        let id = self.front_session().unwrap_or(0);
+        self.run(id, &crate::actions::Deed::read(name));
+    }
+
+    /// The app ends: what has to be there the next time is saved.
+    pub fn end(&mut self) {
+        self.autosave(true);
+        crate::pty::end_keeper(!self.config.is_on("quit_kills_jobs"));
+        if self.config.is_on("save_history") {
+            self.history.save();
+        }
+        self.stop_server();
+    }
+
+    // ---- The bus ----
+
+    /// Our name on the bus is known, so signals can come.
+    pub fn bus_ready(&mut self) {
+        if let Some(bus) = &mut self.menu.bus {
+            bus.subscribe("type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'");
+            bus.subscribe("type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed'");
+        }
+        if let Some(bus) = &mut self.menu.bus {
+            for name in ["org.gnome.ScreenSaver", "org.freedesktop.ScreenSaver"] {
+                bus.subscribe(&format!("type='signal',interface='{}',member='ActiveChanged'", name));
+            }
+        }
+        self.start_hotkeys();
+    }
+
+    pub fn bus_message(&mut self, message: crate::dbus::Message) {
+        if message.kind == 4 && self.hotkey_message(&message) {
+            return;
+        }
+        if message.kind == 3 && self.calls.get(&message.answers).map_or(false, |it| it == "hotkeys") {
+            self.calls.remove(&message.answers);
+            return self.hotkeys_failed();
+        }
+        let number = message.body.first().and_then(|it| it.as_number()).unwrap_or(0) as u32;
+        if message.kind == 2 {
+            // The desktop's number of a notification that we sent.
+            if let Some(id) = self.calls.remove(&message.answers).and_then(|it| it.strip_prefix("notify ").and_then(|it| it.parse().ok())) {
+                self.told.insert(number, id);
+            }
+            return;
+        }
+        match message.member.as_str() {
+            // Whoever comes back to a locked screen may be somebody else.
+            "ActiveChanged" if message.interface.ends_with(".ScreenSaver") => {
+                if message.body.first().and_then(|it| it.as_bool()) == Some(true) {
+                    self.lock_passwords();
+                }
+            }
+            "ActionInvoked" => {
+                if let Some(id) = self.told.remove(&number) {
+                    self.reveal_session(id);
+                }
+            }
+            "NotificationClosed" => drop(self.told.remove(&number)),
+            _ => {}
+        }
+    }
+
+    /// Fills in the variables of a text for the app as a whole.
+    pub fn fill_app(&mut self, text: &str) -> String {
+        self.fill_template(About::App, &crate::expr::Template::new(text))
+    }
+
+    /// The value of a variable of a session as text.
+    pub fn text_variable(&self, id: u64, name: &str) -> String {
+        self.variable(About::Session(id), name).unwrap_or(Json::Null).plain()
+    }
+}
+
+/// What to run for a shell. `more` gets what the shell needs in its environment. docs/api.md has the list of how each shell
+/// loads its integration.
+pub fn shell(profile: &Profile, more: &mut Vec<(String, Option<String>)>) -> Vec<String> {
+    let usual = std::env::var("SHELL").ok().filter(|it| !it.is_empty()).unwrap_or(String::from("/bin/bash"));
+    let shell = match (profile.start(), profile.values.get("shell"), profile.values.get("command")) {
+        // Through a shell, so that a command can have pipes and variables.
+        ("command", _, command) if !command.is_empty() && !profile.values.is_on("command_in_shell") => return split_words(command),
+        ("command", _, command) if !command.is_empty() => return vec![usual, String::from("-c"), String::from(command)],
+        ("custom", shell, _) if !shell.is_empty() => config::full_path(shell),
+        _ => usual,
+    };
+    let name = shell.rsplit('/').next().unwrap_or("");
+    let data = data_folder();
+    let old = |name: &str| std::env::var(name).ok().filter(|it| !it.is_empty());
+    let is_there = profile.integration && std::path::Path::new(&format!("{}/shell", data)).is_dir();
+    let mut set = |name: &str, value: Option<String>| more.push((String::from(name), value));
+    match name {
+        _ if !is_there => {}
+        "zsh" => {
+            set("OPENTERM2_ZDOTDIR", old("ZDOTDIR"));
+            set("ZDOTDIR", Some(format!("{}/shell/zsh", data)));
+        }
+        "bash" => {
+            set("OPENTERM2_BASH", Some(String::from("1")));
+            return vec![shell, String::from("--rcfile"), format!("{}/shell/integration.bash", data)];
+        }
+        "fish" | "nu" => {
+            let before = old("XDG_DATA_DIRS");
+            set("OPENTERM2_DATA_DIRS", Some(before.clone().unwrap_or_default()));
+            set("XDG_DATA_DIRS", Some(format!("{}/shell:{}", data, before.unwrap_or(String::from("/usr/local/share:/usr/share")))));
+        }
+        "tcsh" | "csh" => {
+            set("OPENTERM2_HOME", Some(home()));
+            set("HOME", Some(format!("{}/shell/tcsh", data)));
+        }
+        "xonsh" => {
+            let before = old("XONSHRC_DIR");
+            let usual = format!("/etc/xonsh/rc.d:{}/xonsh/rc.d", old("XDG_CONFIG_HOME").unwrap_or(format!("{}/.config", home())));
+            set("OPENTERM2_XONSHRC_DIR", Some(before.clone().unwrap_or_default()));
+            set("XONSHRC_DIR", Some(format!("{}:{}/shell/xonsh", before.unwrap_or(usual), data)));
+        }
+        _ => {}
+    }
+    vec![shell]
+}
+
+/// The words of a command line, which quotes and backslashes keep together.
+pub fn split_words(line: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut own: Option<String> = None;
+    let mut quote = None;
+    let mut letters = line.chars();
+    while let Some(letter) = letters.next() {
+        match (quote, letter) {
+            (Some(end), _) if letter == end => quote = None,
+            (Some('\''), _) => own.get_or_insert_default().push(letter),
+            (_, '\\') => own.get_or_insert_default().extend(letters.next()),
+            (None, '\'' | '"') => {
+                quote = Some(letter);
+                own.get_or_insert_default();
+            }
+            (None, _) if letter.is_whitespace() => words.extend(own.take()),
+            _ => own.get_or_insert_default().push(letter),
+        }
+    }
+    words.extend(own);
+    words
+}
+
+/// A line that runs a command in a folder.
+pub fn line_in(folder: &str, command: &str) -> String {
+    format!("cd {} && {}", shell_word(folder), command)
+}

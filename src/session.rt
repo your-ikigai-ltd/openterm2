@@ -1,0 +1,1539 @@
+//! One terminal: a shell, its screen, and what the user does with it, such as selecting, searching and going back in time.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
+use std::rc::Rc;
+
+use crate::config::{Config, Profile};
+use crate::glyphs::Glyphs;
+use crate::json::Json;
+use crate::parser::{Colors, Parser};
+use crate::pty::{Pipe, Pty, Read, Size};
+use crate::regex::Regex;
+use crate::screen::*;
+use crate::shape;
+use crate::trigger::{self, Armed};
+
+/// A cell, by its line's number and its column. Columns can be one past the last.
+pub type Place = (u64, usize);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Grain {
+    Letters,
+    Words,
+    Lines,
+    Block,
+    /// What a rule of smart selection finds.
+    Smart,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Selection {
+    pub grain: Grain,
+    /// Where it was started, and where the pointer is now.
+    pub anchor: Place,
+    pub head: Place,
+    /// Columns between which it stays, if lines divide the screen there.
+    pub bounds: Option<(usize, usize)>,
+}
+
+impl Selection {
+    pub fn new(grain: Grain, anchor: Place, head: Place) -> Selection {
+        Selection { grain, anchor, head, bounds: None }
+    }
+}
+
+/// How to search: "smart", "ignore" or "match" for the case of letters, and whether it is a regular expression.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Case {
+    Smart,
+    Ignore,
+    Match,
+}
+
+/// What was found: where each match starts, and the place after its end.
+pub struct Search {
+    pub query: String,
+    pub case: Case,
+    pub is_regex: bool,
+    pub matches: Vec<(Place, Place)>,
+    pub current: usize,
+    /// How much had been printed when it was last done.
+    seen: u64,
+}
+
+/// The screen at one time.
+pub struct Frame {
+    /// In seconds since the app started.
+    pub time: f64,
+    pub rows: Vec<Rc<Row>>,
+    pub cursor: Option<(usize, usize)>,
+    /// How many cells it has that the frame before doesn't share.
+    cost: usize,
+}
+
+/// Only some lines, instead of the usual view: those that a filter finds, or those that were selected.
+pub struct Lens {
+    /// Nothing for a selection that is shown by itself.
+    pub query: Option<String>,
+    pub lines: Vec<u64>,
+    /// How many of them are above the first one that shows. Without it, the last ones show.
+    pub top: Option<usize>,
+    seen: u64,
+}
+
+/// Selecting with the keyboard.
+pub struct CopyMode {
+    pub at: Place,
+    pub grain: Option<Grain>,
+    pub anchor: Place,
+}
+
+/// What a session or a program in it says about its work.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Status {
+    pub text: String,
+    pub dot: u32,
+    pub color: u32,
+    pub detail: String,
+    /// It ends when the progress bar does, and then this one follows.
+    pub ends: bool,
+    pub then: Option<Box<Status>>,
+    pub tasks: u32,
+    pub is_turn_open: Option<bool>,
+}
+
+/// A task that a program reports with the Program Status Protocol.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Task {
+    pub id: String,
+    pub state: String,
+    pub progress: Option<u32>,
+    pub kind: String,
+    pub app: String,
+    pub title: String,
+    pub message: String,
+    /// Which came last.
+    pub order: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Progress {
+    /// As in OSC 9;4: 1 is usual, 2 failed, 3 unknown and 4 waiting.
+    pub state: u32,
+    pub share: Option<u32>,
+    pub time: f64,
+}
+
+/// Text that a program has written as a title, and which one.
+#[derive(Clone, Default)]
+pub struct Titles {
+    pub icon: String,
+    pub stack: Vec<(String, String)>,
+}
+
+/// A piece of text that was put aside for the session.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Clipping {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+}
+
+/// How a terminal is logged.
+#[derive(Clone, Copy, PartialEq)]
+pub enum LogKind {
+    Raw,
+    Plain,
+    Html,
+    Cast,
+}
+
+/// How many bytes a cell takes that instant replay keeps.
+pub const CELL_COST: usize = 20;
+/// Between two frames, in seconds.
+const REPLAY_STEP: f64 = 0.05;
+
+pub struct Session {
+    pub id: u64,
+    pub screen: Screen,
+    pub parser: Parser,
+    pub pty: Option<Pty>,
+    /// A program from before a crash that goes on in this session.
+    pub adopts: Option<i32>,
+    /// The page in it, in place of a program.
+    pub web: Option<crate::web::Web>,
+    pub title: String,
+    pub folder: String,
+    /// The first line that shows, or none if that is wherever the screen is.
+    pub view: Option<u64>,
+    pub selection: Option<Selection>,
+    pub search: Option<Search>,
+    pub frames: Vec<Frame>,
+    frames_cost: usize,
+    /// The frame that shows, during instant replay.
+    pub replay: Option<usize>,
+    /// Counts what has been printed.
+    pub printed: u64,
+    /// When the running command was started.
+    pub started: Option<f64>,
+    pub held_since: f64,
+    pub has_news: bool,
+    /// Shells draw their prompt again after a change of size, and that is no news.
+    pub resized: std::time::Instant,
+    pub ended: Option<i32>,
+    /// When the terminal was closed on the other side. The shell's status comes soon after.
+    pub ending: Option<f64>,
+    pub born: f64,
+    pub profile: Rc<Profile>,
+    /// The letters of the profile's font, in the size of this terminal.
+    pub glyphs: Option<Rc<RefCell<Glyphs>>>,
+    /// Cells that instant replay may keep.
+    pub replay_room: usize,
+    /// What is part of a word besides letters and digits.
+    pub word_characters: String,
+    /// What a word is, if the settings say so with a regular expression.
+    pub word_regex: Option<Regex>,
+    /// Whether selecting a line also selects those that it goes on in.
+    pub joins_lines: bool,
+    /// When the bell last rang, while that still shows.
+    pub flashed: Option<f64>,
+    /// Gets what the program prints.
+    pub log: Option<std::fs::File>,
+    pub log_kind: LogKind,
+    pub log_path: String,
+    log_seen: u64,
+    log_start: f64,
+
+    /// Its name for scripts, which never changes: "w0t0p0:UUID".
+    pub uuid: String,
+    pub term_id: String,
+    /// Settings that only this session has.
+    pub own: BTreeMap<String, String>,
+    /// The profiles that it had before others took over by their rules.
+    pub profile_stack: Vec<String>,
+    /// `user.` variables.
+    pub vars: BTreeMap<String, Json>,
+    pub titles: Titles,
+    /// A name that the user or a trigger gave it.
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    pub shell: String,
+    pub has_integration: bool,
+    /// The program in front, its command line, and its number.
+    pub job: String,
+    pub job_line: String,
+    pub job_id: i32,
+    pub ancestors: Vec<String>,
+    pub looked: f64,
+    pub last_output: f64,
+    pub last_key: f64,
+    pub is_busy: bool,
+    pub bells: u32,
+    pub has_bell: bool,
+    pub badge: String,
+    pub progress: Option<Progress>,
+    pub status: Option<Status>,
+    pub tasks: Vec<Task>,
+    pub is_snoozed: bool,
+    pub tab_color: Option<u32>,
+    /// More selections, that were made while holding ⌘ or Control.
+    pub also: Vec<Selection>,
+    pub lens: Option<Lens>,
+    pub copy_mode: Option<CopyMode>,
+    /// The command that was clicked on.
+    pub chosen: Option<u32>,
+    /// Typed text that waits.
+    pub held_input: Option<Vec<u8>>,
+    /// Text that is pasted bit by bit: its parts, the time between them, and when the next one goes.
+    pub pasting: VecDeque<Vec<u8>>,
+    pub paste_delay: f64,
+    pub paste_next: f64,
+    pub coprocess: Option<Pipe>,
+    pub triggers: Vec<Armed>,
+    pub alerts_next: bool,
+    pub shows_times: bool,
+    pub shows_notes: bool,
+    pub guide: Option<bool>,
+    pub is_wide_locked: bool,
+    pub note: Option<Note2>,
+    pub clippings: Vec<Clipping>,
+    pub clipping_history: Vec<Vec<Clipping>>,
+    /// A pane of a tmux on the other side: which tmux, and the pane's number.
+    pub tmux: Option<(u64, u32)>,
+    /// What was typed for it.
+    pub outbox: Vec<u8>,
+    /// tmux runs here in its control mode.
+    pub is_gateway: bool,
+    /// Programs on the other computer may use our interface for scripts.
+    pub may_control: bool,
+    /// The number of the profile of keys that programs may have changed.
+    pub key_labels: BTreeMap<String, String>,
+    pub label_stack: Vec<(String, BTreeMap<String, String>)>,
+    /// The user's image behind the text, by its path, and the finished ground with a badge, by what it was made from.
+    pub back: Option<(String, Rc<Image>)>,
+    pub under: Option<(String, Rc<crate::paint::Picture>)>,
+    pub hides_scrollbar: bool,
+    pub mouse_off: bool,
+    pub is_floating: bool,
+    pub ssh: Option<String>,
+    /// Its title and subtitle as tabs show them, with their variables filled in.
+    pub shown_title: String,
+    pub shown_subtitle: String,
+    /// When it was opened, in seconds since 1970.
+    pub created: f64,
+    /// How far it scrolls smoothly, in pixels.
+    pub silent_since: Option<f64>,
+    pub asked_password: bool,
+    pub found_cursor: Option<f64>,
+    pub fireworks: Option<f64>,
+}
+
+/// The session's own note: its text, its place, and whether only its title shows.
+#[derive(Clone, Default, PartialEq)]
+pub struct Note2 {
+    pub text: String,
+    pub place: Option<(f32, f32, f32, f32)>,
+    pub is_collapsed: bool,
+}
+
+/// A name that nobody else has.
+pub fn new_uuid() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_or(String::new(), |it| it.trim().to_uppercase())
+}
+
+/// The time in seconds since 1970.
+pub fn clock() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |it| it.as_secs_f64())
+}
+
+impl Session {
+    pub fn new(id: u64, size: Size, limit: usize, colors: Colors, now: f64) -> Session {
+        let mut screen = Screen::new(size.0, size.1, limit);
+        screen.cell = size.2;
+        Session {
+            id,
+            screen,
+            parser: Parser::new(colors),
+            pty: None,
+            title: String::new(),
+            folder: String::new(),
+            view: None,
+            selection: None,
+            search: None,
+            frames: Vec::new(),
+            frames_cost: 0,
+            replay: None,
+            printed: 0,
+            started: None,
+            held_since: 0.0,
+            has_news: false,
+            resized: std::time::Instant::now(),
+            ended: None,
+            ending: None,
+            born: now,
+            profile: Config::read("", Vec::new()).profile(""),
+            glyphs: None,
+            replay_room: 2_000_000,
+            word_characters: String::from("-_./~+:@%#?&="),
+            word_regex: None,
+            joins_lines: true,
+            flashed: None,
+            log: None,
+            log_kind: LogKind::Raw,
+            log_path: String::new(),
+            log_seen: 0,
+            log_start: 0.0,
+            uuid: new_uuid(),
+            term_id: String::new(),
+            own: BTreeMap::new(),
+            profile_stack: Vec::new(),
+            vars: BTreeMap::new(),
+            titles: Titles::default(),
+            name: String::new(),
+            host: String::new(),
+            user: String::new(),
+            shell: String::new(),
+            has_integration: false,
+            job: String::new(),
+            job_line: String::new(),
+            job_id: 0,
+            ancestors: Vec::new(),
+            looked: 0.0,
+            last_output: now,
+            last_key: now,
+            is_busy: false,
+            bells: 0,
+            has_bell: false,
+            badge: String::new(),
+            progress: None,
+            status: None,
+            tasks: Vec::new(),
+            is_snoozed: false,
+            tab_color: None,
+            also: Vec::new(),
+            lens: None,
+            copy_mode: None,
+            chosen: None,
+            held_input: None,
+            pasting: VecDeque::new(),
+            paste_delay: 0.0,
+            paste_next: 0.0,
+            coprocess: None,
+            triggers: Vec::new(),
+            alerts_next: false,
+            shows_times: false,
+            shows_notes: true,
+            guide: None,
+            is_wide_locked: false,
+            note: None,
+            clippings: Vec::new(),
+            clipping_history: Vec::new(),
+            tmux: None,
+            outbox: Vec::new(),
+            is_gateway: false,
+            may_control: false,
+            key_labels: BTreeMap::new(),
+            label_stack: Vec::new(),
+            back: None,
+            under: None,
+            hides_scrollbar: false,
+            mouse_off: false,
+            is_floating: false,
+            ssh: None,
+            shown_title: String::new(),
+            shown_subtitle: String::new(),
+            created: clock(),
+            silent_since: None,
+            asked_password: false,
+            found_cursor: None,
+            fireworks: None,
+            web: None,
+            adopts: None,
+        }
+    }
+
+    /// The host that the shell is on, if that isn't this computer.
+    pub fn is_remote(&self) -> bool {
+        !self.host.is_empty() || self.ssh.is_some()
+    }
+
+    pub fn is_web(&self) -> bool {
+        self.profile.start() == "web"
+    }
+
+    pub fn is_tmux_pane(&self) -> bool {
+        self.tmux.is_some()
+    }
+
+    /// Kitty's flags for the keyboard that are on now.
+    pub fn key_flags(&self) -> u32 {
+        if !self.profile.has_key_reports {
+            return 0;
+        }
+        self.screen.keyboard[self.screen.is_other as usize].last().copied().unwrap_or(0)
+    }
+
+    pub fn shows_guide(&self) -> bool {
+        self.guide.unwrap_or(self.parser.colors.guide != 0)
+    }
+
+    pub fn named_marks(&self) -> Vec<(u32, String)> {
+        let name = |(id, note): (&u32, &Note)| crate::menus::mark_name(note).map(|it| (*id, String::from(it)));
+        self.screen.notes.iter().filter_map(name).collect()
+    }
+
+    /// Whether the program wants to know about the pointer, and may.
+    pub fn mouse(&self) -> Mouse {
+        let may = self.profile.has_mouse && !self.mouse_off && self.copy_mode.is_none() && self.lens.is_none();
+        let may = may && (self.screen.is_other || !self.profile.values.is_on("mouse_only_in_apps"));
+        if may { self.screen.modes.mouse } else { Mouse::Off }
+    }
+
+    pub fn resize(&mut self, size: Size) {
+        if (self.screen.columns, self.screen.rows, self.screen.cell) == size {
+            return;
+        }
+        // Lines get other numbers, and the selection finds its new place by marks that wrap with the text.
+        let ends = self.selection.filter(|_| self.screen.columns != size.0 && !self.screen.is_other).map(|it| {
+            let mark = |screen: &mut Screen, at: Place| screen.tag(at.0, at.1, 0, Note::Paint(0, 0));
+            (it, mark(&mut self.screen, it.anchor), mark(&mut self.screen, it.head))
+        });
+        if self.screen.columns != size.0 {
+            self.selection = None;
+            self.also.clear();
+            self.view = None;
+            self.lens = None;
+            self.copy_mode = None;
+        }
+        self.resized = std::time::Instant::now();
+        self.screen.cell = size.2;
+        self.screen.resize(size.0, size.1);
+        if let Some((old, one, two)) = ends {
+            let place = |id: u32| self.screen.find_tag(id).map(|(line, tag)| (line, tag.column.min(size.0)));
+            if let (Some(anchor), Some(head)) = (place(one), place(two)) {
+                self.selection = Some(Selection { anchor, head, bounds: None, ..old });
+            }
+            self.screen.untag(one);
+            self.screen.untag(two);
+        }
+        if let Some(pty) = &self.pty {
+            pty.resize(size);
+        }
+        if self.screen.modes.tells_size {
+            self.screen.tell_size();
+            let replies = std::mem::take(&mut self.screen.replies);
+            self.send(&replies);
+        }
+        if let (Some(log), LogKind::Cast) = (&mut self.log, self.log_kind) {
+            let _ = writeln!(log, "[{:.6}, \"r\", \"{}x{}\"]", clock() - self.log_start, size.0, size.1);
+        }
+        self.printed += 1;
+    }
+
+    /// Takes what the program printed. Returns false when there won't be more.
+    pub fn read(&mut self, now: f64) -> bool {
+        let mut room = [0u8; 65536];
+        // A program that never stops printing must not keep the window from being drawn.
+        for _ in 0..16 {
+            let Some(pty) = &self.pty else {
+                return false;
+            };
+            match pty.read(&mut room) {
+                Read::Some(count) => self.take(&room[..count], now),
+                Read::Later => break,
+                Read::End => return false,
+            }
+        }
+        true
+    }
+
+    /// Output of the program: for the log, a coprocess, and the screen.
+    pub fn take(&mut self, data: &[u8], now: f64) {
+        self.last_output = now;
+        self.is_busy = true;
+        if self.log.is_some() {
+            self.write_log(data);
+        }
+        if let Some(coprocess) = &mut self.coprocess {
+            coprocess.write(data);
+            if coprocess.is_silent {
+                return;
+            }
+        }
+        self.feed(data, now);
+    }
+
+    /// Shows text of our own while the parser is in the middle of something, as with tmux's control mode.
+    pub fn feed_aside(&mut self, data: &[u8], now: f64) {
+        let colors = self.parser.colors.clone();
+        let busy = std::mem::replace(&mut self.parser, Parser::new(colors));
+        self.feed(data, now);
+        self.parser = busy;
+    }
+
+    pub fn feed(&mut self, data: &[u8], now: f64) {
+        self.screen.clock = clock() as u32;
+        let was_held = self.screen.modes.is_held;
+        let was_other = self.screen.is_other;
+        let has_scrolled = self.screen.span().1;
+        self.parser.read(data, &mut self.screen);
+        self.printed += 1;
+        if self.screen.modes.is_held && !was_held {
+            self.held_since = now;
+        }
+        if self.screen.is_other != was_other {
+            self.selection = None;
+            self.also.clear();
+            self.view = None;
+            self.lens = None;
+            self.chosen = None;
+        }
+        // What was selected may have been written over.
+        if let Some(selection) = &self.selection {
+            let screen_start = has_scrolled - self.screen.rows as u64;
+            if self.screen.is_other || selection.anchor.0.max(selection.head.0) < self.screen.span().0 {
+                self.selection = None;
+            } else if selection.anchor.0.max(selection.head.0) >= screen_start && self.screen.modes.is_held {
+                self.selection = None;
+            }
+            if self.selection.is_none() {
+                self.also.clear();
+            }
+        }
+        let replies = std::mem::take(&mut self.screen.replies);
+        if !replies.is_empty() {
+            self.send(&replies);
+        }
+    }
+
+    pub fn send(&mut self, data: &[u8]) {
+        if let Some(pty) = &mut self.pty {
+            pty.write(data);
+        } else if self.tmux.is_some() {
+            self.outbox.extend_from_slice(data);
+        }
+    }
+
+    // ---- Logs ----
+
+    pub fn start_log(&mut self, file: std::fs::File, path: &str, kind: LogKind) {
+        (self.log, self.log_kind, self.log_path) = (Some(file), kind, String::from(path));
+        self.log_seen = self.screen.cursor_line();
+        self.log_start = clock();
+        let (columns, rows) = (self.screen.columns, self.screen.rows);
+        let head = match kind {
+            LogKind::Html => format!(
+                "<!DOCTYPE html>\n<meta charset=\"utf-8\">\n<body style=\"background:{};color:{}\"><pre>\n",
+                spell_html(self.parser.colors.back),
+                spell_html(self.parser.colors.text)
+            ),
+            LogKind::Cast => format!("{{\"version\": 2, \"width\": {}, \"height\": {}, \"timestamp\": {}}}\n", columns, rows, self.log_start as u64),
+            _ => String::new(),
+        };
+        if let Some(log) = &mut self.log {
+            let _ = log.write_all(head.as_bytes());
+        }
+    }
+
+    fn write_log(&mut self, data: &[u8]) {
+        let Some(log) = &mut self.log else {
+            return;
+        };
+        match self.log_kind {
+            LogKind::Raw => drop(log.write_all(data)),
+            LogKind::Cast => {
+                let text = Json::from(String::from_utf8_lossy(data).into_owned()).write();
+                let _ = writeln!(log, "[{:.6}, \"o\", {}]", clock() - self.log_start, text);
+            }
+            // Those with lines are written once a line is done.
+            _ => {}
+        }
+    }
+
+    /// Writes the lines that were finished since the last time.
+    pub fn log_lines(&mut self) {
+        if !matches!(self.log_kind, LogKind::Plain | LogKind::Html) || self.log.is_none() || self.screen.is_other {
+            return;
+        }
+        let end = self.screen.cursor_line();
+        let mut text = String::new();
+        for line in self.log_seen.max(self.screen.span().0)..end {
+            if let Some(row) = self.screen.line(line) {
+                if self.log_kind == LogKind::Html {
+                    text.push_str(&row_html(row, &self.parser.colors));
+                } else {
+                    row.cells[..row.used()].iter().for_each(|it| push_cell(&mut text, it));
+                }
+                if !row.wraps {
+                    text.push('\n');
+                }
+            }
+        }
+        self.log_seen = end.max(self.log_seen);
+        if let Some(log) = &mut self.log {
+            let _ = log.write_all(text.as_bytes());
+        }
+    }
+
+    pub fn stop_log(&mut self) {
+        self.log_lines();
+        if let (Some(log), LogKind::Html) = (&mut self.log, self.log_kind) {
+            let _ = log.write_all(b"</pre></body>\n");
+        }
+        self.log = None;
+    }
+
+    // ---- What shows ----
+
+    /// The number of the first line that shows.
+    pub fn top(&self) -> u64 {
+        let (oldest, end) = self.screen.span();
+        let bottom = end - self.screen.rows as u64;
+        if let Some(lens) = &self.lens {
+            return lens.lines.get(self.lens_top()).copied().unwrap_or(bottom);
+        }
+        match self.view {
+            Some(view) if !self.screen.is_other => view.max(oldest).min(bottom),
+            _ => bottom,
+        }
+    }
+
+    pub fn scroll_to(&mut self, line: u64) {
+        let (oldest, end) = self.screen.span();
+        let bottom = end - self.screen.rows as u64;
+        self.view = if line >= bottom || self.screen.is_other { None } else { Some(line.max(oldest)) };
+    }
+
+    pub fn scroll_by(&mut self, lines: i64) {
+        if self.lens.is_some() {
+            let (top, rows) = (self.lens_top(), self.screen.rows);
+            if let Some(lens) = &mut self.lens {
+                let last = lens.lines.len().saturating_sub(rows);
+                let to = (top as i64).saturating_add(lines).max(0).min(last as i64) as usize;
+                lens.top = if to == last { None } else { Some(to) };
+            }
+            return;
+        }
+        self.scroll_to(self.top().saturating_add_signed(lines));
+    }
+
+    fn lens_top(&self) -> usize {
+        self.lens.as_ref().map_or(0, |it| it.top.unwrap_or(usize::MAX).min(it.lines.len().saturating_sub(self.screen.rows)))
+    }
+
+    /// The line that a row of the window shows.
+    pub fn line_at(&self, row: usize) -> u64 {
+        match &self.lens {
+            Some(lens) => lens.lines.get(self.lens_top() + row).or(lens.lines.last()).copied().unwrap_or(0),
+            None => self.top() + row as u64,
+        }
+    }
+
+    /// The row of the window that shows a line, if one does.
+    pub fn row_of(&self, line: u64) -> Option<usize> {
+        let row = match &self.lens {
+            Some(lens) => lens.lines.iter().position(|it| *it == line)?.checked_sub(self.lens_top())?,
+            None => line.checked_sub(self.top())? as usize,
+        };
+        if row < self.screen.rows { Some(row) } else { None }
+    }
+
+    /// Shows only the lines that have a text in them.
+    pub fn filter(&mut self, query: &str, case: Case, is_regex: bool) {
+        let mut lines: Vec<u64> = Vec::new();
+        if query.is_empty() {
+            let (from, to) = self.region();
+            lines = (from..to).collect();
+            while lines.last().map_or(false, |it| self.screen.line(*it).map_or(true, |row| row.used() == 0)) {
+                lines.pop();
+            }
+        } else {
+            for (from, to) in self.find(query, case, is_regex) {
+                // A line that goes on in the next one shows as a whole.
+                let (mut start, mut end) = (from.0, to.0);
+                while start > self.screen.span().0 && self.screen.line(start - 1).map_or(false, |row| row.wraps) {
+                    start -= 1;
+                }
+                while self.screen.line(end).map_or(false, |row| row.wraps) {
+                    end += 1;
+                }
+                lines.extend((start..=end).filter(|it| lines.last().map_or(true, |last| it > last)).collect::<Vec<u64>>());
+            }
+        }
+        let top = self.lens.as_ref().and_then(|it| it.top);
+        self.lens = Some(Lens { query: Some(String::from(query)), lines, top, seen: self.printed });
+    }
+
+    /// Shows only what is selected.
+    pub fn zoom_selection(&mut self) {
+        if let Some((from, to)) = self.selected() {
+            self.lens = Some(Lens { query: None, lines: (from.0..=to.0).collect(), top: Some(0), seen: self.printed });
+            self.selection = None;
+        }
+    }
+
+    /// Filters again if something was printed.
+    pub fn refresh_lens(&mut self, case: Case, is_regex: bool) {
+        let query = self.lens.as_ref().filter(|it| it.seen != self.printed).and_then(|it| it.query.clone());
+        if let Some(query) = query {
+            self.filter(&query, case, is_regex);
+        }
+    }
+
+    /// The lines that searching and selecting everything are about: all, or those of the command that was clicked on.
+    pub fn region(&self) -> (u64, u64) {
+        self.chosen.and_then(|id| self.command_lines(id)).unwrap_or(self.screen.span())
+    }
+
+    /// Shows a line, if it doesn't already, a third of the way down.
+    pub fn reveal(&mut self, line: u64) {
+        if self.lens.is_some() {
+            let (at, rows) = (self.lens.as_ref().map_or(0, |it| it.lines.partition_point(|it| *it < line)), self.screen.rows);
+            let top = self.lens_top();
+            if let Some(lens) = self.lens.as_mut().filter(|_| at < top || at >= top + rows) {
+                lens.top = Some(at.saturating_sub(rows / 3));
+            }
+            return;
+        }
+        let top = self.top();
+        if line < top || line >= top + self.screen.rows as u64 {
+            self.scroll_to(line.saturating_sub(self.screen.rows as u64 / 3));
+        }
+    }
+
+    /// Goes to the prompt before or after the one at the top.
+    pub fn jump(&mut self, forward: bool) {
+        let (oldest, end) = self.screen.span();
+        let top = self.top();
+        let is_mark = |line: &u64| self.screen.line(*line).map_or(false, |row| row.mark & PROMPT != 0 || row.tags.iter().any(|it| matches!(self.screen.notes.get(&it.id), Some(Note::Mark(_)))));
+        let found = if forward { (top + 1..end).find(is_mark) } else { (oldest..top).rev().find(is_mark) };
+        match found {
+            Some(line) => self.scroll_to(line),
+            None if forward => self.view = None,
+            None => {}
+        }
+    }
+
+    // ---- Selecting ----
+
+    /// The selection's first and last places, with whole words or lines if that is its grain. The last isn't part of it.
+    pub fn selected(&self) -> Option<(Place, Place)> {
+        self.range_of(&self.selection?)
+    }
+
+    fn range_of(&self, selection: &Selection) -> Option<(Place, Place)> {
+        let (mut from, mut to) = (selection.anchor, selection.head);
+        if selection.grain == Grain::Block {
+            return Some(((from.0.min(to.0), from.1.min(to.1)), (from.0.max(to.0), from.1.max(to.1))));
+        }
+        if from > to {
+            (from, to) = (to, from);
+        }
+        match selection.grain {
+            Grain::Words => {
+                from = self.word_at(from).0;
+                to = self.word_at(to).1;
+            }
+            Grain::Lines => {
+                while self.joins_lines && from.0 > 0 && self.screen.line(from.0 - 1).map_or(false, |row| row.wraps) {
+                    from.0 -= 1;
+                }
+                while self.joins_lines && self.screen.line(to.0).map_or(false, |row| row.wraps) {
+                    to.0 += 1;
+                }
+                (from.1, to.1) = (0, self.screen.columns);
+            }
+            Grain::Smart => {
+                from = self.smart_at(from).map_or(from, |it| it.1);
+                to = self.smart_at(to).map_or((to.0, to.1 + 1), |it| it.2);
+            }
+            _ => {}
+        }
+        if from == to { None } else { Some((from, to)) }
+    }
+
+    /// The columns of a line that are selected, of each selection.
+    pub fn selected_in(&self, line: u64) -> Vec<(usize, usize)> {
+        let mut found: Vec<(usize, usize)> = self.selection.iter().chain(self.also.iter()).filter_map(|it| self.part_of(it, line)).collect();
+        found.sort();
+        found
+    }
+
+    fn part_of(&self, selection: &Selection, line: u64) -> Option<(usize, usize)> {
+        let (from, to) = self.range_of(selection)?;
+        if line < from.0 || line > to.0 {
+            return None;
+        }
+        if selection.grain == Grain::Block {
+            return Some((from.1, to.1));
+        }
+        let (left, right) = selection.bounds.unwrap_or((0, self.screen.columns));
+        let start = if line == from.0 { from.1.max(left) } else { left };
+        let end = if line == to.0 { to.1.min(right) } else { right };
+        if start < end { Some((start, end)) } else { None }
+    }
+
+    /// The word around a place. Paths and addresses are single words, as in iTerm2.
+    pub fn word_at(&self, at: Place) -> (Place, Place) {
+        let columns = self.screen.columns;
+        let at = (at.0, at.1.min(columns - 1));
+        let is_word = |place: Place| -> bool {
+            let Some(row) = self.screen.line(place.0) else {
+                return false;
+            };
+            let cell = row.cells[place.1];
+            cell.letter.is_alphanumeric() || cell.flags & TAIL != 0 || self.word_characters.contains(cell.letter)
+        };
+        if let Some(regex) = &self.word_regex {
+            let (letters, places) = self.logical(at.0);
+            if let Some(index) = places.iter().position(|it| *it >= at) {
+                let mut from = 0;
+                while let Some((start, end)) = regex.find(&letters, from).and_then(|it| it[0]) {
+                    if start <= index && index < end {
+                        return (places[start], self.after(&places, end));
+                    }
+                    if start > index {
+                        break;
+                    }
+                    from = end.max(start + 1);
+                }
+                return (at, (at.0, at.1 + 1));
+            }
+        }
+        if !is_word(at) {
+            return (at, (at.0, at.1 + 1));
+        }
+        let (mut from, mut to) = (at, at);
+        loop {
+            let before = if from.1 > 0 {
+                (from.0, from.1 - 1)
+            } else if from.0 > 0 && self.screen.line(from.0 - 1).map_or(false, |row| row.wraps) {
+                (from.0 - 1, columns - 1)
+            } else {
+                break;
+            };
+            if !is_word(before) {
+                break;
+            }
+            from = before;
+        }
+        loop {
+            let after = if to.1 + 1 < columns {
+                (to.0, to.1 + 1)
+            } else if self.screen.line(to.0).map_or(false, |row| row.wraps) {
+                (to.0 + 1, 0)
+            } else {
+                break;
+            };
+            if !is_word(after) {
+                break;
+            }
+            to = after;
+        }
+        (from, (to.0, to.1 + 1))
+    }
+
+    pub fn select_all(&mut self) {
+        let (from, to) = self.region();
+        self.also.clear();
+        self.selection = Some(Selection::new(Grain::Letters, (from, 0), (to - 1, self.screen.columns)));
+    }
+
+    /// Selects what the last command that ended has printed.
+    pub fn select_output(&mut self) {
+        if let Some((from, to)) = self.last_output_lines() {
+            self.selection = Some(Selection::new(Grain::Letters, (from, 0), (to - 1, self.screen.columns)));
+            self.reveal(from);
+        }
+    }
+
+    pub fn last_output_lines(&self) -> Option<(u64, u64)> {
+        let (oldest, end) = self.screen.span();
+        let mark = |line: u64| self.screen.line(line).map_or(0, |row| row.mark);
+        // The prompt under the cursor has no output yet, unless its command is running.
+        let mut last = end;
+        for line in (oldest..end).rev() {
+            // Both on one line: the command before that prompt has printed nothing.
+            if mark(line) & PROMPT != 0 {
+                last = line;
+            }
+            if mark(line) & OUTPUT != 0 {
+                return if last > line { Some((line, last)) } else { None };
+            }
+        }
+        None
+    }
+
+    /// Selects what was typed at the prompt so far.
+    pub fn select_command(&mut self) {
+        if let Some(from) = self.screen.typed_from {
+            self.selection = Some(Selection::new(Grain::Letters, from, (self.screen.cursor_line(), self.screen.cursor.x)));
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let mut all: Vec<&Selection> = self.also.iter().chain(self.selection.iter()).collect();
+        all.sort_by_key(|it| it.anchor.min(it.head));
+        let texts: Vec<String> = all.iter().filter_map(|it| self.text_of(it)).filter(|it| !it.is_empty()).collect();
+        if all.is_empty() { None } else { Some(texts.join("\n")) }
+    }
+
+    fn text_of(&self, selection: &Selection) -> Option<String> {
+        let (from, to) = self.range_of(selection)?;
+        let is_block = selection.grain == Grain::Block || selection.bounds.is_some();
+        let shown = self.lens.as_ref().map(|it| &it.lines);
+        let mut text = String::new();
+        for line in from.0..=to.0 {
+            let Some(row) = self.screen.line(line).filter(|_| shown.map_or(true, |it| it.binary_search(&line).is_ok())) else {
+                continue;
+            };
+            let (start, end) = self.part_of(selection, line).unwrap_or((0, 0));
+            let end = end.min(if row.wraps && !is_block { row.cells.len() } else { row.used() });
+            for cell in row.cells[start.min(end)..end].iter() {
+                push_cell(&mut text, cell);
+            }
+            if line < to.0 && (is_block || !row.wraps) {
+                while text.ends_with(' ') {
+                    text.pop();
+                }
+                text.push('\n');
+            }
+        }
+        Some(text)
+    }
+
+    /// Between which columns a place is, if lines of `|` or `│` divide the screen there, as in vim or emacs.
+    pub fn bounds_at(&self, at: Place) -> Option<(usize, usize)> {
+        let is_line = |column: usize| {
+            let has = |line: u64| self.screen.line(line).and_then(|row| row.cells.get(column)).map_or(false, |it| matches!(it.letter, '|' | '│' | '┃' | '║'));
+            // Three of them, one of which is in this line.
+            (0..3u64).any(|above| (0..3u64).all(|it| (at.0 + it).checked_sub(above).map_or(false, has)))
+        };
+        let left = (0..at.1.min(self.screen.columns)).rev().find(|it| is_line(*it)).map_or(0, |it| it + 1);
+        let right = (at.1..self.screen.columns).find(|it| is_line(*it)).unwrap_or(self.screen.columns);
+        if (left, right) == (0, self.screen.columns) { None } else { Some((left, right)) }
+    }
+
+    /// Moves an end of the selection by letters, words, lines or to a mark: "-1 word".
+    pub fn move_selection(&mut self, is_start: bool, by: &str) {
+        let Some((from, to)) = self.selected() else {
+            return;
+        };
+        let (count, unit) = by.split_once(' ').unwrap_or((by, "letter"));
+        let count = count.trim().parse::<i64>().unwrap_or(0);
+        let mut at = if is_start { from } else { to };
+        for _ in 0..count.unsigned_abs().min(1000) {
+            at = self.step(at, unit, count > 0);
+        }
+        let (anchor, head) = if is_start { (at.min(to), to) } else { (from, at.max(from)) };
+        self.selection = Some(Selection::new(Grain::Letters, anchor, head));
+        self.reveal(at.0);
+    }
+
+    /// The next place in a direction. Words are split at signs, and big ones only at spaces.
+    pub fn step(&self, at: Place, unit: &str, forward: bool) -> Place {
+        let (oldest, end) = self.region();
+        let columns = self.screen.columns;
+        let next = |at: Place| -> Place {
+            if forward {
+                if at.1 + 1 < columns { (at.0, at.1 + 1) } else if at.0 + 1 < end { (at.0 + 1, 0) } else { at }
+            } else if at.1 > 0 {
+                (at.0, at.1.min(columns) - 1)
+            } else if at.0 > oldest {
+                (at.0 - 1, columns - 1)
+            } else {
+                at
+            }
+        };
+        let kind = |at: Place| -> u8 {
+            let letter = self.screen.line(at.0).and_then(|row| row.cells.get(at.1)).map_or(' ', |it| it.letter);
+            if letter.is_whitespace() { 0 } else if unit == "big_word" || letter.is_alphanumeric() || letter == '_' { 1 } else { 2 }
+        };
+        match unit {
+            "line" => (if forward { (at.0 + 1).min(end - 1) } else { at.0.saturating_sub(1).max(oldest) }, at.1),
+            "mark" => {
+                let is_mark = |line: &u64| self.screen.line(*line).map_or(false, |row| row.mark & PROMPT != 0);
+                let found = if forward { (at.0 + 1..end).find(is_mark) } else { (oldest..at.0).rev().find(is_mark) };
+                (found.unwrap_or(at.0), 0)
+            }
+            "word" | "big_word" => {
+                let mut to = at;
+                if forward {
+                    let own = kind(to);
+                    while kind(to) == own && own != 0 && next(to) != to {
+                        to = next(to);
+                    }
+                    while kind(to) == 0 && next(to) != to {
+                        to = next(to);
+                    }
+                } else {
+                    to = next(to);
+                    while kind(to) == 0 && next(to) != to {
+                        to = next(to);
+                    }
+                    let own = kind(to);
+                    while next(to) != to && kind(next(to)) == own {
+                        to = next(to);
+                    }
+                }
+                to
+            }
+            _ => next(at),
+        }
+    }
+
+    // ---- Copy mode ----
+
+    pub fn enter_copy_mode(&mut self) {
+        let at = self.selection.map_or((self.screen.cursor_line(), self.screen.cursor.x), |it| if it.head > it.anchor { (it.head.0, it.head.1.saturating_sub(1)) } else { it.head });
+        let grain = self.selection.map(|it| if matches!(it.grain, Grain::Lines | Grain::Block) { it.grain } else { Grain::Letters });
+        let anchor = self.selection.map_or(at, |it| it.anchor);
+        self.copy_mode = Some(CopyMode { at, grain, anchor });
+        self.reveal(at.0);
+    }
+
+    /// A key in copy mode, as in vi and tmux. Returns whether to copy, and whether copy mode goes on.
+    pub fn copy_key(&mut self, key: &str) -> (bool, bool) {
+        let Some(CopyMode { mut at, mut grain, mut anchor }) = self.copy_mode.take() else {
+            return (false, false);
+        };
+        let (oldest, end) = self.region();
+        let rows = self.screen.rows as u64;
+        let columns = self.screen.columns;
+        let top = self.top();
+        let used = |line: u64| self.screen.line(line).map_or(0, |row| row.used());
+        let toggle = |grain: Option<Grain>, to: Grain| if grain == Some(to) { None } else { Some(to) };
+        let had = grain;
+        let mut copies = false;
+        match key {
+            "Escape" | "q" | "C-c" | "C-g" => {
+                return (false, false);
+            }
+            "C-Space" => grain = None,
+            "C-v" => grain = toggle(grain, Grain::Block),
+            "Space" | "v" => grain = toggle(grain, Grain::Letters),
+            "V" => grain = toggle(grain, Grain::Lines),
+            "h" | "Left" => at.1 = at.1.saturating_sub(1),
+            "l" | "Right" => at.1 = (at.1 + 1).min(columns - 1),
+            "j" | "Down" => at.0 = (at.0 + 1).min(end - 1),
+            "k" | "Up" => at.0 = at.0.saturating_sub(1).max(oldest),
+            "M-Left" | "M-b" | "S-Tab" | "b" => at = self.step(at, "word", false),
+            "M-Right" | "M-f" | "Tab" | "w" => at = self.step(at, "word", true),
+            "B" => at = self.step(at, "big_word", false),
+            "W" => at = self.step(at, "big_word", true),
+            "[" => at = self.step(at, "mark", false),
+            "]" => at = self.step(at, "mark", true),
+            "C-b" | "PgUp" => at.0 = at.0.saturating_sub(rows).max(oldest),
+            "C-f" | "PgDown" => at.0 = (at.0 + rows).min(end - 1),
+            "C-u" => at.0 = at.0.saturating_sub(rows / 2).max(oldest),
+            "C-d" => at.0 = (at.0 + rows / 2).min(end - 1),
+            "H" => at.0 = top,
+            "M" => at.0 = top + rows / 2,
+            "L" => at.0 = (top + rows - 1).min(end - 1),
+            "^" | "M-m" => at.1 = self.screen.line(at.0).and_then(|row| row.cells.iter().position(|it| it.letter != ' ')).unwrap_or(0),
+            "0" | "Home" => at.1 = 0,
+            "$" | "End" => at.1 = used(at.0).saturating_sub(1),
+            "Return" => at = ((at.0 + 1).min(end - 1), 0),
+            "g" => at = (oldest, 0),
+            "G" => at = (end - 1, used(end - 1).saturating_sub(1)),
+            "o" => std::mem::swap(&mut at, &mut anchor),
+            "y" | "C-k" => copies = true,
+            _ => {}
+        }
+        if had.is_none() && grain.is_some() {
+            anchor = at;
+        }
+        self.selection = grain.map(|grain| {
+            // The letter under the cursor is part of it, whichever way it goes.
+            let (first, last) = (anchor.min(at), anchor.max(at));
+            match grain {
+                Grain::Block => Selection::new(grain, (first.0, first.1.min(last.1)), (last.0, first.1.max(last.1) + 1)),
+                Grain::Lines => Selection::new(grain, first, last),
+                _ => Selection::new(Grain::Letters, first, (last.0, last.1 + 1)),
+            }
+        });
+        self.copy_mode = Some(CopyMode { at, grain, anchor });
+        self.reveal(at.0);
+        (copies, true)
+    }
+
+    // ---- Lines that belong together ----
+
+    /// The text of a line with all that it goes on in, and where each letter is.
+    pub fn logical(&self, line: u64) -> (Vec<char>, Vec<Place>) {
+        let (oldest, end) = self.screen.span();
+        let mut at = line;
+        while at > oldest && line - at < 500 && self.screen.line(at - 1).map_or(false, |row| row.wraps) {
+            at -= 1;
+        }
+        let (mut letters, mut places) = (Vec::new(), Vec::new());
+        while at < end {
+            let Some(row) = self.screen.line(at) else {
+                break;
+            };
+            let used = if row.wraps { row.cells.len() } else { row.used() };
+            for (column, cell) in row.cells[..used].iter().enumerate() {
+                if cell.flags & (TAIL | IMAGE) == 0 {
+                    letters.push(cell.letter);
+                    places.push((at, column));
+                }
+            }
+            at += 1;
+            if !row.wraps || letters.len() > 200_000 {
+                break;
+            }
+        }
+        (letters, places)
+    }
+
+    /// The place after the last letter before an index. Wide letters have two cells.
+    fn after(&self, places: &[Place], end: usize) -> Place {
+        let Some(last) = places.get(end.wrapping_sub(1)) else {
+            return (0, 0);
+        };
+        let is_wide = self.screen.line(last.0).and_then(|row| row.cells.get(last.1)).map_or(false, |it| it.flags & WIDE != 0);
+        (last.0, last.1 + 1 + is_wide as usize)
+    }
+
+    /// What smart selection finds at a place: which rule, where it starts and ends, and its groups.
+    pub fn smart_at(&self, at: Place) -> Option<(usize, Place, Place, Vec<String>)> {
+        let (letters, places) = self.logical(at.0);
+        let index = places.iter().position(|it| *it >= at || (it.0, it.1 + 1) > at)?;
+        let (rule, found) = trigger::smart_match(&self.profile.rules, &letters, index)?;
+        let (start, end) = found[0]?;
+        Some((rule, *places.get(start)?, self.after(&places, end), crate::regex::groups(&letters, &found)))
+    }
+
+    // ---- Commands ----
+
+    /// The prompts' lines and the numbers of their commands.
+    pub fn commands(&self) -> Vec<(u64, u32)> {
+        let first = self.screen.span().0;
+        let find = |(at, row): (usize, &Rc<Row>)| row.tags.iter().find(|it| matches!(self.screen.notes.get(&it.id), Some(Note::Command(_)))).map(|it| (first + at as u64, it.id));
+        self.screen.lines().iter().enumerate().filter_map(find).collect()
+    }
+
+    pub fn command(&self, id: u32) -> Option<&Command> {
+        match self.screen.notes.get(&id) {
+            Some(Note::Command(command)) => Some(command),
+            _ => None,
+        }
+    }
+
+    /// A command's lines: from its prompt up to the next one.
+    pub fn command_lines(&self, id: u32) -> Option<(u64, u64)> {
+        let (line, _) = self.screen.find_tag(id)?;
+        let end = self.screen.span().1;
+        let is_prompt = |line: &u64| self.screen.line(*line).map_or(false, |row| row.mark & PROMPT != 0);
+        Some((line, (line + 1..end).find(is_prompt).unwrap_or(end)))
+    }
+
+    /// The command whose prompt is at or above a line.
+    pub fn command_at(&self, line: u64) -> Option<(u64, u32)> {
+        let oldest = self.screen.span().0;
+        for at in (oldest..=line).rev() {
+            let row = self.screen.line(at)?;
+            if row.mark & PROMPT != 0 {
+                return row.tags.iter().find(|it| self.command(it.id).is_some()).map(|it| (at, it.id));
+            }
+        }
+        None
+    }
+
+    /// Where a command's output starts, after its prompt and itself.
+    pub fn output_lines(&self, id: u32) -> Option<(u64, u64)> {
+        let (from, to) = self.command_lines(id)?;
+        let start = (from..to).find(|it| self.screen.line(*it).map_or(false, |row| row.mark & OUTPUT != 0))?;
+        Some((start, to))
+    }
+
+    /// The text between two places.
+    pub fn text_range(&self, from: Place, to: Place) -> String {
+        self.text_of(&Selection::new(Grain::Letters, from, to)).unwrap_or(String::new())
+    }
+
+    /// The text of some lines, without spaces at their ends. The line `to` isn't in it any more.
+    pub fn text_between(&self, from: u64, to: u64) -> String {
+        let mut text = String::new();
+        for line in from..to {
+            if let Some(row) = self.screen.line(line) {
+                let used = if row.wraps { row.cells.len() } else { row.used() };
+                row.cells[..used].iter().for_each(|it| push_cell(&mut text, it));
+                if !row.wraps {
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    /// Whether the shell waits for a command.
+    pub fn is_at_prompt(&self) -> bool {
+        self.screen.typed_from.is_some() && self.started.is_none() && !self.screen.is_other
+    }
+
+    /// The command above the first line that shows, if only its output does.
+    pub fn hidden_command(&self) -> Option<(u64, u32)> {
+        if self.screen.is_other || self.lens.is_some() || !self.profile.values.is_on("offscreen_command") {
+            return None;
+        }
+        let top = self.top();
+        let (line, id) = self.command_at(top)?;
+        let command = self.command(id)?;
+        let is_done = command.status.is_some() || self.profile.values.is_on("offscreen_running");
+        let has_output = self.output_lines(id).map_or(false, |it| it.1 > top);
+        if line < top && is_done && has_output && !command.text.is_empty() { Some((line, id)) } else { None }
+    }
+
+    // ---- Links ----
+
+    /// The link at a place, and where it starts and ends: one that the program made, or an address in the text.
+    pub fn link_at(&self, at: Place) -> Option<(String, Place, Place)> {
+        let row = self.screen.line(at.0)?;
+        let cell = row.cells.get(at.1)?;
+        if cell.link != 0 {
+            let extra = self.screen.extra_of(cell)?;
+            let same = |it: &Cell| it.link == cell.link || self.screen.extra_of(it).map_or(false, |it| it.address == extra.address && it.id == extra.id);
+            let from = row.cells[..at.1].iter().rposition(|it| !same(it)).map_or(0, |it| it + 1);
+            let to = row.cells[at.1..].iter().position(|it| !same(it)).map_or(row.cells.len(), |it| at.1 + it);
+            if !extra.address.is_empty() {
+                return Some((extra.address.clone(), (at.0, from), (at.0, to)));
+            }
+        }
+        let (from, mut to) = self.word_at(at);
+        let mut text = String::new();
+        let mut place = from;
+        while place < to {
+            let row = self.screen.line(place.0)?;
+            push_cell(&mut text, row.cells.get(place.1)?);
+            place = if place.1 + 1 < self.screen.columns || place.0 == to.0 { (place.0, place.1 + 1) } else { (place.0 + 1, 0) };
+        }
+        let start = ["https://", "http://", "file://", "ssh://"].iter().filter_map(|it| text.find(it)).min()?;
+        let trimmed = text.trim_end_matches(['.', ',', ':', '?']);
+        to.1 = to.1.saturating_sub(text.len() - trimmed.len());
+        let from = if from.0 == to.0 { (from.0, from.1 + text[..start].chars().count()) } else { from };
+        if at < from || at >= to { None } else { Some((String::from(&trimmed[start..]), from, to)) }
+    }
+
+    // ---- Searching ----
+
+    pub fn search(&mut self, query: &str) {
+        let (case, is_regex) = self.search.as_ref().map_or((Case::Smart, false), |it| (it.case, it.is_regex));
+        self.search_with(query, case, is_regex);
+    }
+
+    pub fn search_with(&mut self, query: &str, case: Case, is_regex: bool) {
+        let matches = self.find(query, case, is_regex);
+        // The newest match is the one that is wanted most.
+        let current = matches.len().saturating_sub(1);
+        let place = matches.last().map(|it| it.0.0);
+        self.search = Some(Search { query: String::from(query), case, is_regex, matches, current, seen: self.printed });
+        if let Some(line) = place {
+            self.reveal(line);
+        }
+    }
+
+    /// Searches again if something was printed.
+    pub fn refresh_search(&mut self) {
+        let Some(search) = &self.search else {
+            return;
+        };
+        if search.seen == self.printed {
+            return;
+        }
+        let matches = self.find(&search.query, search.case, search.is_regex);
+        let current = search.matches.get(search.current).copied();
+        let place = current.and_then(|old| matches.iter().position(|it| *it == old));
+        if let Some(search) = &mut self.search {
+            search.current = place.unwrap_or(matches.len().saturating_sub(1));
+            search.matches = matches;
+            search.seen = self.printed;
+        }
+    }
+
+    pub fn next_match(&mut self, back: bool) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let count = search.matches.len();
+        if count == 0 {
+            return;
+        }
+        search.current = (search.current + if back { count - 1 } else { 1 }) % count;
+        let line = search.matches[search.current].0.0;
+        self.reveal(line);
+    }
+
+    /// Selects the current match, for copying without a mouse.
+    pub fn select_match(&mut self) {
+        if let Some((from, to)) = self.search.as_ref().and_then(|it| it.matches.get(it.current)).copied() {
+            self.selection = Some(Selection::new(Grain::Letters, from, to));
+        }
+    }
+
+    /// Every place that a query is at.
+    pub fn find(&self, query: &str, case: Case, is_regex: bool) -> Vec<(Place, Place)> {
+        let is_exact = match case {
+            // Small letters find capitals too, and a query with a capital finds just that.
+            Case::Smart => query.chars().any(|letter| letter.is_uppercase()),
+            Case::Ignore => false,
+            Case::Match => true,
+        };
+        let fold = |letter: char| if is_exact || is_regex { letter } else { letter.to_lowercase().next().unwrap_or(letter) };
+        // As the cells that the query would have, so that signs of several letters are found too.
+        let wanted: Vec<(char, char)> = cells_of(query, self.screen.modes.has_signs).into_iter().map(|it| (fold(it.0), it.1)).collect();
+        let mut found = Vec::new();
+        if wanted.is_empty() {
+            return found;
+        }
+        let regex = if is_regex { Regex::new(query, !is_exact).ok() } else { None };
+        if is_regex && regex.is_none() {
+            return found;
+        }
+        let (mut line, end) = self.region();
+        let mut letters: Vec<char> = Vec::new();
+        let mut accents: Vec<char> = Vec::new();
+        let mut places: Vec<Place> = Vec::new();
+        while line < end && found.len() < 1_000_000 {
+            letters.clear();
+            accents.clear();
+            places.clear();
+            // Lines that wrapped are searched as one.
+            while let Some(row) = self.screen.line(line).filter(|_| line < end) {
+                let used = if row.wraps { row.cells.len() } else { row.used() };
+                for (column, cell) in row.cells[..used].iter().enumerate() {
+                    if cell.flags & (TAIL | IMAGE) == 0 {
+                        letters.push(fold(cell.letter));
+                        accents.push(cell.accent);
+                        places.push((line, column));
+                    }
+                }
+                line += 1;
+                if !row.wraps {
+                    break;
+                }
+            }
+            if let Some(regex) = &regex {
+                for it in regex.find_all(&letters, 10_000) {
+                    if let Some((from, to)) = it[0].filter(|it| it.1 > it.0) {
+                        found.push((places[from], self.after(&places, to)));
+                    }
+                }
+                continue;
+            }
+            let mut at = 0;
+            while at + wanted.len() <= letters.len() {
+                // Without an accent in the query, any will do.
+                let same = |own: usize| letters[at + own] == wanted[own].0 && (wanted[own].1 == '\0' || accents[at + own] == wanted[own].1);
+                if same(0) && (1..wanted.len()).all(same) {
+                    found.push((places[at], self.after(&places, at + wanted.len())));
+                    at += wanted.len();
+                } else {
+                    at += 1;
+                }
+            }
+        }
+        found
+    }
+
+    /// Words on the screen and before it that start with something, the nearest first.
+    pub fn words_like(&self, start: &str, most: usize) -> Vec<String> {
+        let (oldest, end) = self.screen.span();
+        let mut found: Vec<String> = Vec::new();
+        let lower = start.to_lowercase();
+        for line in (oldest..end).rev().take(5000) {
+            let Some(row) = self.screen.line(line) else {
+                continue;
+            };
+            let mut text = String::new();
+            row.cells[..row.used()].iter().for_each(|it| push_cell(&mut text, it));
+            for word in text.split(|it: char| it.is_whitespace() || "\"'`()[]{}<>,;|".contains(it)).rev() {
+                let is_new = word.len() > start.len() && word.to_lowercase().starts_with(&lower) && !found.iter().any(|it| it == word);
+                if is_new {
+                    found.push(String::from(word));
+                }
+            }
+            if found.len() >= most {
+                break;
+            }
+        }
+        found.truncate(most);
+        found
+    }
+
+    /// What was typed so far of the word at the cursor.
+    pub fn word_before_cursor(&self) -> String {
+        let row = self.screen.row(self.screen.cursor.y);
+        let x = self.screen.cursor.x.min(row.cells.len());
+        let from = row.cells[..x].iter().rposition(|it| it.letter.is_whitespace() || "\"'`()[]{}<>,;|".contains(it.letter)).map_or(0, |it| it + 1);
+        let mut text = String::new();
+        row.cells[from..x].iter().for_each(|it| push_cell(&mut text, it));
+        text
+    }
+
+    // ---- Instant replay ----
+
+    /// Keeps the screen as it is now. Rows that haven't changed are shared with the frame before.
+    pub fn record(&mut self, now: f64) {
+        // Soon after a frame, the screen takes its place. What a program shows at the end of a change is what was seen,
+        // and not the empty screen just before it.
+        let mut time = now;
+        if let Some(last) = self.frames.pop_if(|last| now - last.time < REPLAY_STEP) {
+            time = last.time;
+            self.frames_cost -= last.cost;
+        }
+        let rows: Vec<Rc<Row>> = (0..self.screen.rows).map(|y| self.screen.row(y).clone()).collect();
+        let cursor = self.screen.modes.shows_cursor.then_some((self.screen.cursor.x, self.screen.cursor.y));
+        let mut fresh = rows.len();
+        if let Some(last) = self.frames.last() {
+            fresh = rows.iter().filter(|row| !last.rows.iter().any(|old| Rc::ptr_eq(old, row))).count();
+            if fresh == 0 && last.cursor == cursor && last.rows.len() == rows.len() {
+                return;
+            }
+        }
+        // The list itself takes room too.
+        let cost = fresh * self.screen.columns + rows.len();
+        self.frames_cost += cost;
+        self.frames.push(Frame { time, rows, cursor, cost });
+        if self.frames_cost > self.replay_room {
+            // Many at once, since taking from the front moves all the others.
+            let count = (self.frames.len() / 8).max(1);
+            self.frames_cost -= self.frames[..count].iter().map(|frame| frame.cost).sum::<usize>();
+            self.frames.drain(..count);
+            self.replay = self.replay.map(|at| at.saturating_sub(count));
+        }
+    }
+
+    pub fn step_replay(&mut self, by: i64) {
+        if let Some(at) = self.replay {
+            let last = self.frames.len().saturating_sub(1);
+            self.replay = Some(at.saturating_add_signed(by as isize).min(last));
+        }
+    }
+}
+
+
+fn spell_html(color: u32) -> String {
+    format!("#{:06x}", color & 0xffffff)
+}
+
+/// A line as HTML, with its colours.
+pub fn row_html(row: &Row, colors: &Colors) -> String {
+    let mut text = String::new();
+    let mut last = (EMPTY.fg, EMPTY.bg, EMPTY.flags);
+    let mut is_open = false;
+    for cell in row.cells[..row.used()].iter().filter(|it| it.flags & (TAIL | IMAGE) == 0) {
+        let look = (cell.fg, cell.bg, cell.flags & (BOLD | ITALIC | UNDERLINE | STRIKE | FAINT | INVERSE));
+        if look != last {
+            if is_open {
+                text.push_str("</span>");
+            }
+            is_open = look != (0, 0, 0);
+            if is_open {
+                let (mut fg, mut bg) = (colors.of(cell.fg, colors.text), colors.of(cell.bg, colors.back));
+                if cell.flags & INVERSE != 0 {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let mut style = format!("color:{}", spell_html(fg));
+                if bg != colors.back {
+                    style.push_str(&format!(";background:{}", spell_html(bg)));
+                }
+                for (bit, css) in [(BOLD, ";font-weight:bold"), (ITALIC, ";font-style:italic"), (UNDERLINE, ";text-decoration:underline"), (STRIKE, ";text-decoration:line-through"), (FAINT, ";opacity:.6")] {
+                    if cell.flags & bit != 0 {
+                        style.push_str(css);
+                    }
+                }
+                text.push_str(&format!("<span style=\"{}\">", style));
+            }
+            last = look;
+        }
+        let mut letter = String::new();
+        push_cell(&mut letter, cell);
+        text.push_str(&letter.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+    }
+    if is_open {
+        text.push_str("</span>");
+    }
+    text
+}
+
+/// The letters and accents of the cells that a text takes.
+fn cells_of(text: &str, has_signs: bool) -> Vec<(char, char)> {
+    let mut screen = Screen::new(2 * text.chars().count() + 2, 1, 0);
+    screen.modes.has_signs = has_signs;
+    text.chars().for_each(|letter| screen.put(letter));
+    let cells = &screen.row(0).cells[..screen.cursor.x];
+    cells.iter().filter(|cell| cell.flags & TAIL == 0).map(|cell| (cell.letter, cell.accent)).collect()
+}
+
+pub fn push_cell(text: &mut String, cell: &Cell) {
+    if cell.flags & (TAIL | IMAGE) != 0 {
+        return;
+    }
+    text.push(cell.letter);
+    shape::push_accents(text, cell.accent);
+}

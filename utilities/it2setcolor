@@ -1,0 +1,37 @@
+#!/bin/sh
+# Changes the colours of this session.
+# Usage: it2setcolor NAME COLOR [NAME COLOR...]
+#        it2setcolor preset NAME       all of them, such as 'Light Background'
+#        it2setcolor tab default       the tab as it usually is
+# NAME is fg, bg, bold, link, match, selbg, selfg, curbg, curfg, underline, badge, tab,
+#   black, red, green, yellow, blue, magenta, cyan, white, or one of these eight with br_ before it.
+# COLOR is RGB or RRGGBB, such as fff or f0f0f0, and can have srgb:, rgb: or p3: before it, or i:N for a colour of the palette.
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+case ${1-} in -h|--help) usage 0 ;; '') usage 2 >&2 ;; esac
+if [ "$1" = preset ]; then
+  [ $# -eq 2 ] || usage 2 >&2
+  osc "1337;SetColors=preset=$2"; exit
+fi
+[ $(($# % 2)) -eq 0 ] || usage 2 >&2
+# All of them have to be right before the first changes anything.
+is_color() {
+  printf "%s\n" "$2" | grep -Eqi '^((srgb|rgb|p3):)?#?([0-9a-f]{3}|[0-9a-f]{6})$|^i:[0-9]{1,3}(@[0-9.]+)?$' && return
+  [ "$1:$2" = tab:default ]
+}
+all=
+while [ $# -gt 0 ]; do
+  case ${1#br_} in
+    black|red|green|yellow|blue|magenta|cyan|white) ;;
+    *) case $1 in
+      fg|bg|bold|link|match|selbg|selfg|curbg|curfg|underline|badge|tab) ;;
+      *) echo "it2setcolor: there is no colour $1" >&2; exit 2 ;;
+    esac ;;
+  esac
+  is_color "$1" "$2" || { echo "it2setcolor: $2 isn't a colour" >&2; exit 2; }
+  color=$(printf %s "$2" | tr -d "#")
+  all="$all $1=$color"; shift 2
+done
+for it in $all; do osc "1337;SetColors=$it"; done

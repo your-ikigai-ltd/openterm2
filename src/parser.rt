@@ -1,0 +1,1540 @@
+//! Reads what programs print, and does what its escape sequences say.
+//!
+//! The sequences are xterm's, with iTerm2's (OSC 1337), the shell's marks (OSC 133) and kitty's keyboard flags.
+
+use crate::image;
+use crate::json::Json;
+use crate::screen::*;
+
+/// Most sequences are short, and only images and copied text are long.
+const LONGEST: usize = 1 << 20;
+const LONGEST_IMAGE: usize = 96 << 20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Ground,
+    Escape,
+    /// After ESC and one of ` #%()*+-./`, which is kept.
+    Between(u8),
+    Csi,
+    Osc,
+    Dcs,
+    /// APC, which kitty's pictures use.
+    Apc,
+    /// SOS and PM have no use here.
+    Ignored,
+    /// tmux's control mode: lines for us, up to the string's end.
+    Tmux,
+}
+
+/// What we can do, in the letters of the feature reporting protocol, for programs that ask and as TERM_FEATURES.
+pub const FEATURES: &str = "T3CwLrMSc7UUw9Ts3BFGsGoSyHNoSxP";
+
+/// The colours of one terminal. Programs can change them.
+#[derive(Clone, PartialEq)]
+pub struct Colors {
+    pub table: Vec<u32>,
+    pub text: u32,
+    pub back: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    /// These are 0 if they aren't set: the text under a box cursor, selected text, bold text, and the cursor's line.
+    pub cursor_text: u32,
+    pub selected_text: u32,
+    pub bold: u32,
+    pub guide: u32,
+    pub link: u32,
+    pub badge: u32,
+    pub underline: u32,
+    /// Behind a match of a search.
+    pub found: u32,
+    /// Colours of which a light and a dark look have one each.
+    pub pairs: Vec<(u32, u32)>,
+    pub is_dark: bool,
+}
+
+impl Colors {
+    pub fn of(&self, color: u32, default: u32) -> u32 {
+        if color & RGB != 0 {
+            0xff000000 | color & 0xffffff
+        } else if color & INDEXED != 0 {
+            self.table[(color & 255) as usize]
+        } else if color & DUAL != 0 {
+            match self.pairs.get((color & 0xffffff) as usize) {
+                Some(pair) => self.of(if self.is_dark { pair.1 } else { pair.0 }, default),
+                None => default,
+            }
+        } else {
+            default
+        }
+    }
+
+    /// The place of a colour that has a name: those of kitty's files and iTerm2's.
+    pub fn place(&mut self, name: &str) -> Option<&mut u32> {
+        const ANSI: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+        let (is_bright, plain) = name.strip_prefix("br_").map_or((false, name), |it| (true, it));
+        if let Some(index) = ANSI.iter().position(|it| *it == plain) {
+            return self.table.get_mut(index + 8 * is_bright as usize);
+        }
+        if let Some(index) = name.strip_prefix("color").and_then(|it| it.parse::<usize>().ok()) {
+            return self.table.get_mut(index);
+        }
+        Some(match name {
+            "fg" | "foreground" => &mut self.text,
+            "bg" | "background" => &mut self.back,
+            "bold" | "bold_color" => &mut self.bold,
+            "link" | "link_color" => &mut self.link,
+            "match" | "match_color" => &mut self.found,
+            "selbg" | "selection_background" => &mut self.selection,
+            "selfg" | "selection_foreground" => &mut self.selected_text,
+            "curbg" | "cursor" => &mut self.cursor,
+            "curfg" | "cursor_text_color" => &mut self.cursor_text,
+            "underline" | "underline_color" => &mut self.underline,
+            "badge" | "badge_color" => &mut self.badge,
+            "guide" | "cursor_guide" => &mut self.guide,
+            _ => return None,
+        })
+    }
+}
+
+pub struct Parser {
+    state: State,
+    /// Whether an ESC came inside a string, which then ends if `\` follows.
+    escaped: bool,
+    /// Bytes of a letter that isn't complete, and how many it will have.
+    letter: Vec<u8>,
+    letter_size: usize,
+    text: Vec<u8>,
+    /// Numbers, and whether each came after a `:`.
+    numbers: Vec<(u32, bool)>,
+    is_empty: bool,
+    private: u8,
+    between: u8,
+    /// An image that comes in parts.
+    parts: Option<(String, Vec<u8>)>,
+    pub colors: Colors,
+    pub own_colors: Colors,
+    /// Text that is being copied, and not for the screen, after `CopyToClipboard`.
+    copying: Option<Vec<u8>>,
+    /// The code page is Latin 1, and not UTF-8.
+    pub is_latin: bool,
+    /// Programs may ask what was copied, change the window, and other things that could be misused.
+    pub is_trusting: bool,
+}
+
+impl Parser {
+    pub fn new(colors: Colors) -> Parser {
+        Parser {
+            state: State::Ground,
+            escaped: false,
+            letter: Vec::new(),
+            letter_size: 0,
+            text: Vec::new(),
+            numbers: Vec::new(),
+            is_empty: true,
+            private: 0,
+            between: 0,
+            parts: None,
+            own_colors: colors.clone(),
+            colors,
+            copying: None,
+            is_latin: false,
+            is_trusting: true,
+        }
+    }
+
+    /// Keeps what was changed when the terminal gets other colours of its own.
+    pub fn set_colors(&mut self, colors: Colors) {
+        let pairs = std::mem::take(&mut self.colors.pairs);
+        self.own_colors = colors.clone();
+        self.colors = Colors { pairs, ..colors };
+    }
+
+    /// What the parser is in the middle of is dropped.
+    pub fn stop(&mut self) {
+        self.state = State::Ground;
+        self.escaped = false;
+        self.text.clear();
+        self.copying = None;
+    }
+
+    pub fn is_tmux(&self) -> bool {
+        self.state == State::Tmux
+    }
+
+    pub fn read(&mut self, data: &[u8], to: &mut Screen) {
+        let mut at = 0;
+        while at < data.len() {
+            if self.state == State::Tmux {
+                at += self.tmux(&data[at..], to);
+                continue;
+            }
+            if self.state == State::Ground && to.modes.is_literal {
+                self.literal(data[at], to);
+                at += 1;
+                continue;
+            }
+            if self.state == State::Ground && self.letter.is_empty() && self.copying.is_none() {
+                let run = data[at..].iter().position(|byte| *byte < 0x20 || *byte > 0x7e).unwrap_or(data.len() - at);
+                if run > 0 {
+                    to.put_ascii(&data[at..at + run]);
+                    at += run;
+                    continue;
+                }
+            }
+            let is_string = matches!(self.state, State::Osc | State::Dcs | State::Apc) && !self.escaped;
+            if is_string {
+                // Images are long, so take everything up to the next byte that could end it.
+                let run = data[at..].iter().position(|byte| *byte < 0x20).unwrap_or(data.len() - at);
+                let is_image = self.state != State::Osc || self.text.starts_with(b"1337;F") || self.text.starts_with(b"1337;M");
+                let room = if is_image { LONGEST_IMAGE } else { LONGEST };
+                if run > 0 {
+                    let kept = run.min(room.saturating_sub(self.text.len()));
+                    if self.state == State::Dcs && self.text.len() < 5 {
+                        // It may be the start of tmux's control mode, after which its lines come.
+                        self.byte(data[at], to);
+                        at += 1;
+                        continue;
+                    }
+                    self.text.extend_from_slice(&data[at..at + kept]);
+                    at += run;
+                    continue;
+                }
+            }
+            self.byte(data[at], to);
+            at += 1;
+        }
+    }
+
+    /// Shows what a program sends, and obeys nothing but the ends of lines.
+    fn literal(&mut self, byte: u8, to: &mut Screen) {
+        match byte {
+            b'\r' => to.carriage_return(),
+            b'\n' => to.line_feed(),
+            0..=0x1f | 0x7f => {
+                self.broken_letter(to);
+                let flags = to.cursor.pen.flags;
+                to.cursor.pen.flags |= INVERSE;
+                to.put('^');
+                to.put(if byte == 0x7f { '?' } else { (byte + 64) as char });
+                to.cursor.pen.flags = flags;
+            }
+            _ => self.ground(byte, to),
+        }
+    }
+
+    /// Lines of the control mode. Returns how much was used.
+    fn tmux(&mut self, data: &[u8], to: &mut Screen) -> usize {
+        for (at, byte) in data.iter().enumerate() {
+            match byte {
+                b'\n' => {
+                    let mut line = std::mem::take(&mut self.text);
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    let is_end = line.starts_with(b"%exit");
+                    to.events.push(Event::Tmux(Tmux::Line(line)));
+                    if is_end {
+                        // The string's end may follow, and that means nothing by itself.
+                        self.state = State::Ground;
+                        to.events.push(Event::Tmux(Tmux::End));
+                        return at + 1;
+                    }
+                }
+                0x1b if self.text.is_empty() => {
+                    self.state = State::Escape;
+                    to.events.push(Event::Tmux(Tmux::End));
+                    return at + 1;
+                }
+                byte if self.text.len() < LONGEST_IMAGE => self.text.push(*byte),
+                _ => {}
+            }
+        }
+        data.len()
+    }
+
+    fn byte(&mut self, byte: u8, to: &mut Screen) {
+        if matches!(self.state, State::Osc | State::Dcs | State::Apc | State::Ignored) {
+            self.string_byte(byte, to);
+            return;
+        }
+        match byte {
+            0x1b => {
+                self.letter.clear();
+                self.state = State::Escape;
+                return;
+            }
+            0x18 | 0x1a => {
+                self.state = State::Ground;
+                return;
+            }
+            0..=0x1f => {
+                self.broken_letter(to);
+                self.control(byte, to);
+                return;
+            }
+            byte if self.state == State::Ground && self.copying.is_some() => {
+                self.copying.as_mut().filter(|it| it.len() < LONGEST).map(|it| it.push(byte));
+                return;
+            }
+            _ => {}
+        }
+        match self.state {
+            State::Ground => self.ground(byte, to),
+            State::Escape => self.escape(byte, to),
+            State::Between(which) => {
+                self.state = State::Ground;
+                match which {
+                    b'(' => to.cursor.drawing[0] = byte == b'0',
+                    b')' => to.cursor.drawing[1] = byte == b'0',
+                    b'#' => match byte {
+                        b'3' => to.set_line_size(UPPER),
+                        b'4' => to.set_line_size(LOWER),
+                        b'5' => to.set_line_size(0),
+                        b'6' => to.set_line_size(WIDER),
+                        b'8' => to.fill(),
+                        _ => {}
+                    },
+                    b'%' => self.is_latin = byte == b'@',
+                    _ => {}
+                }
+            }
+            _ => self.csi(byte, to),
+        }
+    }
+
+    fn broken_letter(&mut self, to: &mut Screen) {
+        if !self.letter.is_empty() {
+            self.letter.clear();
+            to.put('\u{fffd}');
+        }
+    }
+
+    fn ground(&mut self, byte: u8, to: &mut Screen) {
+        if self.is_latin && byte >= 0xa0 {
+            to.put(byte as char);
+            return;
+        }
+        if byte & 0xc0 == 0x80 && !self.letter.is_empty() {
+            self.letter.push(byte);
+            if self.letter.len() == self.letter_size {
+                let letter = std::str::from_utf8(&self.letter).ok().and_then(|text| text.chars().next());
+                self.letter.clear();
+                to.put(letter.unwrap_or('\u{fffd}'));
+            }
+            return;
+        }
+        self.broken_letter(to);
+        self.letter_size = match byte {
+            0x20..=0x7e => {
+                to.put(byte as char);
+                return;
+            }
+            0x7f => return,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => {
+                to.put('\u{fffd}');
+                return;
+            }
+        };
+        self.letter.push(byte);
+    }
+
+    fn control(&mut self, byte: u8, to: &mut Screen) {
+        if let Some(copy) = self.copying.as_mut().filter(|_| matches!(byte, 9 | 10)) {
+            copy.push(byte);
+            return;
+        }
+        match byte {
+            5 => to.replies.extend_from_slice(to.answerback.clone().as_bytes()),
+            7 => to.events.push(Event::Bell),
+            8 => to.back(),
+            9 => to.tab(1),
+            10 | 11 | 12 => {
+                to.line_feed();
+                if to.modes.newline {
+                    to.carriage_return();
+                }
+            }
+            13 => to.carriage_return(),
+            14 => to.cursor.set = 1,
+            15 => to.cursor.set = 0,
+            _ => {}
+        }
+    }
+
+    fn escape(&mut self, byte: u8, to: &mut Screen) {
+        self.state = State::Ground;
+        match byte {
+            b'[' => {
+                self.numbers.clear();
+                self.numbers.push((0, false));
+                self.is_empty = true;
+                self.private = 0;
+                self.between = 0;
+                self.state = State::Csi;
+            }
+            b']' | b'P' => {
+                self.text.clear();
+                self.escaped = false;
+                self.state = if byte == b']' { State::Osc } else { State::Dcs };
+            }
+            b'_' => {
+                self.text.clear();
+                self.escaped = false;
+                self.state = State::Apc;
+            }
+            b'X' | b'^' => {
+                self.escaped = false;
+                self.state = State::Ignored;
+            }
+            b' ' | b'#' | b'%' | b'('..=b'/' => self.state = State::Between(byte),
+            b'7' => to.save(),
+            b'8' => to.restore(),
+            b'D' => to.line_feed(),
+            b'E' => {
+                to.line_feed();
+                to.carriage_return();
+            }
+            b'M' => to.reverse_line_feed(),
+            b'H' => to.set_stop(),
+            b'=' => to.modes.app_keypad = true,
+            b'>' => to.modes.app_keypad = false,
+            b'c' => {
+                to.reset();
+                self.is_latin = false;
+                self.colors = Colors { pairs: std::mem::take(&mut self.colors.pairs), ..self.own_colors.clone() };
+            }
+            _ => {}
+        }
+    }
+
+    fn string_byte(&mut self, byte: u8, to: &mut Screen) {
+        if self.escaped {
+            self.escaped = false;
+            let kind = self.state;
+            self.state = State::Ground;
+            self.end_string(kind, "\x1b\\", to);
+            if byte != b'\\' {
+                self.state = State::Escape;
+                self.byte(byte, to);
+            }
+            return;
+        }
+        match byte {
+            0x1b => self.escaped = true,
+            0x18 | 0x1a => self.state = State::Ground,
+            7 if self.state == State::Osc => {
+                self.state = State::Ground;
+                self.end_string(State::Osc, "\x07", to);
+            }
+            // 0x9c is a part of many letters in UTF-8, so it doesn't end anything.
+            _ if self.state != State::Ignored && self.text.len() < LONGEST_IMAGE => {
+                self.text.push(byte);
+                if self.state == State::Dcs && self.text == b"1000p" {
+                    self.text.clear();
+                    self.state = State::Tmux;
+                    to.events.push(Event::Tmux(Tmux::Start));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn end_string(&mut self, kind: State, end: &str, to: &mut Screen) {
+        let text = std::mem::take(&mut self.text);
+        match kind {
+            State::Osc => self.osc(&text, end, to),
+            State::Dcs => self.dcs(&text, to),
+            State::Apc if text.first() == Some(&b'G') => to.graphics(&text[1..]),
+            _ => {}
+        }
+    }
+
+    // ---- CSI ----
+
+    fn csi(&mut self, byte: u8, to: &mut Screen) {
+        match byte {
+            b'0'..=b'9' => {
+                self.is_empty = false;
+                if let Some(last) = self.numbers.last_mut() {
+                    last.0 = last.0.saturating_mul(10).saturating_add((byte - b'0') as u32).min(65535);
+                }
+            }
+            b';' | b':' => {
+                self.is_empty = false;
+                if self.numbers.len() < 64 {
+                    self.numbers.push((0, byte == b':'));
+                }
+            }
+            b'<'..=b'?' => self.private = byte,
+            b' '..=b'/' => self.between = byte,
+            0x40..=0x7e => {
+                self.state = State::Ground;
+                self.run(byte, to);
+            }
+            _ => self.state = State::Ground,
+        }
+    }
+
+    fn number(&self, index: usize) -> u32 {
+        self.numbers.get(index).map_or(0, |number| number.0)
+    }
+
+    /// Most counts are 1 if they aren't given.
+    fn count(&self, index: usize) -> usize {
+        self.number(index).max(1) as usize
+    }
+
+    fn run(&mut self, last: u8, to: &mut Screen) {
+        let count = self.count(0);
+        let first = self.number(0);
+        let edges = |from: usize| -> [usize; 4] { [0, 1, 2, 3].map(|it| self.number(from + it) as usize) };
+        match (self.private, self.between, last) {
+            (0, 0, b'@') => to.insert_cells(count),
+            (0, 0, b'A') => to.step(0, -(count as i64)),
+            (0, 0, b'B' | b'e') => to.step(0, count as i64),
+            (0, 0, b'C' | b'a') => to.step(count as i64, 0),
+            (0, 0, b'D') => to.step(-(count as i64), 0),
+            (0, 0, b'E') => {
+                to.step(0, count as i64);
+                to.carriage_return();
+            }
+            (0, 0, b'F') => {
+                to.step(0, -(count as i64));
+                to.carriage_return();
+            }
+            (0, 0, b'G' | b'`') => to.go_to_column(count - 1),
+            (0, 0, b'H' | b'f') => to.go(self.count(1) - 1, count - 1),
+            (0, 0, b'I') => to.tab(count),
+            (b'?', 0, b'J') => {
+                let (y, columns, rows) = (to.cursor.y, to.columns, to.rows);
+                let (from, until) = match first {
+                    0 => (y, rows),
+                    1 => (0, y + 1),
+                    _ => (0, rows),
+                };
+                for at in from..until {
+                    let start = if first == 0 && at == y { to.cursor.x } else { 0 };
+                    let end = if first == 1 && at == y { to.cursor.x + 1 } else { columns };
+                    to.erase_open(at, start, end);
+                }
+            }
+            (b'?', 0, b'K') => {
+                let (x, y, columns) = (to.cursor.x, to.cursor.y, to.columns);
+                match first {
+                    0 => to.erase_open(y, x, columns),
+                    1 => to.erase_open(y, 0, x + 1),
+                    _ => to.erase_open(y, 0, columns),
+                }
+            }
+            (_, 0, b'J') => to.erase_screen(first),
+            (_, 0, b'K') => to.erase_line(first),
+            (0, 0, b'L') => to.insert_lines(count),
+            (0, 0, b'M') => to.delete_lines(count),
+            (0, 0, b'P') => to.delete_cells(count),
+            (0, 0, b'S') => to.scroll(count, true),
+            (0, 0, b'T') if self.numbers.len() == 1 => to.scroll(count, false),
+            (0, 0, b'X') => to.erase_cells(count),
+            (0, 0, b'Z') => to.back_tab(count),
+            (0, 0, b'b') => to.repeat(count),
+            // A VT420 with sixels, colours, windows and copying.
+            (0, 0, b'c') if first == 0 => {
+                let level = to.level;
+                let answer = if level < 200 { String::from("\x1b[?1;2c") } else { format!("\x1b[?{};1;4;6;18;21;22;52c", 60 + level / 100) };
+                to.replies.extend_from_slice(answer.as_bytes());
+            }
+            (b'>', 0, b'c') => to.replies.extend_from_slice(b"\x1b[>41;2500;0c"),
+            (b'=', 0, b'c') => to.replies.extend_from_slice(b"\x1bP!|00000000\x1b\\"),
+            (0, 0, b'd') => to.go_row(count - 1),
+            (0, 0, b'g') => match first {
+                0 => to.clear_stops(false),
+                3 => to.clear_stops(true),
+                _ => {}
+            },
+            (0, 0, b'h' | b'l') => {
+                for (number, _) in self.numbers.iter() {
+                    match number {
+                        4 => to.modes.inserts = last == b'h',
+                        20 => to.modes.newline = last == b'h',
+                        8 => to.is_explicit = last == b'l',
+                        _ => {}
+                    }
+                }
+            }
+            (b'?', 0, b'h' | b'l') => {
+                for index in 0..self.numbers.len() {
+                    self.set_mode(self.number(index), last == b'h', to);
+                }
+            }
+            // Modes can be put aside and brought back.
+            (b'?', 0, b's') => {
+                for index in 0..self.numbers.len() {
+                    let mode = self.number(index);
+                    if let Some(on) = self.mode(mode, to) {
+                        to.saved_modes.insert(mode, on);
+                    }
+                }
+            }
+            (b'?', 0, b'r') => {
+                for index in 0..self.numbers.len() {
+                    let mode = self.number(index);
+                    if let Some(on) = to.saved_modes.get(&mode).copied() {
+                        self.set_mode(mode, on, to);
+                    }
+                }
+            }
+            (0, 0, b'm') => self.pen(to),
+            (b'>', 0, b'm') if first == 4 => to.modes.other_keys = self.number(1).min(2),
+            (b'>', 0, b'n') if first == 4 => to.modes.other_keys = 0,
+            (b'?', 0, b'm') if first == 4 => {
+                let answer = format!("\x1b[>4;{}m", to.modes.other_keys);
+                to.replies.extend_from_slice(answer.as_bytes());
+            }
+            (0 | b'?', 0, b'n') => {
+                let (x, y) = (to.cursor.x + 1, to.cursor.y + 1);
+                let (x, y) = if to.cursor.is_origin { (x.saturating_sub(to.region()[2] - 1), y.saturating_sub(to.region()[0] - 1)) } else { (x, y) };
+                let answer = match (self.private, first) {
+                    (0, 5) => String::from("\x1b[0n"),
+                    (0, 6) => format!("\x1b[{};{}R", y, x),
+                    (_, 6) => format!("\x1b[?{};{};1R", y, x),
+                    (_, 15) => String::from("\x1b[?13n"),
+                    (_, 25) => String::from("\x1b[?20n"),
+                    (_, 26) => String::from("\x1b[?27;1;0;0n"),
+                    (_, 996) => format!("\x1b[?997;{}n", if self.colors.is_dark { 1 } else { 2 }),
+                    _ => String::new(),
+                };
+                to.replies.extend_from_slice(answer.as_bytes());
+            }
+            (b'?' | 0, b'$', b'p') => {
+                let own = match (self.private, first) {
+                    (0, 4) => Some(to.modes.inserts),
+                    (0, 20) => Some(to.modes.newline),
+                    (0, 8) => Some(!to.is_explicit),
+                    (0, _) => None,
+                    _ => self.mode(first, to),
+                };
+                let state = match own {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
+                let sign = if self.private == 0 { "" } else { "?" };
+                to.replies.extend_from_slice(format!("\x1b[{}{};{}$y", sign, first, state).as_bytes());
+            }
+            (0, b'!', b'p') => to.soft_reset(),
+            (0, b'"', b'p') => to.level = if first == 0 { 400 } else { ((first % 10).max(1) * 100).min(500) },
+            (0, b'"', b'q') => {
+                let guard = if first == 1 { GUARDED } else { 0 };
+                to.cursor.pen.flags = to.cursor.pen.flags & !GUARDED | guard;
+            }
+            (b'>', 0, b'q') => to.replies.extend_from_slice(format!("\x1bP>|{}\x1b\\", VERSION).as_bytes()),
+            (0, b' ', b'q') => {
+                to.modes.cursor_shape = first.min(6) as u16;
+                to.modes.cursor_blinks = if first == 0 { None } else { Some(first % 2 == 1) };
+            }
+            (0, b' ', b'k') => to.direction = first.min(2) as u8,
+            (0, 0, b'r') => {
+                let bottom = if self.number(1) == 0 { to.rows } else { self.number(1) as usize };
+                to.set_region(count - 1, bottom - 1);
+            }
+            (0, 0, b's') if to.modes.has_margins => {
+                let right = if self.number(1) == 0 { to.columns } else { self.number(1) as usize };
+                to.set_margins(count - 1, right - 1);
+            }
+            (0, 0, b's') => to.save(),
+            (0, 0, b'u') => to.restore(),
+            (0, 0, b't') => self.window(to),
+            (b'>' | b'<' | b'=' | b'?', 0, b'u') => self.keyboard(to),
+            // Rectangles: fill, erase, erase what isn't guarded, copy, change and swap looks, and the sum of their letters.
+            (0, b'$', b'x') => {
+                if let Some(letter) = char::from_u32(first).filter(|it| !it.is_control()) {
+                    let pen = Cell { letter, ..to.cursor.pen };
+                    to.change(edges(1), |cell| *cell = pen);
+                }
+            }
+            (0, b'$', b'z') => {
+                let blank = Cell { bg: to.cursor.pen.bg, ..EMPTY };
+                to.change(edges(0), |cell| *cell = blank);
+            }
+            (0, b'$', b'{') => {
+                let blank = Cell { bg: to.cursor.pen.bg, ..EMPTY };
+                to.change(edges(0), |cell| if cell.flags & GUARDED == 0 { *cell = blank });
+            }
+            (0, b'$', b'v') => to.copy_rectangle(edges(0), self.number(5) as usize, self.number(6) as usize),
+            (0, b'$', b'r' | b't') => {
+                let looks: Vec<u32> = (4..self.numbers.len()).map(|it| self.number(it)).collect();
+                let looks = if looks.is_empty() { vec![0] } else { looks };
+                let swaps = last == b't';
+                let change = |cell: &mut Cell| {
+                    for look in looks.iter() {
+                        let bit = match look % 20 {
+                            0 if *look == 0 => BOLD | UNDERLINE | BLINK | INVERSE,
+                            1 | 2 if *look < 20 || *look == 22 => BOLD,
+                            4 => UNDERLINE,
+                            5 => BLINK,
+                            7 => INVERSE,
+                            _ => 0,
+                        };
+                        if swaps {
+                            cell.flags ^= bit;
+                        } else if *look == 0 || *look > 20 {
+                            cell.flags &= !bit;
+                        } else {
+                            cell.flags |= bit;
+                        }
+                    }
+                };
+                if to.is_rectangular { to.change(edges(0), change) } else { to.change_stream(edges(0), change) }
+            }
+            (0, b'*', b'x') => to.is_rectangular = first == 2,
+            (0, b'*', b'y') if self.is_trusting => {
+                let sum = to.checksum(edges(2));
+                to.replies.extend_from_slice(format!("\x1bP{}!~{:04X}\x1b\\", first, sum).as_bytes());
+            }
+            // Columns in and out, at the cursor.
+            (0, b'\'', b'}' | b'~') => {
+                let y = to.cursor.y;
+                let [top, bottom, _, _] = to.region();
+                if y + 1 >= top && y < bottom {
+                    for at in top - 1..bottom {
+                        to.cursor.y = at;
+                        if last == b'}' { to.insert_cells(count) } else { to.delete_cells(count) }
+                    }
+                    to.cursor.y = y;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// XTWINOPS: a program wants to know or change something about the window.
+    fn window(&self, to: &mut Screen) {
+        let (wide, tall) = to.cell;
+        let (one, two) = (self.number(1) as usize, self.number(2) as usize);
+        let scale = to.scale.max(0.1);
+        let points = |pixels: usize| (pixels as f64 / scale).round() as usize;
+        let answer = match self.number(0) {
+            1 | 5 if self.is_trusting => {
+                to.events.push(Event::Raise);
+                String::new()
+            }
+            4 if self.is_trusting && one > 0 => {
+                to.events.push(Event::Size(one / points(tall).max(1), two / points(wide).max(1)));
+                String::new()
+            }
+            8 if self.is_trusting => {
+                to.events.push(Event::Size(one, two));
+                String::new()
+            }
+            11 => String::from("\x1b[1t"),
+            13 => String::from("\x1b[3;0;0t"),
+            14 => format!("\x1b[4;{};{}t", points(to.rows * tall), points(to.columns * wide)),
+            15 => format!("\x1b[5;{};{}t", points(to.rows * tall), points(to.columns * wide)),
+            16 => format!("\x1b[6;{};{}t", points(tall), points(wide)),
+            18 => format!("\x1b[8;{};{}t", to.rows, to.columns),
+            19 => format!("\x1b[9;{};{}t", to.rows, to.columns),
+            20 | 21 => {
+                // What a title says could be anything, also a command, so it is told only to those who want that.
+                let title = if to.tells_title { plain(&to.title, 512) } else { String::new() };
+                format!("\x1b]{}{}\x1b\\", if self.number(0) == 20 { 'L' } else { 'l' }, title)
+            }
+            22 => {
+                to.events.push(Event::PushTitle(true));
+                String::new()
+            }
+            23 => {
+                to.events.push(Event::PushTitle(false));
+                String::new()
+            }
+            rows if rows >= 24 && self.is_trusting => {
+                to.events.push(Event::Size(rows as usize, 0));
+                String::new()
+            }
+            _ => String::new(),
+        };
+        to.replies.extend_from_slice(answer.as_bytes());
+    }
+
+    /// Kitty's keyboard flags.
+    fn keyboard(&self, to: &mut Screen) {
+        let first = self.number(0);
+        let stack = &mut to.keyboard[to.is_other as usize];
+        match self.private {
+            b'>' => {
+                if stack.len() >= 32 {
+                    stack.remove(0);
+                }
+                stack.push(first & 31);
+            }
+            b'<' => {
+                for _ in 0..first.max(1) {
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+            }
+            b'=' => {
+                let old = stack.pop().unwrap_or(0);
+                stack.push(match self.number(1) {
+                    2 => old | first & 31,
+                    3 => old & !first,
+                    _ => first & 31,
+                });
+            }
+            _ => {
+                let flags = stack.last().copied().unwrap_or(0);
+                to.replies.extend_from_slice(format!("\x1b[?{}u", flags).as_bytes());
+            }
+        }
+    }
+
+    fn set_mode(&mut self, mode: u32, on: bool, to: &mut Screen) {
+        let modes = &mut to.modes;
+        match mode {
+            1 => modes.app_cursor = on,
+            // 132 columns, which only few programs want, and that have to say so first.
+            3 if to.may_widen && self.is_trusting => {
+                to.erase_screen(2);
+                to.go(0, 0);
+                to.events.push(Event::Size(0, if on { 132 } else { 80 }));
+            }
+            5 => modes.is_reversed = on,
+            6 => {
+                to.cursor.is_origin = on;
+                to.go(0, 0);
+            }
+            7 => modes.wraps = on,
+            12 => modes.cursor_blinks = Some(on),
+            25 => modes.shows_cursor = on,
+            40 => to.may_widen = on,
+            45 => modes.reverse_wraps = on,
+            66 => modes.app_keypad = on,
+            67 => modes.backspace_is_h = on,
+            69 => to.use_margins(on),
+            1000 => modes.mouse = if on { Mouse::Clicks } else { Mouse::Off },
+            1002 => modes.mouse = if on { Mouse::Drags } else { Mouse::Off },
+            1003 => modes.mouse = if on { Mouse::Everything } else { Mouse::Off },
+            1004 => modes.focus = on,
+            1005 => modes.utf8_mouse = on,
+            1006 => modes.sgr_mouse = on,
+            1007 => modes.wheel_is_keys = on,
+            1015 => modes.urxvt_mouse = on,
+            1016 => modes.pixel_mouse = on,
+            1337 => to.has_extended_keys = on,
+            2004 => modes.bracketed = on,
+            2026 => modes.is_held = on,
+            2027 => modes.has_signs = on,
+            2031 => modes.tells_look = on,
+            2048 => {
+                modes.tells_size = on;
+                if on {
+                    to.tell_size();
+                }
+            }
+            47 | 1047 => to.show_other(on),
+            1048 => {
+                if on { to.save() } else { to.restore() }
+            }
+            1049 if on != to.is_other => {
+                if on {
+                    to.save();
+                    to.show_other(true);
+                } else {
+                    to.show_other(false);
+                    to.restore();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mode(&self, mode: u32, to: &Screen) -> Option<bool> {
+        let modes = &to.modes;
+        Some(match mode {
+            1 => modes.app_cursor,
+            3 => to.columns == 132,
+            5 => modes.is_reversed,
+            6 => to.cursor.is_origin,
+            7 => modes.wraps,
+            12 => modes.cursor_blinks.unwrap_or(false),
+            25 => modes.shows_cursor,
+            40 => to.may_widen,
+            45 => modes.reverse_wraps,
+            66 => modes.app_keypad,
+            67 => modes.backspace_is_h,
+            69 => modes.has_margins,
+            1000 => modes.mouse == Mouse::Clicks,
+            1002 => modes.mouse == Mouse::Drags,
+            1003 => modes.mouse == Mouse::Everything,
+            1004 => modes.focus,
+            1005 => modes.utf8_mouse,
+            1006 => modes.sgr_mouse,
+            1007 => modes.wheel_is_keys,
+            1015 => modes.urxvt_mouse,
+            1016 => modes.pixel_mouse,
+            1337 => to.has_extended_keys,
+            47 | 1047 | 1049 => to.is_other,
+            2004 => modes.bracketed,
+            2026 => modes.is_held,
+            2027 => modes.has_signs,
+            2031 => modes.tells_look,
+            2048 => modes.tells_size,
+            _ => return None,
+        })
+    }
+
+    /// SGR: what the next letters look like.
+    fn pen(&mut self, to: &mut Screen) {
+        let mut line = to.extra_of(&to.cursor.pen).map_or(0, |it| it.line);
+        let old_line = line;
+        let pen = &mut to.cursor.pen;
+        let mut at = 0;
+        while at < self.numbers.len() {
+            let (number, _) = self.numbers[at];
+            // The numbers after a colon belong to this one.
+            let mut end = at + 1;
+            while end < self.numbers.len() && self.numbers[end].1 {
+                end += 1;
+            }
+            let mut next = end;
+            match number {
+                0 => {
+                    let (link, guard) = (pen.link, pen.flags & GUARDED);
+                    *pen = EMPTY;
+                    (pen.link, pen.flags) = (link, guard);
+                    line = 0;
+                }
+                1 => pen.flags |= BOLD,
+                2 => pen.flags |= FAINT,
+                3 => pen.flags |= ITALIC,
+                4 => {
+                    pen.flags &= !LINES;
+                    pen.flags |= match if end > at + 1 { self.numbers[at + 1].0 } else { 1 } {
+                        0 => 0,
+                        2 => DOUBLE,
+                        3 => CURLY,
+                        4 | 5 => DOTTED,
+                        _ => UNDERLINE,
+                    };
+                }
+                5 | 6 => pen.flags |= BLINK,
+                7 => pen.flags |= INVERSE,
+                8 => pen.flags |= HIDDEN,
+                9 => pen.flags |= STRIKE,
+                21 => pen.flags = pen.flags & !LINES | DOUBLE,
+                22 => pen.flags &= !(BOLD | FAINT),
+                23 => pen.flags &= !ITALIC,
+                24 => pen.flags &= !LINES,
+                25 => pen.flags &= !BLINK,
+                27 => pen.flags &= !INVERSE,
+                28 => pen.flags &= !HIDDEN,
+                29 => pen.flags &= !STRIKE,
+                30..=37 => pen.fg = INDEXED | (number - 30),
+                40..=47 => pen.bg = INDEXED | (number - 40),
+                90..=97 => pen.fg = INDEXED | (number - 90 + 8),
+                100..=107 => pen.bg = INDEXED | (number - 100 + 8),
+                53 => pen.flags |= OVERLINE,
+                55 => pen.flags &= !OVERLINE,
+                39 => pen.fg = 0,
+                49 => pen.bg = 0,
+                59 => line = 0,
+                38 | 48 | 58 => {
+                    let (color, used) = self.long_color(at, end);
+                    next = used;
+                    match (number, color) {
+                        (38, Some(color)) => pen.fg = color,
+                        (48, Some(color)) => pen.bg = color,
+                        (58, Some(color)) => line = color,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            at = next;
+        }
+        if line != old_line {
+            let extra = Extra { line, ..to.extra_of(&to.cursor.pen).cloned().unwrap_or_default() };
+            to.cursor.pen.link = to.extra(extra);
+        }
+    }
+
+    /// `38;5;N`, `38;2;R;G;B`, and both with colons, where a colour space may come before R. With 12 and 13, there is one
+    /// for a light look, and one for a dark look after it.
+    fn long_color(&mut self, at: usize, end: usize) -> (Option<u32>, usize) {
+        let has_colons = end > at + 1;
+        let byte = |index: usize| -> u32 { self.number(index).min(255) };
+        match self.number(at + 1) {
+            5 => (Some(INDEXED | byte(at + 2)), if has_colons { end } else { at + 3 }),
+            2 => {
+                let first = if has_colons && end - at >= 6 { at + 3 } else { at + 2 };
+                let color = RGB | byte(first) << 16 | byte(first + 1) << 8 | byte(first + 2);
+                (Some(color), if has_colons { end } else { at + 5 })
+            }
+            kind @ (12 | 13) if has_colons => {
+                let color = |it: usize| RGB | byte(it) << 16 | byte(it + 1) << 8 | byte(it + 2);
+                let pair = if kind == 12 { (color(at + 2), color(at + 5)) } else { (INDEXED | byte(at + 2), INDEXED | byte(at + 3)) };
+                let pairs = &mut self.colors.pairs;
+                let index = pairs.iter().rposition(|it| *it == pair).unwrap_or(pairs.len());
+                if index == pairs.len() && index < 1 << 20 {
+                    pairs.push(pair);
+                }
+                (Some(DUAL | index as u32), end)
+            }
+            _ => (None, end),
+        }
+    }
+
+    // ---- OSC ----
+
+    fn osc(&mut self, text: &[u8], end: &str, to: &mut Screen) {
+        // An old form without a number and a separator: P, a letter, and six digits.
+        if text.first() == Some(&b'P') && text.len() == 8 {
+            let word = String::from_utf8_lossy(&text[1..]).into_owned();
+            let name = match word.chars().next() {
+                Some('g') => String::from("fg"),
+                Some('h') => String::from("bg"),
+                Some('i') => String::from("bold"),
+                Some('j') => String::from("selbg"),
+                Some('k') => String::from("selfg"),
+                Some('l') => String::from("curbg"),
+                Some('m') => String::from("curfg"),
+                Some(digit) => format!("color{}", digit.to_digit(16).unwrap_or(0)),
+                None => String::new(),
+            };
+            if let Some(value) = word.get(1..) {
+                to.events.push(Event::Color(name, String::from(value)));
+            }
+            return;
+        }
+        let split = text.iter().position(|byte| *byte == b';').unwrap_or(text.len());
+        let number = std::str::from_utf8(&text[..split]).ok().and_then(|it| it.parse::<u32>().ok());
+        let rest = text.get(split + 1..).unwrap_or(&[]);
+        let words = String::from_utf8_lossy(if rest.starts_with(b"File=") || rest.starts_with(b"FilePart=") { &rest[..rest.len().min(4096)] } else { rest });
+        match number {
+            Some(0) => {
+                to.events.push(Event::Name(true, plain(&words, 512)));
+                to.events.push(Event::Title(plain(&words, 512)));
+            }
+            Some(1) => to.events.push(Event::Name(true, plain(&words, 512))),
+            Some(2) => to.events.push(Event::Title(plain(&words, 512))),
+            Some(4) => {
+                let parts: Vec<&str> = words.split(';').collect();
+                for pair in parts.chunks(2) {
+                    let (Ok(index), Some(value)) = (pair[0].parse::<i32>(), pair.get(1)) else {
+                        continue;
+                    };
+                    let place = match index {
+                        -1 => &mut self.colors.text,
+                        -2 => &mut self.colors.back,
+                        0..=255 => &mut self.colors.table[index as usize],
+                        _ => continue,
+                    };
+                    if *value == "?" {
+                        let answer = format!("\x1b]4;{};{}{}", index, spell_color(*place), end);
+                        to.replies.extend_from_slice(answer.as_bytes());
+                    } else if let Some(color) = parse_color(value) {
+                        *place = color;
+                    }
+                }
+            }
+            Some(6) => {
+                let parts: Vec<&str> = words.split(';').collect();
+                match parts[..] {
+                    ["1", "bg", "*", "default"] => to.events.push(Event::TabColor(None)),
+                    ["1", "bg", part, "brightness", value] => {
+                        let place = ["red", "green", "blue"].iter().position(|it| *it == part);
+                        if let (Some(place), Ok(value)) = (place, value.parse::<u32>()) {
+                            to.events.push(Event::TabColor(Some((place, value.min(255)))));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(7) => {
+                if let Some((host, folder)) = place_of(&words) {
+                    to.events.push(Event::Host(String::new(), host));
+                    to.events.push(Event::Folder(folder));
+                }
+            }
+            Some(8) => {
+                let (about, address) = words.split_once(';').unwrap_or(("", ""));
+                let id = about.split(':').find_map(|it| it.strip_prefix("id=")).unwrap_or("");
+                let line = to.extra_of(&to.cursor.pen).map_or(0, |it| it.line);
+                let id = String::from(if address.is_empty() { "" } else { id });
+                to.cursor.pen.link = to.extra(Extra { address: String::from(address), id, line });
+            }
+            Some(9) => {
+                let parts: Vec<&str> = words.split(';').collect();
+                match parts[..] {
+                    ["4"] => to.events.push(Event::Progress(0, None)),
+                    ["4", state] | ["4", state, ""] => to.events.push(Event::Progress(state.parse().unwrap_or(0), None)),
+                    ["4", state, share, ..] => to.events.push(Event::Progress(state.parse().unwrap_or(0), share.trim().parse::<u32>().ok().map(|it| it.min(100)))),
+                    // Another terminal's way to tell the folder.
+                    ["9", folder] => to.events.push(Event::Folder(plain(folder, 4096))),
+                    _ => to.events.push(Event::Notify(String::new(), plain(&words, 1024))),
+                }
+            }
+            Some(which @ 10..=19) => {
+                let mut value = words.split(';');
+                for which in which..=19 {
+                    let Some(value) = value.next() else {
+                        break;
+                    };
+                    let place = match which {
+                        10 => &mut self.colors.text,
+                        11 => &mut self.colors.back,
+                        12 => &mut self.colors.cursor,
+                        17 => &mut self.colors.selection,
+                        19 => &mut self.colors.selected_text,
+                        _ => continue,
+                    };
+                    if value == "?" {
+                        let answer = format!("\x1b]{};{}{}", which, spell_color(*place), end);
+                        to.replies.extend_from_slice(answer.as_bytes());
+                    } else if let Some(color) = parse_color(value) {
+                        *place = color;
+                    }
+                }
+            }
+            Some(22) => to.events.push(Event::Pointer(plain(&words, 64))),
+            Some(52) => {
+                let data = words.split_once(';').map_or("", |it| it.1);
+                if data == "?" {
+                    to.events.push(Event::AskCopied);
+                } else if let Ok(text) = String::from_utf8(image::from_base64(data.as_bytes())) {
+                    to.events.push(Event::Copy(text));
+                }
+            }
+            Some(72) => to.events.push(Event::Drop(words.into_owned())),
+            Some(104) if words.is_empty() => self.colors.table = self.own_colors.table.clone(),
+            Some(104) => {
+                for index in words.split(';').filter_map(|it| it.parse::<usize>().ok()).filter(|it| *it < 256) {
+                    self.colors.table[index] = self.own_colors.table[index];
+                }
+            }
+            Some(110) => self.colors.text = self.own_colors.text,
+            Some(111) => self.colors.back = self.own_colors.back,
+            Some(112) => self.colors.cursor = self.own_colors.cursor,
+            Some(117) => self.colors.selection = self.own_colors.selection,
+            Some(119) => self.colors.selected_text = self.own_colors.selected_text,
+            Some(133) => shell_mark(&words, to),
+            Some(777) => {
+                let parts: Vec<&str> = words.splitn(3, ';').collect();
+                if parts.len() == 3 && parts[0] == "notify" {
+                    to.events.push(Event::Notify(plain(parts[1], 256), plain(parts[2], 1024)));
+                }
+            }
+            Some(1337 | 50) => self.iterm(rest, &words, to),
+            Some(7501) if words == "?" => to.replies.extend_from_slice(b"\x1b]7501;?\x1b\\"),
+            Some(7501) if words.len() <= 4096 => {
+                let is_value = |it: &str| it.chars().all(|it| it.is_ascii_alphanumeric() || "_.,+/=-".contains(it));
+                let pair = |it: &str| it.split_once('=').filter(|(name, value)| !name.is_empty() && name.len() <= 16 && name.chars().all(|it| it.is_ascii_lowercase()) && is_value(value)).map(|(name, value)| (String::from(name), String::from(value)));
+                to.events.push(Event::Report(words.split(':').filter_map(pair).collect()));
+            }
+            Some(21337) => to.events.push(Event::Status(split_pairs(&words))),
+            _ => {}
+        }
+    }
+
+    /// iTerm2's own sequences.
+    fn iterm(&mut self, data: &[u8], words: &str, to: &mut Screen) {
+        let (name, value) = words.split_once('=').unwrap_or((words, ""));
+        let decoded = |text: &str| String::from_utf8_lossy(&image::from_base64(text.trim().as_bytes())).into_owned();
+        let send = |to: &mut Screen, event: Event| to.events.push(event);
+        match name {
+            "SetMark" => {
+                let line = to.cursor_line();
+                to.tag(line, 0, 0, Note::Mark(String::new()));
+                to.touch(line);
+            }
+            "StealFocus" => send(to, Event::Raise),
+            "ClearScrollback" => to.clear_scrollback(),
+            "CurrentDir" => send(to, Event::Folder(plain(value, 4096))),
+            "RemoteHost" => {
+                let (user, host) = value.split_once('@').unwrap_or(("", value));
+                send(to, Event::Host(plain(user, 128), plain(host, 256)));
+            }
+            "ShellIntegrationVersion" => {
+                let (version, shell) = value.split_once(';').unwrap_or((value, ""));
+                send(to, Event::Shell(version.trim().parse().unwrap_or(0), plain(shell.trim_start_matches("shell="), 32)));
+            }
+            "CommandLine" => {
+                let text = decoded(value);
+                if let Some(command) = to.command.and_then(|id| to.command_mut(id)) {
+                    command.text = text;
+                }
+            }
+            "SetUserVar" => {
+                if let Some((name, value)) = value.split_once('=') {
+                    send(to, Event::Variable(plain(name, 256), decoded(value)));
+                }
+            }
+            "ReportVariable" => send(to, Event::AskVariable(decoded(value))),
+            "RequestAttention" => send(to, Event::Attention(plain(value, 32))),
+            "HighlightCursorLine" => send(to, Event::Guide(matches!(value, "yes" | "true" | "1"))),
+            "SetProfile" => send(to, Event::Profile(plain(value, 256))),
+            "SetProfileProperty" => {
+                let read = |it: &str| it.split_once('=').and_then(|(name, value)| Some((plain(name, 128), Json::read(&decoded(value))?)));
+                send(to, Event::Property(value.split(';').filter_map(read).collect()));
+            }
+            "SetColors" => {
+                if let Some((name, value)) = value.split_once('=') {
+                    send(to, Event::Color(plain(name, 32), plain(value, 128)));
+                }
+            }
+            "SetBadgeFormat" => send(to, Event::Badge(decoded(value))),
+            "SetBackgroundImageFile" => send(to, Event::Background(decoded(value))),
+            "CursorShape" => {
+                to.modes.cursor_shape = match value {
+                    "1" => 5,
+                    "2" => 3,
+                    _ => 1,
+                }
+            }
+            "CopyToClipboard" => self.copying = Some(Vec::new()),
+            "EndCopy" => {
+                if let Some(text) = self.copying.take() {
+                    send(to, Event::Copy(String::from_utf8_lossy(&text).into_owned()));
+                }
+            }
+            "Copy" => {
+                if let Ok(text) = String::from_utf8(image::from_base64(value.trim_start_matches(':').as_bytes())) {
+                    send(to, Event::Copy(text));
+                }
+            }
+            "Notification" => {
+                let pairs = split_pairs(value);
+                let get = |name: &str| pairs.iter().find(|it| it.0 == name).map_or(String::new(), |it| plain(&decoded(&it.1), 1024));
+                let title = [get("title"), get("subtitle")].into_iter().filter(|it| !it.is_empty()).collect::<Vec<String>>().join(" – ");
+                send(to, Event::Notify(title, get("message")));
+            }
+            "AddAnnotation" | "AddHiddenAnnotation" => {
+                let parts: Vec<&str> = value.split('|').collect();
+                let number = |text: &str| text.trim().parse::<usize>().ok();
+                let (text, length, place) = match parts[..] {
+                    [text] => (text, None, None),
+                    [length, text] => (text, number(length), None),
+                    [text, length, x, y] => (text, number(length), number(x).zip(number(y))),
+                    _ => return,
+                };
+                let (column, line) = place.map_or((to.cursor.x, to.cursor_line()), |(x, y)| (x, to.span().1 - to.rows as u64 + y as u64));
+                let length = length.unwrap_or(to.columns.saturating_sub(column)).max(1);
+                to.tag(line, column.min(to.columns - 1), length, Note::Annotation { text: plain(text, 8192), is_open: name == "AddAnnotation" });
+            }
+            "Block" => {
+                let pairs = split_pairs(value);
+                let get = |name: &str| pairs.iter().find(|it| it.0 == name).map_or("", |it| it.1.as_str());
+                let (line, x) = (to.cursor_line(), to.cursor.x);
+                to.tag(line, x, 0, Note::Block { name: plain(get("id"), 128), is_start: get("attr") == "start" });
+            }
+            "UpdateBlock" => {
+                let pairs = split_pairs(value);
+                let get = |name: &str| pairs.iter().find(|it| it.0 == name).map_or("", |it| it.1.as_str());
+                to.fold_block(get("id"), get("action") == "fold");
+            }
+            "Button" => {
+                let pairs = split_pairs(value);
+                let get = |name: &str| pairs.iter().find(|it| it.0 == name).map_or("", |it| it.1.as_str());
+                let is_custom = get("type") == "custom";
+                if is_custom && get("code").is_empty() {
+                    to.turn_buttons_off();
+                    return;
+                }
+                let (line, x) = (to.cursor_line(), to.cursor.x);
+                let note = Note::Button { block: plain(get("block"), 128), code: get("code").parse().unwrap_or(0), icon: plain(get("icon"), 64), is_off: false };
+                to.tag(line, x, 2, note);
+                to.step(2, 0);
+            }
+            "ReportCellSize" => {
+                let scale = to.scale.max(0.1);
+                let answer = format!("\x1b]1337;ReportCellSize={:.2};{:.2};{:.1}\x1b\\", to.cell.1 as f64 / scale, to.cell.0 as f64 / scale, scale);
+                to.replies.extend_from_slice(answer.as_bytes());
+            }
+            "SetWindowFrame" => {
+                let numbers: Vec<f64> = value.split(';').filter_map(|it| it.trim().parse().ok()).collect();
+                if let (true, [x, y, width, height]) = (self.is_trusting, &numbers[..]) {
+                    send(to, Event::SetFrame([*x, *y, *width, *height]));
+                }
+            }
+            "ReportWindowFrame" => send(to, Event::AskFrame),
+            "ReportScreenFrames" if self.is_trusting => send(to, Event::AskScreens),
+            "RequestUpload" => send(to, Event::Upload),
+            "SetKeyLabel" => {
+                if let Some((key, label)) = value.split_once('=') {
+                    send(to, Event::KeyLabel(plain(key, 16), plain(label, 128)));
+                }
+            }
+            "PushKeyLabels" => send(to, Event::PushLabels(plain(value, 128))),
+            "PopKeyLabels" => send(to, Event::PopLabels(plain(value, 128))),
+            "UnicodeVersion" => send(to, Event::Unicode(plain(value, 64))),
+            "Custom" => {
+                let (secret, rest) = value.strip_prefix("id=").and_then(|it| it.split_once(':')).unwrap_or(("", ""));
+                send(to, Event::Custom(plain(secret, 256), String::from(rest)));
+            }
+            "OpenURL" => send(to, Event::Url(decoded(value.trim_start_matches(':')))),
+            "Disinter" => send(to, Event::Disinter),
+            "ClearCapturedOutput" => send(to, Event::ClearCaptured),
+            "Rpc" => send(to, Event::Rpc(decoded(value))),
+            // The letters are those of the public description of feature reporting.
+            "Capabilities" => to.replies.extend_from_slice(format!("\x1b]1337;Capabilities={}\x1b\\", FEATURES).as_bytes()),
+            "File" => {
+                if let Some(colon) = data.iter().position(|byte| *byte == b':') {
+                    let about = String::from_utf8_lossy(&data[5..colon.max(5)]).into_owned();
+                    show_file(&about, &data[colon + 1..], to);
+                }
+            }
+            "MultipartFile" => self.parts = Some((String::from(value), Vec::new())),
+            "FilePart" => {
+                if let Some((_, parts)) = &mut self.parts {
+                    if parts.len() + data.len() < LONGEST_IMAGE {
+                        parts.extend_from_slice(&data[9..]);
+                    }
+                }
+            }
+            "FileEnd" => {
+                if let Some((about, parts)) = self.parts.take() {
+                    show_file(&about, &parts, to);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dcs(&mut self, text: &[u8], to: &mut Screen) {
+        // DECRQSS asks for a setting.
+        if let Some(asked) = text.strip_prefix(b"$q") {
+            let [top, bottom, left, right] = to.region();
+            let answer = match asked {
+                b" q" => format!("{} q", to.modes.cursor_shape),
+                b"m" => format!("{}m", spell_pen(to)),
+                b"r" => format!("{};{}r", top, bottom),
+                b"s" => format!("{};{}s", left, right),
+                b"\"p" => format!("{};1\"p", 60 + to.level / 100),
+                b"\"q" => format!("{}\"q", (to.cursor.pen.flags & GUARDED != 0) as u8),
+                b"*x" => format!("{}*x", 1 + to.is_rectangular as u8),
+                b"t" => format!("{}t", to.rows),
+                _ => String::new(),
+            };
+            let answer = if answer.is_empty() { String::from("\x1bP0$r\x1b\\") } else { format!("\x1bP1$r{}\x1b\\", answer) };
+            to.replies.extend_from_slice(answer.as_bytes());
+        } else if let Some(asked) = text.strip_prefix(b"+q") {
+            // XTGETTCAP: names from terminfo, as hexadecimal digits.
+            for name in String::from_utf8_lossy(asked).split(';') {
+                let bytes: Vec<u8> = (0..name.len() / 2).filter_map(|it| u8::from_str_radix(name.get(it * 2..it * 2 + 2)?, 16).ok()).collect();
+                let value = match &bytes[..] {
+                    b"TN" | b"name" => Some(to.term.clone()),
+                    b"Co" | b"colors" => Some(String::from("256")),
+                    b"RGB" => Some(String::from("8/8/8")),
+                    _ => None,
+                };
+                let answer = match value {
+                    Some(value) => format!("\x1bP1+r{}={}\x1b\\", name, value.bytes().map(|it| format!("{:02X}", it)).collect::<String>()),
+                    None => format!("\x1bP0+r{}\x1b\\", plain(name, 64)),
+                };
+                to.replies.extend_from_slice(answer.as_bytes());
+            }
+        } else if let Some(at) = text.iter().take(40).position(|it| *it == b'q') {
+            // Sixels, if only numbers are before it.
+            if text[..at].iter().all(|it| it.is_ascii_digit() || *it == b';') {
+                let numbers: Vec<u32> = String::from_utf8_lossy(&text[..at]).split(';').map(|it| it.parse().unwrap_or(0)).collect();
+                to.sixel(&numbers, &text[at + 1..], self.colors.back);
+            }
+        } else if let Some(inner) = text.strip_prefix(b"tmux;") {
+            // For the terminal around a tmux, but there is none.
+            let plain: Vec<u8> = inner.iter().enumerate().filter(|(at, it)| !(**it == 0x1b && inner.get(at + 1) == Some(&0x1b))).map(|it| *it.1).collect();
+            self.read(&plain, to);
+        }
+    }
+}
+
+pub const VERSION: &str = "openTerm2 0.2";
+
+/// `name=value;name=value`, where `\;` and `\\` are the signs themselves.
+fn split_pairs(text: &str) -> Vec<(String, String)> {
+    let mut parts = vec![String::new()];
+    let mut letters = text.chars();
+    while let Some(letter) = letters.next() {
+        match letter {
+            '\\' => parts.last_mut().map(|it| it.extend(letters.next())).unwrap_or(()),
+            ';' => parts.push(String::new()),
+            letter => parts.last_mut().map(|it| it.push(letter)).unwrap_or(()),
+        }
+    }
+    parts.iter().filter_map(|it| it.split_once('=')).map(|(name, value)| (String::from(name.trim()), plain(value, 4096))).collect()
+}
+
+/// The pen as SGR has it, for a program that asks.
+fn spell_pen(to: &Screen) -> String {
+    let pen = to.cursor.pen;
+    let mut parts = vec![String::from("0")];
+    for (bit, number) in [(BOLD, "1"), (FAINT, "2"), (ITALIC, "3"), (UNDERLINE, "4"), (DOUBLE, "4:2"), (CURLY, "4:3"), (DOTTED, "4:4"), (BLINK, "5"), (INVERSE, "7"), (HIDDEN, "8"), (STRIKE, "9")] {
+        if pen.flags & bit != 0 {
+            parts.push(String::from(number));
+        }
+    }
+    parts.extend(spell_ground(pen.fg, 30));
+    parts.extend(spell_ground(pen.bg, 40));
+    parts.join(";")
+}
+
+/// A colour in SGR, for letters (30) or behind them (40).
+pub fn spell_ground(color: u32, base: u32) -> Option<String> {
+    let index = color & 255;
+    if color & RGB != 0 {
+        Some(format!("{}:2::{}:{}:{}", base + 8, color >> 16 & 255, color >> 8 & 255, index))
+    } else if color & INDEXED != 0 {
+        Some(if index < 8 { format!("{}", base + index) } else if index < 16 { format!("{}", base + 52 + index) } else { format!("{}:5:{}", base + 8, index) })
+    } else {
+        None
+    }
+}
+
+/// Shows a file that was sent with `File=`: an image, or text with colours. Without `inline`, it is a download.
+fn show_file(about: &str, data: &[u8], to: &mut Screen) {
+    let get = |name: &str| -> Option<&str> { about.split(';').find_map(|it| it.strip_prefix(name)?.strip_prefix('=')) };
+    let bytes = image::from_base64(data);
+    let name = get("name").map_or(String::new(), |it| String::from_utf8_lossy(&image::from_base64(it.as_bytes())).into_owned());
+    if get("inline") != Some("1") {
+        to.events.push(Event::Download(if name.is_empty() { String::from("Unnamed file") } else { name }, bytes));
+        return;
+    }
+    let Some(image::Frames { width, height, frames, loops }) = image::decode_any(&bytes).filter(|it| !it.frames.is_empty()) else {
+        match String::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => {
+                let kind = get("type").map(String::from).or(name.rsplit_once('.').map(|it| String::from(it.1))).unwrap_or(String::new());
+                to.events.push(Event::Document(kind, get("mode") == Some("wide"), text));
+            }
+            _ => to.put_ascii(b"[an image that openTerm2 can't read]"),
+        }
+        return;
+    };
+    let (cell_wide, cell_tall) = (to.cell.0.max(1) as f32, to.cell.1.max(1) as f32);
+    let room = (to.columns as f32 * cell_wide, to.rows as f32 * cell_tall);
+    // Sizes are cells, or pixels with `px`, or a share of the terminal with `%`.
+    let size = |text: Option<&str>, cell: f32, whole: f32| -> Option<f32> {
+        let text = text?;
+        let number = |it: &str| it.parse::<f32>().ok().filter(|it| *it > 0.0 && *it < 100000.0);
+        if let Some(it) = text.strip_suffix("px") {
+            number(it)
+        } else if let Some(it) = text.strip_suffix('%') {
+            Some(number(it)? / 100.0 * whole)
+        } else {
+            Some(number(text)? * cell)
+        }
+    };
+    let (own_wide, own_tall) = (width as f32, height as f32);
+    let keeps_shape = get("preserveAspectRatio") != Some("0");
+    let (mut wide, mut tall) = match (size(get("width"), cell_wide, room.0), size(get("height"), cell_tall, room.1)) {
+        (Some(wide), Some(tall)) if keeps_shape => {
+            let share = (wide / own_wide).min(tall / own_tall);
+            (own_wide * share, own_tall * share)
+        }
+        (Some(wide), Some(tall)) => (wide, tall),
+        (Some(wide), None) => (wide, own_tall * wide / own_wide),
+        (None, Some(tall)) => (own_wide * tall / own_tall, tall),
+        (None, None) => (own_wide, own_tall),
+    };
+    if wide > room.0 {
+        tall *= room.0 / wide;
+        wide = room.0;
+    }
+    let columns = ((wide / cell_wide).ceil() as usize).max(1);
+    let rows = ((tall / cell_tall).ceil() as usize).max(1).min(1000);
+    let (wide, tall) = ((wide.round() as usize).max(1), (tall.round() as usize).max(1).min(rows * to.cell.1));
+    let frames: Vec<(u32, std::rc::Rc<Vec<u32>>)> = frames.into_iter().map(|(time, pixels)| (time, std::rc::Rc::new(image::scale(&pixels, width, height, wide, tall)))).collect();
+    let pixels = frames[0].1.clone();
+    to.put_image(Image { width: wide, height: tall, pixels, columns, rows, frames: if frames.len() > 1 { frames } else { Vec::new() }, loops, ..Image::default() });
+}
+
+/// FinalTerm's marks: A before a prompt, B after it, C before a command's output, and D when it ends. `k=` says which
+/// kind of prompt it is, and only the first one of a command starts it.
+fn shell_mark(words: &str, to: &mut Screen) {
+    let get = |name: &str| -> Option<&str> { words.split(';').find_map(|it| it.strip_prefix(name)) };
+    let is_first = matches!(get("k="), None | Some("i"));
+    match words.as_bytes().first() {
+        Some(b'A' | b'N' | b'P') if is_first => {
+            to.typed_from = None;
+            to.prompt();
+        }
+        Some(b'A' | b'N' | b'P') => to.is_right_prompt = get("k=") == Some("r"),
+        Some(b'B') if to.is_right_prompt => to.is_right_prompt = false,
+        Some(b'B') => {
+            if to.typed_from.is_none() {
+                to.typed_from = Some((to.cursor_line(), to.cursor.x));
+            }
+        }
+        Some(b'C') => {
+            to.start_command();
+            to.mark(OUTPUT);
+            to.events.push(Event::Started);
+        }
+        Some(b'D') => {
+            let status = words.split(';').nth(1).and_then(|it| it.parse::<i32>().ok()).unwrap_or(0);
+            to.finish(status);
+        }
+        _ => {}
+    }
+}
+
+/// Without control letters, and not too long.
+pub fn plain(text: &str, longest: usize) -> String {
+    text.chars().filter(|letter| !letter.is_control()).take(longest).collect()
+}
+
+/// "file://host/path" is the host and "/path". The host is empty if it is this computer.
+pub fn place_of(address: &str) -> Option<(String, String)> {
+    let rest = address.strip_prefix("file://").or(address.strip_prefix("kitty-shell-cwd://"))?;
+    let start = rest.find('/')?;
+    let host = &rest[..start];
+    let own = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or(String::new());
+    let host = if host == "localhost" || host == own.trim() { "" } else { host };
+    let mut bytes = Vec::new();
+    let path = rest[start..].as_bytes();
+    let mut at = 0;
+    while at < path.len() {
+        let code = path.get(at + 1..at + 3).and_then(|it| u8::from_str_radix(std::str::from_utf8(it).ok()?, 16).ok());
+        match code {
+            Some(byte) if path[at] == b'%' && address.starts_with("file") => {
+                bytes.push(byte);
+                at += 3;
+            }
+            _ => {
+                bytes.push(path[at]);
+                at += 1;
+            }
+        }
+    }
+    Some((String::from(host), String::from_utf8(bytes).ok()?))
+}
+
+/// "#rgb", "#rrggbb" and "rgb:rr/gg/bb", with one to four digits in each part.
+pub fn parse_color(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let part = |digits: &str| -> Option<u32> {
+        let value = u32::from_str_radix(digits, 16).ok()?;
+        let largest = (1u32 << (4 * digits.len())) - 1;
+        Some((value * 255 + largest / 2) / largest)
+    };
+    if let Some(rest) = text.strip_prefix("rgb:") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 3 || parts.iter().any(|it| it.is_empty() || it.len() > 4 || !it.is_ascii()) {
+            return None;
+        }
+        return Some(0xff000000 | part(parts[0])? << 16 | part(parts[1])? << 8 | part(parts[2])?);
+    }
+    let text = text.strip_prefix("rgba:").map_or(text, |_| "");
+    let rest = text.strip_prefix('#')?;
+    let size = rest.len() / 3;
+    if !rest.is_ascii() || rest.len() % 3 != 0 || size == 0 || size > 4 {
+        return None;
+    }
+    Some(0xff000000 | part(&rest[..size])? << 16 | part(&rest[size..2 * size])? << 8 | part(&rest[2 * size..])?)
+}
+
+pub fn spell_color(color: u32) -> String {
+    let (r, g, b) = ((color >> 16) & 255, (color >> 8) & 255, color & 255);
+    format!("rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}", r, r, g, g, b, b)
+}

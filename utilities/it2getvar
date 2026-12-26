@@ -1,0 +1,28 @@
+#!/bin/sh
+# Prints a variable of this session.
+# Usage: it2getvar NAME       such as session.name, path or user.gitBranch
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+# Asks the terminal, and prints the answer, or nothing after 2 seconds: ask SEQUENCE
+ask() {
+  (exec 3<>/dev/tty) 2>/dev/null || return 1
+  exec 3<>/dev/tty
+  old=$(stty -g <&3); trap 'stty "$old" <&3' EXIT; trap "exit 1" INT TERM HUP
+  stty -echo -icanon min 0 time 20 <&3
+  osc "$1" >&3
+  answer=; end=$(printf "\007") other=$(printf "\033\\\\")
+  while more=$(dd bs=4096 count=1 <&3 2>/dev/null) && [ -n "$more" ]; do
+    answer=$answer$more
+    case $answer in *"$end"*|*"$other"*) break ;; esac
+  done
+  stty "$old" <&3; trap - EXIT
+  answer=${answer%%"$end"*}; printf %s "${answer%%"$other"*}"
+}
+case ${1--h} in -h|--help) usage $(($# == 0 ? 2 : 0)) ;; esac
+text=$(ask "1337;ReportVariable=$(printf %s "$1" | base64 | tr -d "\n")") || { echo "it2getvar: there is no terminal here" >&2; exit 1; }
+case $text in
+  *ReportVariable=*) printf %s "${text##*ReportVariable=}" | base64 -d; echo ;;
+  *) echo "it2getvar: the terminal doesn't answer" >&2; exit 1 ;;
+esac

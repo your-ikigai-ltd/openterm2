@@ -1,0 +1,19 @@
+#!/bin/sh
+# Puts text on the clipboard of the computer with the terminal, also over SSH.
+# Settings > General > Selection has to let applications use the clipboard.
+# Usage: it2copy [FILE]
+#        cat FILE | it2copy
+usage() { sed -n "/^# Usage/,/^[^#]/s/^# \{0,1\}//p" "$0"; exit "$1"; }
+# Inside tmux a sequence needs an envelope to get out, but not with tmux -CC. It needs "set -g allow-passthrough on" there.
+wrap=; case ${TMUX:+tmux}${TERM-} in tmux*|screen*) [ "$(tmux display-message -p "#{client_control_mode}" 2>/dev/null)" = 1 ] || wrap=1 ;; esac
+osc() { if [ -n "$wrap" ]; then printf "\033Ptmux;\033\033]%s\007\033\\\\" "$1"; else printf "\033]%s\007" "$1"; fi; }
+case ${1-} in -h|--help) usage 0 ;; esac
+[ $# -le 1 ] || usage 2 >&2
+if [ $# -eq 1 ]; then
+  [ -r "$1" ] && [ ! -d "$1" ] || { echo "it2copy: can't read $1" >&2; exit 1; }
+  exec < "$1"
+elif [ -t 0 ]; then usage 2 >&2
+fi
+text=$(base64 | tr -d "\n")
+[ ${#text} -lt 1000000 ] || { echo "it2copy: that is too much for the clipboard, and it2dl can send it as a file" >&2; exit 1; }
+osc "1337;Copy=:$text"

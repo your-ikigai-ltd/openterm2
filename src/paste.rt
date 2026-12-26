@@ -1,0 +1,272 @@
+//! Pasting: questions before it, changes to the text, and long texts bit by bit.
+
+use crate::app::{App, Request};
+use crate::boards::Kind;
+use crate::regex::Regex;
+use crate::session::Session;
+
+/// What to do with the text that comes from the clipboard.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Plan {
+    pub is_slow: bool,
+    /// Quotes what a shell would take for something else.
+    pub escapes: bool,
+    /// Pastes a file's content in base 64.
+    pub encodes: bool,
+    /// For the window where the text can be changed first.
+    pub opens_board: bool,
+    /// Without questions, and without the marks around pasted text.
+    pub is_plain: bool,
+    pub is_asked: bool,
+    /// The clipboard's text is an answer for a program (OSC 52).
+    pub answers: Option<u64>,
+    /// 0 keeps tabs, and otherwise this many spaces.
+    pub tab: usize,
+    pub chunk: usize,
+    pub delay: f64,
+}
+
+/// What a shell would take for something else gets a backslash.
+pub fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for letter in text.chars() {
+        if !letter.is_alphanumeric() && !"-_./~+:@%,=^\n\r".contains(letter) && letter.is_ascii() {
+            out.push('\\');
+        }
+        out.push(letter);
+    }
+    out
+}
+
+/// For a file's name that was dropped or chosen.
+pub fn quote(name: &str, is_quoted: bool) -> String {
+    if is_quoted {
+        return format!("\"{}\"", name.replace(['\\', '"', '$', '`'], ""));
+    }
+    escape(name)
+}
+
+/// Quotes one word for `sh`, whatever is in it.
+pub fn shell_word(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The changes that Advanced Paste offers: their names and labels.
+pub const CHANGES: [(&str, &str); 9] = [
+    ("escape", "Escape special characters"),
+    ("plain_quotes", "Convert “smart” punctuation to plain"),
+    ("strip_ends", "Remove newlines"),
+    ("strip_controls", "Remove control codes"),
+    ("tabs", "Convert tabs to spaces"),
+    ("base64", "Base-64 encode"),
+    ("trim", "Trim spaces at the ends of lines"),
+    ("join", "Join wrapped lines"),
+    ("bracket", "Bracketed paste mode"),
+];
+
+/// Changes a text by these names.
+pub fn change(text: &str, names: &[String], tab: usize, regex: &str, with: &str) -> String {
+    let has = |name: &str| names.iter().any(|it| it == name);
+    let mut text = String::from(text);
+    if !regex.is_empty() {
+        if let Ok(regex) = Regex::new(regex, false) {
+            text = regex.replace(&text, with);
+        }
+    }
+    if has("trim") {
+        text = text.lines().map(|it| it.trim_end()).collect::<Vec<&str>>().join("\n");
+    }
+    if has("join") {
+        text = text.split("\n\n").map(|it| it.lines().map(|it| it.trim()).collect::<Vec<&str>>().join(" ")).collect::<Vec<String>>().join("\n\n");
+    }
+    if has("plain_quotes") {
+        for (from, to) in [("“", "\""), ("”", "\""), ("„", "\""), ("‘", "'"), ("’", "'"), ("–", "-"), ("—", "--"), ("…", "..."), ("\u{a0}", " ")] {
+            text = text.replace(from, to);
+        }
+    }
+    if has("strip_controls") {
+        text = text.chars().filter(|it| !it.is_control() || matches!(it, '\n' | '\t' | '\r')).collect();
+    }
+    if has("strip_ends") {
+        text = text.replace(['\n', '\r'], "");
+    }
+    if has("tabs") {
+        text = text.replace('\t', &" ".repeat(tab));
+    }
+    if has("escape") {
+        text = escape(&text);
+    }
+    if has("base64") {
+        text = crate::image::to_base64(text.as_bytes());
+    }
+    text
+}
+
+impl App {
+    /// The clipboard's text has come, for a window that asked for it.
+    pub fn paste(&mut self, id: u64, text: &str) {
+        if self.panel.as_ref().map_or(false, |it| it.id == id) {
+            self.text(id, text.lines().next().unwrap_or(""));
+            return;
+        }
+        if self.typed_in(id).is_some() {
+            return self.text(id, text);
+        }
+        let Some(index) = self.window(id) else {
+            return;
+        };
+        let plan = self.paste_plan.take().unwrap_or_default();
+        if let Some(asker) = plan.answers {
+            let answer = format!("\x1b]52;c;{}\x1b\\", crate::image::to_base64(text.as_bytes()));
+            return self.answer_program(asker, &answer);
+        }
+        if self.windows[index].is_finding {
+            self.key(id, 0, 0, text.lines().next().unwrap_or(""));
+            return;
+        }
+        let Some(session) = self.active_id(index) else {
+            return;
+        };
+        if plan.opens_board {
+            self.open_board(Kind::Paste, session);
+            self.set_in_board("paste", session, "text", text);
+            return;
+        }
+        self.paste_text(session, text, &plan);
+    }
+
+    /// Pastes into a session, after asking if the text could do more than was meant.
+    pub fn paste_text(&mut self, id: u64, text: &str, plan: &Plan) {
+        if text.is_empty() {
+            return;
+        }
+        self.remember_copy(text);
+        let mut text = String::from(text);
+        if plan.encodes {
+            let path = text.trim().trim_start_matches("file://");
+            match std::fs::read(crate::vars::url_decode(path)) {
+                Ok(bytes) => text = crate::image::to_base64(&bytes),
+                Err(_) => return self.say(id, "There is no file on the clipboard."),
+            }
+        }
+        if plan.escapes {
+            text = escape(&text);
+        }
+        if plan.tab > 0 {
+            text = text.replace('\t', &" ".repeat(plan.tab));
+        }
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let (is_at_prompt, knows) = (session.is_at_prompt(), session.has_integration);
+        let is_bracketed = session.screen.modes.bracketed && session.profile.has_brackets;
+        // Without panels there is nobody to ask, and then the text goes in as it always did.
+        if !plan.is_plain && !plan.is_asked && self.has_boards {
+            let count = text.trim_end_matches(['\n', '\r']).lines().count();
+            // A shell that knows about pasted text doesn't run it by itself.
+            let is_risky = count > 1 && !is_bracketed && !session.screen.is_other;
+            let is_wanted = self.config.is_on("warn_lines") && (!self.config.is_on("warn_lines_at_prompt") || is_at_prompt || !knows);
+            let has_end = count == 1 && text.ends_with(['\n', '\r']) && is_at_prompt && !is_bracketed && self.config.is_on("warn_newline");
+            let has_tabs = text.contains('\t') && self.config.is_on("warn_tabs") && !session.screen.is_other && !is_bracketed;
+            if is_risky && is_wanted || has_end || has_tabs {
+                let question = if has_tabs && !is_risky && !has_end {
+                    format!("The text has {} tabs, and a shell would complete names with them.", text.matches('\t').count())
+                } else if has_end {
+                    String::from("The text ends with a newline, so the shell will run it.")
+                } else {
+                    format!("OK to paste {} lines?", count)
+                };
+                self.open_board(Kind::PasteQuestion(question, text, has_tabs), id);
+                return;
+            }
+        }
+        let speed = self.config.values.number("paste_speed", 1.0, 1e6) as usize;
+        let slow = (self.config.values.number("paste_speed_slow", 1.0, 1e6) as usize, self.config.values.number("paste_delay_slow", 0.0, 1e5) / 1000.0);
+        let (chunk, delay) = if plan.chunk > 0 { (plan.chunk, plan.delay) } else if plan.is_slow { slow } else { (speed, 0.0) };
+        let targets = self.targets(id);
+        for id in targets {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                give(session, &text, plan.is_plain, chunk, delay);
+            }
+        }
+        if let Some(index) = self.window_of(id) {
+            self.redraw(index);
+        }
+    }
+
+    /// Everybody who gets what is typed in a session.
+    pub fn targets(&self, id: u64) -> Vec<u64> {
+        use crate::app::{Broadcast, panes_of};
+        let Some(window) = self.window_of(id).map(|index| &self.windows[index]) else {
+            return vec![id];
+        };
+        let all: Vec<u64> = match &window.broadcast {
+            Broadcast::Off => Vec::new(),
+            Broadcast::Tab(tab) => window.tabs.iter().filter(|it| it.id == *tab).flat_map(panes_of).collect(),
+            Broadcast::Window => window.tabs.iter().flat_map(panes_of).collect(),
+            Broadcast::Some(some) => some.iter().copied().collect(),
+        };
+        if all.contains(&id) { all } else { vec![id] }
+    }
+
+    /// Remembers what was copied or pasted.
+    pub fn remember_copy(&mut self, text: &str) {
+        if text.trim().is_empty() || text.len() > 1 << 20 {
+            return;
+        }
+        self.pastes.retain(|it| it != text);
+        self.pastes.insert(0, String::from(text));
+        self.pastes.truncate(20);
+        self.is_fresh = false;
+    }
+
+    /// A program asked for the clipboard, and may have it.
+    pub fn give_copied(&mut self, id: u64) {
+        if let Some(index) = self.window_of(id) {
+            self.paste_plan = Some(Plan { answers: Some(id), ..Plan::default() });
+            self.requests.push(Request::Paste(self.windows[index].id, 0));
+        }
+    }
+
+    /// Sends the next part of long pastes. Returns when the next one is due.
+    pub fn paste_more(&mut self, now: f64) {
+        for session in self.sessions.values_mut() {
+            while session.paste_next <= now {
+                let Some(part) = session.pasting.pop_front() else {
+                    break;
+                };
+                session.send(&part);
+                session.paste_next = now + session.paste_delay;
+                if session.paste_delay > 0.0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Sends text to a program as if it was pasted.
+fn give(session: &mut Session, text: &str, is_plain: bool, chunk: usize, delay: f64) {
+    session.view = None;
+    session.selection = None;
+    // Lines end as if Return was pressed. Escapes could end the paste early and then type commands, so they go.
+    let is_bracketed = session.screen.modes.bracketed && session.profile.has_brackets && !is_plain;
+    let end = if session.profile.values.is_on("send_newline") { "\n" } else { "\r" };
+    let clean: String = text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|it| !it.is_control() || matches!(it, '\n' | '\t') || is_plain).collect::<String>().replace('\n', end);
+    let mut data: Vec<u8> = Vec::new();
+    if is_bracketed {
+        data.extend_from_slice(b"\x1b[200~");
+    }
+    data.extend_from_slice(clean.as_bytes());
+    if is_bracketed {
+        data.extend_from_slice(b"\x1b[201~");
+    }
+    if delay <= 0.0 && session.pasting.is_empty() {
+        session.send(&data);
+        return;
+    }
+    for part in data.chunks(chunk.max(1)) {
+        session.pasting.push_back(part.to_vec());
+    }
+    session.paste_delay = delay;
+}

@@ -1,0 +1,13 @@
+# openTerm2 starts tcsh with this folder as HOME. This puts your own back, so tcsh reads all of your files as usual.
+if ($?OPENTERM2_HOME) then
+  set _ot_folder = "$HOME:h"
+  setenv HOME "$OPENTERM2_HOME"
+  unsetenv OPENTERM2_HOME
+  if (-r "$HOME/.tcshrc") then
+    source "$HOME/.tcshrc"
+  else if (-r "$HOME/.cshrc") then
+    source "$HOME/.cshrc"
+  endif
+  source "$_ot_folder/integration.tcsh"
+  unset _ot_folder
+endif

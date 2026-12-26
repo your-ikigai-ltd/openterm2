@@ -1,0 +1,366 @@
+//! The toolbelt: tools beside the terminals of a window.
+
+use crate::actions::Action;
+use crate::app::{App, panes_of, short_folder};
+use crate::boards::{Board, Kind};
+use crate::config::{self, Config};
+use crate::paste::{self, Plan};
+use crate::procs;
+use crate::screen::Note;
+use crate::ui::{Page, Row};
+
+/// The tools: their names in the settings, their actions, and their titles.
+pub const TOOLS: [(&str, Action, &str); 12] = [
+    ("actions", Action::ToolActions, "Actions"),
+    ("captured", Action::ToolCaptured, "Captured Output"),
+    ("codecierge", Action::ToolCodecierge, "Codecierge"),
+    ("command_history", Action::ToolCommands, "Command History"),
+    ("jobs", Action::ToolJobs, "Jobs"),
+    ("marks", Action::ToolMarks, "Named Marks"),
+    ("notes", Action::ToolNotes, "Notes"),
+    ("pastes", Action::ToolPastes, "Paste History"),
+    ("profiles", Action::ToolProfiles, "Profiles"),
+    ("folders", Action::ToolFolders, "Recent Directories"),
+    ("status", Action::ToolStatus, "Session Status"),
+    ("snippets", Action::ToolSnippets, "Snippets"),
+];
+
+pub fn is_shown(config: &Config, action: Action) -> bool {
+    let shown = config.values.words("tools");
+    TOOLS.iter().any(|it| it.1 == action && shown.iter().any(|name| name == it.0))
+}
+
+fn notes_path() -> String {
+    format!("{}/notes.txt", config::state_folder())
+}
+
+impl App {
+    pub fn toggle_toolbelt(&mut self, index: usize) {
+        if let Some(id) = self.windows[index].toolbelt {
+            return self.close_board(id);
+        }
+        let window = self.windows[index].id;
+        let id = self.next_id();
+        let mut board = Board { id, kind: Kind::Toolbelt, session: 0, window, fields: Default::default(), told: String::new(), place: None };
+        board.put("notes", &std::fs::read_to_string(notes_path()).unwrap_or(String::new()));
+        self.boards.all.push(board);
+        self.windows[index].toolbelt = Some(id);
+        self.is_fresh = false;
+        self.menus_changed();
+    }
+
+    pub fn toggle_tool(&mut self, index: usize, action: Action) {
+        let mut shown = self.config.values.words("tools");
+        let Some(name) = TOOLS.iter().find(|it| it.1 == action).map(|it| it.0) else {
+            return;
+        };
+        let was_there = shown.iter().any(|it| it == name);
+        shown.retain(|it| it != name);
+        if !was_there {
+            shown.push(String::from(name));
+        }
+        // In the order of the menu.
+        let ordered: Vec<&str> = TOOLS.iter().map(|it| it.0).filter(|it| shown.iter().any(|own| own == it)).collect();
+        self.set("tools", &if ordered.is_empty() { String::from("none") } else { ordered.join(", ") });
+        if !was_there && self.windows[index].toolbelt.is_none() {
+            self.toggle_toolbelt(index);
+        }
+        self.menus_changed();
+    }
+
+    pub fn keep_toolbelt_width(&mut self, index: usize) {
+        let width = self.windows[index].toolbelt.and_then(|id| self.board(id)).and_then(|it| it.place).map(|it| it.2);
+        if let Some(width) = width {
+            self.set("toolbelt_width", &format!("{:.0}", width));
+        }
+    }
+
+    pub fn describe_tools(&mut self, board: &mut Board, page: &mut Page) {
+        let Some(index) = self.window(board.window) else {
+            return;
+        };
+        let Some(id) = self.active_id(index) else {
+            return;
+        };
+        board.session = id;
+        let shown = self.config.values.words("tools");
+        let host = self.host_key(id);
+        for (_, title, address) in self.script_tools.iter() {
+            page.add("web", "open_page", address, true, title, "", "");
+        }
+        for (name, _, title) in TOOLS.iter().filter(|it| shown.iter().any(|name| name == it.0)) {
+            page.add("section", name, "", true, title, "", "");
+            let chosen = String::from(board.get(name));
+            let Some(session) = self.sessions.get(&id) else {
+                return;
+            };
+            match *name {
+                "actions" => {
+                    let rows: Vec<Row> = self.config.custom_actions().iter().map(|(title, deed)| Row::new(title, title).below(&deed.label())).collect();
+                    page.rows(name, &chosen, "", "", &rows);
+                }
+                "snippets" => {
+                    let tags = session.profile.values.words("snippet_tags");
+                    let is_wanted = |json: &crate::json::Json| tags.is_empty() || json.text("tags").split(',').any(|it| tags.iter().any(|tag| tag == it.trim()));
+                    let rows: Vec<Row> = self.config.snippets().iter().filter(|it| is_wanted(&it.1)).map(|(title, json)| Row::new(title, title).below(json.text("text").lines().next().unwrap_or(""))).collect();
+                    page.rows(name, &chosen, "", "advanced=Open in Advanced Paste|compose=Open in Composer", &rows);
+                }
+                "captured" => {
+                    let command = board.get("command_history").strip_prefix('#').and_then(|it| it.parse::<u32>().ok());
+                    let range = command.and_then(|it| session.command_lines(it));
+                    let mut rows = Vec::new();
+                    for (tag, note) in session.screen.notes.iter() {
+                        let Note::Captured { is_done, .. } = note else {
+                            continue;
+                        };
+                        let Some((line, _)) = session.screen.find_tag(*tag) else {
+                            continue;
+                        };
+                        if range.map_or(true, |(from, to)| line >= from && line < to) {
+                            rows.push(Row::new(&tag.to_string(), session.text_between(line, line + 1).trim()).mark("mono=1").mark_if(*is_done, "check=1"));
+                        }
+                    }
+                    page.rows(name, &chosen, "", "check=Toggle Checkmark", &rows);
+                    page.bar();
+                    page.button("clear_captured", "Clear", "");
+                    page.end_bar();
+                }
+                "codecierge" => {
+                    page.note("Say what you want to get done, and AI helps you step by step while it sees what happens here.");
+                    page.add("text", "goal", board.get("goal"), true, "", "Goal", "");
+                    page.bar();
+                    page.button("codecierge", "Start", "");
+                    page.end_bar();
+                }
+                "command_history" => {
+                    page.search("command_query", board.get("command_query"), "Search");
+                    let query = String::from(board.get("command_query"));
+                    let own: Vec<(u32, String, Option<i32>)> = session.commands().iter().rev().filter_map(|it| Some((it.1, session.command(it.1)?.text.clone(), session.command(it.1)?.status))).filter(|it| !it.1.is_empty()).collect();
+                    let is_wanted = |text: &str| query.is_empty() || crate::ui::score(text, &query).is_some();
+                    let mut rows: Vec<Row> = Vec::new();
+                    for (command, text, status) in own.iter().filter(|it| is_wanted(&it.1)) {
+                        rows.push(Row::new(&format!("#{}", command), text).mark("mono=1").mark("bold=1").mark_if(status.map_or(false, |it| it != 0), "dot=#ff453a"));
+                    }
+                    for it in self.history.commands_of(&host).iter().filter(|it| is_wanted(&it.text) && !own.iter().any(|own| own.1 == it.text)).take(200) {
+                        rows.push(Row::new(&it.text, &it.text).mark("mono=1"));
+                    }
+                    page.rows(name, &chosen, "", "copy=Copy|folder=Go to Its Directory|info=Command Info", &rows);
+                }
+                "folders" => {
+                    let rows: Vec<Row> = self.history.folders_of(&host).iter().filter(|it| it.folder != "*").map(|it| Row::new(&it.text, &short_folder(&it.text))).collect();
+                    let stars: Vec<Row> = self.history.folders_of(&host).iter().filter(|it| it.folder == "*").map(|it| Row::new(&it.text, &short_folder(&it.text)).mark("right=★")).collect();
+                    page.rows(name, &chosen, "", "star=Toggle Star|cd=Go There", &rows.into_iter().chain(stars).collect::<Vec<Row>>());
+                }
+                "jobs" => {
+                    let root = session.pty.as_ref().map_or(0, |it| it.process);
+                    let mut rows = Vec::new();
+                    for (depth, process) in procs::tree(root).into_iter().take(200) {
+                        rows.push(Row::new(&process.pid.to_string(), &process.name).mark(&format!("depth={}", depth.min(12))).mark(&format!("right={}", process.pid)));
+                    }
+                    let signals: Vec<String> = procs::SIGNALS.iter().map(|it| format!("{}={}", it.1, it.0)).collect();
+                    page.rows(name, &chosen, "", &signals.join("|"), &rows);
+                    page.bar();
+                    page.button_if(!chosen.is_empty(), "kill:15", "Terminate", "Sends SIGTERM");
+                    page.button_if(!chosen.is_empty(), "kill:9", "Kill", "Sends SIGKILL");
+                    page.end_bar();
+                }
+                "marks" => {
+                    let rows: Vec<Row> = session.named_marks().iter().map(|(id, name)| Row::new(&id.to_string(), name)).collect();
+                    page.rows(name, &chosen, "", "delete=Delete", &rows);
+                    page.bar();
+                    page.button("add_mark", "Add…", "");
+                    page.end_bar();
+                }
+                "notes" => page.area("notes", board.get("notes"), "", "Notes for all sessions. They are saved as you type"),
+                "pastes" => {
+                    let one = |(at, it): (usize, &String)| Row::new(&at.to_string(), it.trim().lines().next().unwrap_or("").chars().take(120).collect::<String>().as_str()).mark("mono=1");
+                    page.rows(name, &chosen, "", "copy=Copy", &self.pastes.iter().enumerate().map(one).collect::<Vec<Row>>());
+                }
+                "profiles" => {
+                    page.search("profile_query", board.get("profile_query"), "Search");
+                    let query = String::from(board.get("profile_query"));
+                    let rows: Vec<Row> = self.config.profiles.iter().filter(|it| crate::events::profile_matches(it, &query)).map(|it| Row::new(&it.name, &it.name).below(it.values.get("tags"))).collect();
+                    page.rows(name, &chosen, "", "new_window=New Window|new_tab=New Tab|split_beside=Split Vertically|split_below=Split Horizontally|new_floating=New Floating Pane|set_profile=Use for This Session", &rows);
+                }
+                _ => {
+                    let ranks = self.config.values.words("status_order");
+                    let mut all: Vec<(bool, usize, u64)> = Vec::new();
+                    for id in self.windows[index].tabs.iter().flat_map(panes_of) {
+                        let Some(it) = self.sessions.get(&id) else {
+                            continue;
+                        };
+                        // A workgroup may show as one, by its most urgent session.
+                        let text = it.status_text().to_lowercase();
+                        let rank = ranks.iter().position(|it| text.contains(&it.to_lowercase())).unwrap_or(ranks.len());
+                        all.push((it.is_snoozed, if text.is_empty() { ranks.len() + 1 } else { rank }, id));
+                    }
+                    all.sort();
+                    if self.config.is_on("status_merge") {
+                        let mut seen: Vec<u64> = Vec::new();
+                        all.retain(|it| {
+                            let owner = self.clippings_owner(it.2);
+                            let is_new = !seen.contains(&owner);
+                            seen.push(owner);
+                            is_new
+                        });
+                    }
+                    let mut rows = Vec::new();
+                    let mut has_line = false;
+                    for (is_snoozed, _, id) in all {
+                        let Some(it) = self.sessions.get(&id) else {
+                            continue;
+                        };
+                        if is_snoozed && !has_line {
+                            has_line = true;
+                            rows.push(Row::new("", "Snoozed").mark("head=1"));
+                        }
+                        let status = it.shown_status().unwrap_or_default();
+                        let below = [status.text.as_str(), status.detail.as_str()].iter().filter(|it| !it.is_empty()).copied().collect::<Vec<&str>>().join(" – ");
+                        rows.push(Row::new(&id.to_string(), &it.shown_title).below(&below).mark_if(status.dot != 0, &format!("dot=#{:06x}", status.dot & 0xffffff)).mark_if(is_snoozed, "dim=1"));
+                        if it.tasks.len() > 1 {
+                            for task in it.tasks.iter().take(4) {
+                                let label = if !task.title.is_empty() { &task.title } else if !task.id.is_empty() { &task.id } else { &task.app };
+                                rows.push(Row::new(&id.to_string(), label).below(&task.message).mark("depth=1").mark(&format!("right={}", task.state)));
+                            }
+                            if it.tasks.len() > 4 {
+                                rows.push(Row::new(&id.to_string(), &format!("{} more", it.tasks.len() - 4)).mark("depth=1").mark("dim=1"));
+                            }
+                        }
+                    }
+                    page.rows(name, &chosen, "", "snooze=Snooze", &rows);
+                    page.bar();
+                    page.tool("watch", "preferences-system-notifications-symbolic", if self.windows[index].watches_status { "yes" } else { "no" }, true, "Tell me about the next change");
+                    page.tool("snooze", "weather-clear-night-symbolic", "", !chosen.is_empty(), "Snooze until the status changes");
+                    page.fill();
+                    page.end_bar();
+                }
+            }
+        }
+        if !TOOLS.iter().any(|it| shown.iter().any(|name| name == it.0)) {
+            page.note("View > Toolbelt has the tools that can be here.");
+        }
+    }
+
+    /// Something in the toolbelt was used.
+    pub fn tool_set(&mut self, at: usize, name: &str, value: &str) {
+        let (board, window) = (self.boards.all[at].id, self.boards.all[at].window);
+        let Some(index) = self.window(window) else {
+            return;
+        };
+        let Some(id) = self.active_id(index) else {
+            return;
+        };
+        let host = self.host_key(id);
+        let (plain, option) = name.split_once(':').unwrap_or((name, ""));
+        let is_enter = name.ends_with('!');
+        match (plain.trim_end_matches('!'), option, is_enter) {
+            ("notes", _, _) => drop(config::write_private(&notes_path(), value)),
+            ("actions", _, true) => self.run(id, &crate::actions::Deed::new("run_action", value)),
+            ("snippets", "advanced", _) => {
+                let text = self.config.snippets().iter().find(|it| it.0 == value).map_or(String::new(), |it| it.1.text("text"));
+                self.open_board(Kind::Paste, id);
+                self.set_in_board("paste", id, "text", &text);
+            }
+            ("snippets", "compose", _) => {
+                let text = self.config.snippets().iter().find(|it| it.0 == value).map_or(String::new(), |it| it.1.text("text"));
+                self.run(id, &crate::actions::Deed::new("compose", &text));
+            }
+            ("snippets", _, true) => self.run(id, &crate::actions::Deed::new("snippet", value)),
+            ("captured", option, _) => {
+                let tag = value.parse::<u32>().unwrap_or(0);
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return;
+                };
+                if option == "check" {
+                    if let Some(Note::Captured { is_done, .. }) = session.screen.notes.get_mut(&tag) {
+                        *is_done = !*is_done;
+                    }
+                    return;
+                }
+                if let Some((line, _)) = session.screen.find_tag(tag) {
+                    session.reveal(line);
+                    session.selection = Some(crate::session::Selection::new(crate::session::Grain::Lines, (line, 0), (line, 0)));
+                }
+                if is_enter {
+                    let run = match session.screen.notes.get(&tag) {
+                        Some(Note::Captured { trigger, groups, .. }) => session.triggers.get(*trigger as usize).map(|it| crate::trigger::fill(&it.trigger.with, groups)),
+                        _ => None,
+                    };
+                    if let Some(command) = run.filter(|it| !it.is_empty()) {
+                        self.start_coprocess(id, &command, false);
+                    }
+                }
+                self.redraw(index);
+            }
+            ("clear_captured", _, _) => self.event(id, crate::screen::Event::ClearCaptured),
+            ("codecierge", _, _) | ("goal", _, true) => {
+                let goal = self.board(board).map_or(String::new(), |it| String::from(it.get("goal")));
+                self.start_codecierge(id, &goal);
+            }
+            ("command_history", option, _) => {
+                let own = value.strip_prefix('#').and_then(|it| it.parse::<u32>().ok());
+                let text = own.and_then(|it| self.sessions.get(&id)?.command(it).map(|it| it.text.clone())).unwrap_or(String::from(value));
+                match (option, own) {
+                    ("copy", _) => self.copy(0, text),
+                    ("folder", _) => {
+                        let place = own.and_then(|it| self.sessions.get(&id)?.command(it).map(|it| it.folder.clone())).or(self.history.commands_of(&host).iter().find(|it| it.text == text).map(|it| it.folder.clone()));
+                        if let Some(place) = place {
+                            self.send_to(id, format!("cd {}\r", paste::escape(&place)).as_bytes());
+                        }
+                    }
+                    ("info", Some(command)) => self.open_board(Kind::Info(command), id),
+                    ("", _) if is_enter => self.send_to(id, text.as_bytes()),
+                    ("", Some(command)) => {
+                        if let Some(session) = self.sessions.get_mut(&id) {
+                            if let Some((line, _)) = session.screen.find_tag(command) {
+                                session.scroll_to(line);
+                            }
+                        }
+                        self.redraw(index);
+                    }
+                    _ => {}
+                }
+            }
+            ("folders", "star", _) => self.history.star_folder(&host, value),
+            ("folders", "cd", _) => self.send_to(id, format!("cd {}\r", paste::escape(value)).as_bytes()),
+            ("folders", _, true) => self.send_to(id, paste::escape(value).as_bytes()),
+            ("jobs", signal, _) if !signal.is_empty() => drop(procs::send_signal(value.parse().unwrap_or(0), signal.parse().unwrap_or(15))),
+            ("kill", signal, _) => {
+                let pid = self.board(board).map_or(0, |it| it.get("jobs").parse().unwrap_or(0));
+                procs::send_signal(pid, signal.parse().unwrap_or(15));
+            }
+            ("marks", "delete", _) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.screen.untag(value.parse().unwrap_or(0));
+                }
+                self.menus_changed();
+            }
+            ("marks", _, _) => self.run(id, &crate::actions::Deed::new("show_mark", value)),
+            ("add_mark", _, _) => self.act(index, Action::SetNamedMark),
+            ("pastes", option, _) => {
+                if let Some(text) = value.parse::<usize>().ok().and_then(|it| self.pastes.get(it)).cloned() {
+                    match option {
+                        "copy" => self.copy(0, text),
+                        _ if is_enter => self.paste_text(id, &text, &Plan::default()),
+                        _ => {}
+                    }
+                }
+            }
+            ("profiles", option, _) if !option.is_empty() => self.run(id, &crate::actions::Deed::new(option, value)),
+            ("profiles", _, true) => self.run(id, &crate::actions::Deed::new("new_tab", value)),
+            ("status", "snooze", _) | ("snooze", _, _) => {
+                let to = if value.is_empty() { self.board(board).map_or(0, |it| it.get("status").parse().unwrap_or(0)) } else { value.parse::<u64>().unwrap_or(0) };
+                if let Some(session) = self.sessions.get_mut(&to) {
+                    session.is_snoozed = !session.is_snoozed;
+                }
+            }
+            ("status", _, _) => self.reveal_session(value.parse().unwrap_or(0)),
+            ("watch", _, _) => {
+                self.windows[index].watches_status = !self.windows[index].watches_status;
+                self.menus_changed();
+            }
+            _ => {}
+        }
+        self.is_fresh = false;
+    }
+}

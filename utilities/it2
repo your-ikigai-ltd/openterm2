@@ -1,0 +1,880 @@
+#!/usr/bin/env python3
+"""Controls openTerm2 from the command line: windows, tabs, panes, profiles, the status of a session, and more.
+
+It needs nothing but Python 3.8 or later. It talks to openTerm2 over the socket in OPENTERM2_SOCKET, or, on a computer that you
+reached with it2ssh, through the terminal. docs/api.md describes how."""
+import argparse, base64, glob, json, os, re, secrets, select, shlex, signal, socket, sys, time
+
+SHORTCUTS = {'clear': 'session clear', 'ls': 'session list', 'new': 'window new', 'newtab': 'tab new', 'run': 'session run', 'send': 'session send',
+             'set-status': 'session set-status', 'split': 'session split', 'vsplit': 'session split --vertical'}
+COLORS = {'waiting': '#3b82f6', 'done': '#34c759', 'error': '#ff3b30', 'working': '#ff9500', 'background': '#af52de', 'idle': '#34c759'}
+# Short names for keys of profiles.
+KEYS = {'font': 'Normal Font', 'bg-color': 'Background Color', 'fg-color': 'Foreground Color', 'cursor-color': 'Cursor Color', 'selection-color': 'Selection Color',
+        'transparency': 'Transparency', 'blur': 'Blur', 'badge': 'Badge Text', 'badge-text': 'Badge Text', 'cursor-type': 'Cursor Type', 'command': 'Command',
+        'name': 'Name', 'tab-color': 'Tab Color', 'scrollback': 'Scrollback Lines', 'unlimited-scrollback': 'Unlimited Scrollback', 'columns': 'Columns', 'rows': 'Rows',
+        'working-directory': 'Working Directory', 'terminal-type': 'Terminal Type'}
+
+
+class Problem(Exception):
+    """What ends the program, and how: 1 for most things, 2 without a connection, 3 if something isn't there, 4 for wrong words."""
+    def __init__(self, text, code=1):
+        super().__init__(text)
+        self.code = code
+
+
+# ---- Connections ----
+
+class Connection:
+    def __init__(self):
+        self.last, self.waiting, self.limit = 0, [], float(os.environ.get('IT2_TIMEOUT') or 10)
+
+    def ask(self, method, **params):
+        self.last += 1
+        number = self.last if isinstance(self, Socket) else secrets.token_hex(8)
+        self.send({'id': number, 'method': method, 'params': {key: value for key, value in params.items() if value is not None}})
+        while True:
+            message = self.receive(self.limit)
+            if message is None:
+                raise Problem(f'openTerm2 did not answer in {self.limit:g} seconds', 2)
+            if message.get('id') != number:
+                self.waiting += [message] if 'event' in message else []
+            elif 'error' in message:
+                raise Problem(message['error'], {'not_found': 3, 'invalid': 4}.get(message.get('code'), 1))
+            else:
+                return message['result']
+
+    def events(self):
+        while True:
+            message = self.waiting.pop(0) if self.waiting else self.receive(None)
+            if 'event' in message:
+                yield message['event'], message['params']
+
+
+class Socket(Connection):
+    is_remote = False
+
+    def __init__(self, path):
+        super().__init__()
+        self.rest = b''
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.connect(path)
+
+    def send(self, message):
+        self.socket.sendall(json.dumps(message, ensure_ascii=False).encode() + b'\n')
+
+    def receive(self, limit):
+        self.socket.settimeout(limit)
+        while b'\n' not in self.rest:
+            try:
+                data = self.socket.recv(1 << 16)
+            except socket.timeout:
+                return None
+            if not data:
+                raise Problem('openTerm2 has closed the connection', 2)
+            self.rest += data
+        line, _, self.rest = self.rest.partition(b'\n')
+        return json.loads(line)
+
+
+class Terminal(Connection):
+    """The way through the terminal, for another computer. The first time, openTerm2 asks whether this one may do that."""
+    is_remote = True
+
+    def __init__(self):
+        import atexit, termios
+        super().__init__()
+        self.rest, self.is_allowed = b'', False
+        try:
+            self.tty = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY)
+        except OSError:
+            raise Problem('there is no terminal here. With it2ssh HOST COMMAND, it2 needs the option -t', 2)
+        old = termios.tcgetattr(self.tty)
+        atexit.register(termios.tcsetattr, self.tty, termios.TCSADRAIN, old)
+        # Answers come as if they were typed, so they mustn't show, and don't wait for a newline.
+        new = termios.tcgetattr(self.tty)
+        new[3] &= ~(termios.ECHO | termios.ICANON)
+        termios.tcsetattr(self.tty, termios.TCSADRAIN, new)
+        for it in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(it, lambda number, _: sys.exit(128 + number))
+        self.is_wrapped = is_in_plain_tmux()
+
+    def send(self, message):
+        data = b'\x1b]1337;Rpc=%s\x07' % base64.b64encode(json.dumps(message).encode())
+        if self.is_wrapped:
+            data = b'\x1bPtmux;' + data.replace(b'\x1b', b'\x1b\x1b') + b'\x1b\\'
+        while data:
+            data = data[os.write(self.tty, data):]
+
+    def receive(self, limit):
+        # Nobody knows how long a person needs to allow it.
+        end = None if limit is None else time.time() + (limit if self.is_allowed else max(limit, 120))
+        while True:
+            found = re.search(rb'\x1b\]1337;Rpc=([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)', self.rest)
+            if found:
+                self.rest, self.is_allowed = self.rest[found.end():], True
+                return json.loads(base64.b64decode(found[1]))
+            if not select.select([self.tty], [], [], None if end is None else max(0, end - time.time()))[0]:
+                return None
+            self.rest += os.read(self.tty, 1 << 16)
+
+
+def is_in_plain_tmux():
+    if not os.environ.get('TMUX'):
+        return os.environ.get('TERM', '').startswith(('tmux', 'screen'))
+    import subprocess
+    try:
+        output = subprocess.run(['tmux', 'display-message', '-p', '#{client_control_mode}'], capture_output=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return output.strip() != b'1'
+
+
+def connect():
+    paths = [os.environ['OPENTERM2_SOCKET']] if os.environ.get('OPENTERM2_SOCKET') else []
+    folder = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    # Those of programs that have crashed may still be there.
+    found = [(os.stat(it).st_mtime, it) for it in glob.glob(glob.escape(folder) + '/openterm2/*.sock') if os.path.exists(it)]
+    paths += [it for _, it in sorted(found, reverse=True)] if not os.environ.get('OPENTERM2_REMOTE') else []
+    for it in paths:
+        try:
+            return Socket(it)
+        except OSError:
+            continue
+    if os.environ.get('OPENTERM2_REMOTE'):
+        return Terminal()
+    raise Problem('openTerm2 is not running, or has its interface for programs turned off (Settings > General > Magic)', 2)
+
+
+class Lazy:
+    """Connects when something is asked, so that --help and mistakes don't need openTerm2."""
+    def __getattr__(self, name):
+        global api
+        api = connect()
+        return getattr(api, name)
+
+
+api = Lazy()
+
+
+# ---- Sessions and other things ----
+
+def plain(name):
+    """w0t1p2:ID is ID."""
+    return name.rpartition(':')[2] if name else None
+
+
+def active(args):
+    """For commands about the pane in front."""
+    return plain(args.session) or 'active'
+
+
+def own(args):
+    """For commands about the pane that it2 runs in. None is that of the terminal, if the way goes through it."""
+    if args.session:
+        return plain(args.session)
+    tmux, pane = getattr(args, 'tmux', None), getattr(args, 'tmux_pane', None)
+    is_asked = bool(tmux or pane)
+    if not is_asked:
+        tmux, pane = os.environ.get('TMUX'), os.environ.get('TMUX_PANE')
+    if tmux or pane:
+        parts = (tmux or '').rsplit(',', 2)
+        if len(parts) != 3 or not parts[1].isdigit() or not re.fullmatch(r'%\d+', pane or ''):
+            raise Problem('--tmux and --tmux-pane need the values of $TMUX and $TMUX_PANE', 4)
+        found = api.ask('session.for_tmux_pane', socket=parts[0], pid=int(parts[1]), pane=int(pane[1:]))['session']
+        if found:
+            return found
+        if is_asked:
+            if args.quiet_if_unresolved:
+                sys.exit(0)
+            raise Problem('no session shows this pane of tmux', 3)
+    api.last  # Connects, to know which way it is.
+    if api.is_remote:
+        return None
+    return plain(os.environ.get('TERM_SESSION_ID') or os.environ.get('ITERM_SESSION_ID')) if is_mine() else 'active'
+
+
+def is_mine():
+    """Another terminal has a TERM_SESSION_ID too, and one in the environment may be gone by now."""
+    name = plain(os.environ.get('TERM_SESSION_ID') or os.environ.get('ITERM_SESSION_ID'))
+    return bool(name) and any(it['id'] == name for it in api.ask('session.list')['sessions'])
+
+
+def targets(args):
+    return [it['id'] for it in api.ask('session.list')['sessions'] if not it['buried']] if args.all else [active(args)]
+
+
+def show(value):
+    print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def table(rows, head):
+    rows = [[str('' if it is None else it) for it in row] for row in [head, *rows]]
+    wide = [max(len(row[at]) for row in rows) for at in range(len(head))]
+    for row in rows:
+        print('  '.join(it.ljust(size) for it, size in zip(row, wide)).rstrip())
+
+
+def color(text):
+    if not re.fullmatch(r'#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})', text):
+        raise argparse.ArgumentTypeError(f'{text} is no colour like #ff8800')
+    text = text.lstrip('#')
+    return '#' + (text if len(text) == 6 else ''.join(it * 2 for it in text)).lower()
+
+
+def color_or_nothing(text):
+    return color(text) if text else ''
+
+
+def yes_or_no(text):
+    if text.lower() not in ('true', 'false', ''):
+        raise argparse.ArgumentTypeError('it is true or false')
+    return {'true': True, 'false': False}.get(text.lower())
+
+
+def value_of(text):
+    """Numbers, booleans and so on as such, and everything else as text."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+# ---- session ----
+
+def session_list(args):
+    found = api.ask('session.list', format=getattr(args, 'format', None))['sessions']
+    if args.json:
+        show(found)
+    elif getattr(args, 'format', None) is not None:
+        for it in found:
+            print(it['formatted'].replace('\\t', '\t').replace('\\n', '\n'))
+    else:
+        table([[it['id'], it['name'], it['title'], f'{it["columns"]}x{it["rows"]}', it['tty']] for it in found], ['ID', 'NAME', 'TITLE', 'SIZE', 'TTY'])
+
+
+def session_send(args):
+    for it in targets(args):
+        api.ask('session.send_text', session=it, text=args.text)
+
+
+def session_run(args):
+    for it in targets(args):
+        api.ask('session.send_text', session=it, text=' '.join(args.command) + '\r')
+
+
+def session_split(args):
+    made = api.ask('session.split', session=active(args), vertical=args.vertical, before=args.before or None, profile=args.profile or os.environ.get('IT2_DEFAULT_PROFILE') or None, command=args.command)
+    print(made['session'])
+
+
+def session_clear(args): api.ask('session.clear', session=active(args))
+def session_close(args): api.ask('session.close', session=active(args), force=args.force)
+def session_restart(args): api.ask('session.restart', session=own(args))
+def session_focus(args): api.ask('session.activate', session=plain(args.id))
+
+
+def session_read(args):
+    session, count, first = own(args), getattr(args, 'lines', None), None
+    if count is not None:
+        info = api.ask('session.line_info', session=session)
+        end = info['overflow'] + info['scrollback'] + info['rows']
+        # Empty lines at the end of the screen don't count.
+        shown = api.ask('session.read', session=session)
+        last = max([shown['first'] + at + 1 for at, it in enumerate(shown['lines']) if it['text']] or [shown['first']])
+        first, count = max(info['overflow'], min(end, last) - count), min(count, last - info['overflow'])
+    print(text_of(api.ask('session.read', session=session, first=first, count=count)['lines']))
+
+
+def text_of(lines):
+    text = ''.join(it['text'] + ('' if it['wrapped'] else '\n') for it in lines)
+    return text.rstrip('\n')
+
+
+def session_capture(args):
+    session, first, count = own(args), None, None
+    if args.history:
+        info = api.ask('session.line_info', session=session)
+        first, count = info['overflow'], info['scrollback'] + info['rows']
+    with open(args.output, 'w', encoding='utf8') as file:
+        file.write(text_of(api.ask('session.read', session=session, first=first, count=count)['lines']) + '\n')
+    print(f'saved in {args.output}')
+
+
+def session_copy(args): api.ask('session.copy', session=own(args))
+def session_set_name(args): api.ask('session.set_name', session=own(args), name=args.name)
+
+
+def session_set_color(args):
+    is_usual = args.color in ('', 'default')
+    api.ask('session.set_property', session=own(args), properties={'Use Tab Color': False} if is_usual else {'Use Tab Color': True, 'Tab Color': color(args.color)})
+
+
+def session_get_var(args):
+    value = api.ask('session.get_variable', session=own(args), name=args.name)['value']
+    print('' if value is None else value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+
+
+def session_set_var(args):
+    name = args.name if args.name.startswith('user.') else f'user.{args.name}'
+    api.ask('session.set_variable', session=own(args), name=name, value=args.value)
+
+
+def session_get_status(args): show(api.ask('session.get_status', session=own(args)))
+def session_get_background_tasks(args): print(api.ask('session.get_status', session=own(args))['background_tasks'])
+
+
+def session_set_status(args):
+    fields = ('status', 'dot_color', 'text_color', 'detail', 'background_tasks', 'background_tasks_delta', 'turn_open', 'if_turn_open', 'if_background_tasks',
+              'progress', 'expires_on', 'then_status', 'then_dot_color', 'then_text_color', 'then_detail')
+    about = {it: getattr(args, it) for it in fields if getattr(args, it) is not None}
+    if not about:
+        raise Problem('set-status needs something to set, such as --status working', 4)
+    if any(it.startswith('then_') for it in about) and not args.expires_on:
+        raise Problem('the --then- options need --expires-on', 4)
+    status = api.ask('session.set_status', session=own(args), **about)
+    if args.json:
+        show({key: value for key, value in status.items() if key != 'applied'})
+    else:
+        print('status is set' if status.get('applied', True) else 'nothing has changed')
+
+
+def session_add_clipping(args): print(api.ask('session.add_clipping', session=own(args), type=args.type, title=args.title, detail=args.detail)['id'])
+def session_delete_clipping(args): api.ask('session.delete_clipping', session=own(args), id=args.id)
+def session_archive_clippings(args): api.ask('session.archive_clippings', session=own(args))
+
+
+# ---- window and tab ----
+
+def window_new(args):
+    print(api.ask('window.create', profile=args.profile or os.environ.get('IT2_DEFAULT_PROFILE') or None, command=args.command)['window'])
+
+
+def window_list(args):
+    found = api.ask('window.list')['windows']
+    size = lambda it: '%dx%d' % (it['width'], it['height']) if it else ''
+    show(found) if args.json else table([[it['id'], it['number'], it['title'], len(it['tabs']), size(it['frame'])] for it in found], ['ID', 'NUMBER', 'TITLE', 'TABS', 'SIZE'])
+
+
+def window_close(args): api.ask('window.close', window=args.id or 'active', force=args.force)
+def window_focus(args): api.ask('window.activate', window=args.id)
+def window_move(args): api.ask('window.set_frame', window=args.id or 'active', x=args.x, y=args.y)
+def window_resize(args): api.ask('window.set_frame', window=args.id or 'active', width=args.width, height=args.height)
+def window_fullscreen(args): api.ask('window.set_fullscreen', window=args.id or 'active', fullscreen={'on': True, 'off': False}.get(args.state, 'toggle'))
+def window_title(args): api.ask('window.set_title', window=args.id or 'active', title=args.title)
+
+
+def window_arrange(args):
+    if args.action == 'list':
+        print('\n'.join(api.ask('arrangement.list')['arrangements']))
+    elif not args.name:
+        raise Problem(f'which arrangement? it2 window arrange {args.action} NAME', 4)
+    else:
+        api.ask(f'arrangement.{args.action}', name=args.name)
+
+
+def tab_new(args):
+    made = api.ask('tab.create', window=args.window or 'active', profile=args.profile or os.environ.get('IT2_DEFAULT_PROFILE') or None, command=args.command)
+    print(made['tab'])
+
+
+def tab_list(args):
+    found = api.ask('tab.list', window=args.window)['tabs']
+    show(found) if args.json else table([[it['id'], it['title'], it['window'], it['active_session']] for it in found], ['ID', 'TITLE', 'WINDOW', 'SESSION'])
+
+
+def tab_near(step):
+    """The tab beside the present one, or the one with a number if step is a string."""
+    tree = api.ask('app.list')
+    window = next((it for it in tree['windows'] if it['id'] == tree['active']['window']), None)
+    if not window:
+        raise Problem('there is no window', 3)
+    tabs = [it['id'] for it in window['tabs']]
+    if isinstance(step, int):
+        return tabs[(tabs.index(window['active_tab']) + step) % len(tabs)]
+    if not 1 <= int(step) <= len(tabs):
+        raise Problem(f'the window has no tab {step}', 3)
+    return tabs[int(step) - 1]
+
+
+def tab_close(args): api.ask('tab.close', tab=args.id or 'active', force=args.force)
+def tab_select(args): api.ask('tab.activate', tab=args.id if not args.id.isdigit() else tab_near(args.id))
+def tab_next(args): api.ask('tab.activate', tab=tab_near(1))
+def tab_prev(args): api.ask('tab.activate', tab=tab_near(-1))
+def tab_goto(args): api.ask('tab.activate', tab=tab_near(str(args.number)))
+def tab_move(args): print(api.ask('tab.to_window', tab=args.id or 'active')['window'])
+def tab_title(args): api.ask('tab.set_title', tab=args.id or 'active', title=args.title)
+
+
+# ---- profile, app and monitor ----
+
+def profile_list(args):
+    found = api.ask('profile.list', names=[])['profiles']
+    show([{key: it[key] for key in ('id', 'name', 'is_default')} for it in found]) if args.json else table([[it['id'], it['name'], '*' if it['is_default'] else ''] for it in found], ['ID', 'NAME', 'DEFAULT'])
+
+
+def profile_show(args):
+    it = api.ask('profile.list', ids=[args.name])['profiles'][0]
+    if args.json:
+        show(it)
+    else:
+        table([[key, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)] for key, value in sorted(it['properties'].items())], ['KEY', 'VALUE'])
+
+
+def profile_apply(args): api.ask('session.set_profile', session=active(args), profile=args.name)
+
+
+def profile_set(args):
+    key, value = args.key, args.value
+    if key == 'font-size':
+        old = api.ask('profile.list', ids=[args.name], names=['Normal Font'])['profiles'][0]['properties'].get('Normal Font') or 'Monospace 12'
+        key, value = 'Normal Font', f'{old.rpartition(" ")[0] or old} {value}'
+    elif key == 'font' and not re.search(r' [\d.]+$', value):
+        old = api.ask('profile.list', ids=[args.name], names=['Normal Font'])['profiles'][0]['properties'].get('Normal Font') or 'Monospace 12'
+        value = f'{value} {old.rpartition(" ")[2]}'
+    elif key.endswith('color'):
+        value = color(value)
+    elif key not in ('font', 'name', 'command', 'badge', 'badge-text', 'working-directory', 'terminal-type'):
+        value = value_of(value)
+    api.ask('profile.set', profile=args.name, properties={KEYS.get(key, key): value})
+
+
+def app_activate(args): api.ask('app.activate')
+def app_hide(args): api.ask('app.hide')
+def app_quit(args): api.ask('app.quit', force=args.force)
+
+
+def app_version(args):
+    it = api.ask('hello', client='it2', version='0.1.0')
+    print(it['app'], it['version'])
+
+
+def app_theme(args):
+    if args.theme:
+        api.ask('app.set_theme', theme=args.theme)
+    else:
+        print(' '.join(api.ask('app.get_theme')['theme']))
+
+
+def app_broadcast(args):
+    if args.action == 'off':
+        api.ask('broadcast.set', domains=[])
+    elif args.action == 'on':
+        tree = api.ask('app.list')
+        tab = next(it for window in tree['windows'] for it in window['tabs'] if it['id'] == tree['active']['tab'])
+        api.ask('broadcast.set', domains=[sessions_in(tab['root'])])
+    elif args.action == 'add':
+        new = [plain(it) for it in args.sessions]
+        if len(new) < 2:
+            raise Problem('a group needs two sessions at least', 4)
+        domains = [[it for it in old if it not in new] for old in api.ask('broadcast.get')['domains']]
+        api.ask('broadcast.set', domains=[it for it in domains if len(it) > 1] + [new])
+    else:
+        for it in api.ask('broadcast.get')['domains']:
+            print(' '.join(it))
+
+
+def sessions_in(node):
+    return [node['session']['id']] if 'session' in node else [it for child in node['children'] for it in sessions_in(child)]
+
+
+def app_menu(args):
+    if args.item:
+        api.ask('menu.select', item=args.item)
+    else:
+        print('\n'.join(it['id'] for it in api.ask('menu.list')['items']))
+
+
+def app_invoke(args):
+    show(api.ask('app.invoke', invocation=args.call, session=own(args) or api.ask('app.list')['active']['session'])['result'])
+
+
+def app_get(args): show(api.ask('preferences.get', keys=[args.key])['values'][args.key])
+def app_set(args): api.ask('preferences.set', values={args.key: value_of(args.value)})
+
+
+def monitor_output(args):
+    """The lines of a session, each once it is complete, and the last one when nothing else comes."""
+    session, pattern = own(args), re.compile(args.pattern or '')
+    if args.follow:
+        api.ask('subscribe', events=[{'event': 'screen', **({'session': session} if session else {})}])
+    now = api.ask('session.read', session=session)
+    line = now['cursor']['y'] if args.follow else now['first']
+    def news():
+        nonlocal line
+        while True:
+            it = api.ask('session.read', session=session, first=line, count=1000)
+            line = max(line, it['first'])
+            # The one with the cursor may still get longer.
+            done = [each for at, each in enumerate(it['lines']) if it['first'] + at < it['cursor']['y']]
+            for each in text_of(done).split('\n') if done else []:
+                if pattern.search(each):
+                    print(each, flush=True)
+            line += len(done)
+            if len(done) < 1000:
+                return
+    news()
+    for _ in api.events() if args.follow else []:
+        news()
+
+
+def monitor_keystroke(args):
+    session = own(args)
+    api.ask('subscribe', events=[{'event': 'keystroke', **({'session': session} if session else {})}])
+    for _, it in api.events():
+        if re.search(args.pattern or '', it['characters']):
+            print(json.dumps(it, ensure_ascii=False) if args.json else '+'.join([*it['modifiers'], repr(it['characters'])[1:-1]]), flush=True)
+
+
+def monitor_variable(args):
+    scope = 'app' if args.app else 'tab' if args.tab else 'window' if args.window else 'session'
+    name = None
+    if scope == 'session':
+        name = own(args) or 'active'
+    elif scope != 'app':
+        name = api.ask('app.list')['active'][scope]
+    api.ask('subscribe', events=[{'event': 'variable', 'scope': scope, 'name': args.name, **({'id': name} if name else {})}])
+    for _, it in api.events():
+        print(it['value'] if isinstance(it['value'], str) else json.dumps(it['value']), flush=True)
+
+
+def monitor_prompt(args):
+    session = own(args)
+    api.ask('subscribe', events=[{'event': 'prompt', **({'session': session} if session else {})}])
+    for _, it in api.events():
+        if args.json:
+            print(json.dumps(it, ensure_ascii=False), flush=True)
+        else:
+            print({'prompt': lambda: f'prompt in {it["prompt"]["folder"] or "?"}', 'command': lambda: f'command {it["command"]}', 'end': lambda: f'ended with {it["status"]}'}[it['kind']](), flush=True)
+
+
+def monitor_activity(args):
+    names = {it['id']: it['name'] for it in api.ask('session.list')['sessions']}
+    session = None if args.all else active(argparse.Namespace(session=None))
+    api.ask('subscribe', events=[{'event': 'screen', **({'session': session} if session else {})}])
+    last = {}
+    for _, it in api.events():
+        now = time.time()
+        if now - last.get(it['session'], 0) >= 1:
+            last[it['session']] = now
+            print(time.strftime('%H:%M:%S'), it['session'], names.get(it['session'], ''), flush=True)
+
+
+# ---- The rest ----
+
+def notify(args): api.ask('app.notify', title=args.title, body=args.body)
+
+
+def auth(args):
+    it = api.ask('hello', client='it2', version='0.1.0')
+    if api.is_remote:
+        raise Problem('this computer may control openTerm2 through the terminal. Settings > General > Magic lists the ones that may')
+    print(f'connected to {it["app"]} {it["version"]}. The socket is for your user only, so there is nothing to log in to')
+
+
+def call(args):
+    try:
+        params = json.loads(args.params or '{}')
+    except ValueError as problem:
+        raise Problem(f'the parameters are no JSON: {problem}', 4)
+    show(api.ask(args.method, **params))
+
+
+def handle_agent_hook(args):
+    """Turns what Claude Code or Codex tells its hooks into the status of the session. It never disturbs the agent."""
+    try:
+        it = json.load(sys.stdin)
+        about = status_for(it, args.agent)
+        if about:
+            args.session, args.tmux, args.tmux_pane, args.quiet_if_unresolved = args.session or '', '', '', True
+            now = api.ask('session.set_status', session=own(args), agent=args.agent, **about)
+            # The last one in the background is done, and the turn has ended before.
+            if it.get('hook_event_name') == 'SubagentStop' and now['status'] == 'background' and not now['background_tasks']:
+                api.ask('session.set_status', session=own(args), agent=args.agent, status='done', dot_color=COLORS['done'], text_color=COLORS['done'])
+    except (Problem, ValueError, KeyError, TypeError, AttributeError, OSError) as problem:
+        if os.environ.get('IT2_DEBUG'):
+            print(f'it2: {problem}', file=sys.stderr)
+
+
+def status_for(it, agent):
+    event, kind = it.get('hook_event_name') or '', it.get('notification_type') or ''
+    def looks(status, detail=None, **more):
+        text = ' '.join(str(detail or '').split())[:200]
+        return {'status': status, 'dot_color': COLORS[status], 'text_color': '#8e8e93' if status == 'idle' else COLORS[status], 'detail': text, **more}
+    # Codex doesn't write OSC 9;4 itself.
+    progress = lambda state: {'progress': state} if agent == 'codex' else {}
+    if event in ('UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PreCompact'):
+        return looks('working', it.get('tool_name'), turn_open=True, **progress('running'))
+    if event == 'PermissionRequest' or event == 'Notification' and kind in ('permission_prompt', 'elicitation_dialog', ''):
+        return looks('waiting', it.get('message') or it.get('tool_name'))
+    if event in ('Stop', 'StopFailure'):
+        tasks = len(it.get('background_tasks') or [])
+        status = 'error' if event == 'StopFailure' else 'background' if tasks else 'done'
+        return looks(status, it.get('error') if status == 'error' else it.get('last_assistant_message'), turn_open=False, background_tasks=tasks, **progress('stopped'))
+    if event == 'SubagentStart':
+        return {'background_tasks_delta': 1}
+    if event == 'SubagentStop':
+        return {'background_tasks_delta': -1}
+    if event == 'SessionStart':
+        return looks('idle', turn_open=False, background_tasks=0)
+    if event == 'SessionEnd':
+        return {'status': '', 'dot_color': '', 'text_color': '', 'detail': '', 'background_tasks': 0, 'turn_open': False, **progress('stopped')}
+
+
+def config_path():
+    return os.path.expanduser(os.environ.get('IT2_CONFIG_PATH') or '~/.it2rc.yaml')
+
+
+def read_config():
+    """The part of YAML that this file needs: names with values, and lists of steps."""
+    profiles, aliases, part, steps = {}, {}, None, None
+    try:
+        with open(config_path(), encoding='utf8') as file:
+            lines = file.read().split('\n')
+    except OSError:
+        raise Problem(f'there is no {config_path()}')
+    def clean(text):
+        text = text.strip()
+        quoted = re.match(r'"((?:[^"\\]|\\.)*)"|\'((?:[^\']|\'\')*)\'', text)
+        if quoted:
+            return json.loads(quoted[0]) if quoted[1] is not None else quoted[2].replace("''", "'")
+        return re.sub(r'\s+#.*$', '', text)
+    for number, line in enumerate(lines, 1):
+        if not line.strip() or line.lstrip().startswith('#') or line.strip() == '---':
+            continue
+        found = re.fullmatch(r'(\s*)(-\s+)?([^:]+?)\s*:(?:\s+(.*))?', line)
+        if not found:
+            raise Problem(f'{config_path()}:{number}: this is not NAME: VALUE')
+        deep, is_step, name, value = found[1], found[2], clean(found[3]), clean(found[4] or '')
+        if not deep and not is_step:
+            part = name
+        elif part == 'aliases':
+            aliases[name] = value
+        elif part == 'profiles' and is_step and steps is not None:
+            steps.append((name, value))
+        elif part == 'profiles':
+            steps = profiles[name] = []
+    return profiles, aliases
+
+
+def show_config_path(args): print(config_path())
+
+
+def config_reload(args):
+    profiles, aliases = read_config()
+    print(f'{config_path()} has {len(profiles)} profiles and {len(aliases)} aliases. It is read each time, so there is nothing else to do')
+
+
+def alias(args):
+    _, aliases = read_config()
+    if not args.name:
+        return table(sorted(aliases.items()), ['NAME', 'COMMAND'])
+    if args.name not in aliases:
+        raise Problem(f'{config_path()} has no alias {args.name}', 3)
+    words = shlex.split(aliases[args.name]) + args.more
+    if words[:1] == ['alias']:
+        raise Problem('an alias can not call another one', 4)
+    run(words)
+
+
+def load(args):
+    """The steps of a profile: a command here, a split, and commands for the panes that it makes."""
+    profiles, _ = read_config()
+    if args.name not in profiles:
+        raise Problem(f'{config_path()} has no profile {args.name}', 3)
+    panes = [api.ask('app.list')['active']['session']]
+    split = lambda it, vertical: api.ask('session.split', session=it, vertical=vertical)['session']
+    for name, value in profiles[args.name]:
+        if name == 'command':
+            api.ask('session.send_text', session=panes[0], text=value + '\r', broadcast=False)
+        elif name == 'split' and re.fullmatch(r'[1-9]x[1-9]', value):
+            across, down = int(value[0]), int(value[2])
+            top = [panes[0]]
+            top += [split(panes[0], True) for _ in range(across - 1)][::-1]
+            below = [[split(it, False) for _ in range(down - 1)][::-1] for it in top]
+            panes = top + [column[row] for row in range(down - 1) for column in below]
+        elif name == 'split' and value in ('vertical', 'horizontal'):
+            panes.append(split(panes[-1], value == 'vertical'))
+        elif re.fullmatch(r'pane[1-9]\d*', name):
+            if int(name[4:]) > len(panes):
+                raise Problem(f'{args.name} has no {name}', 3)
+            api.ask('session.send_text', session=panes[int(name[4:]) - 1], text=value + '\r', broadcast=False)
+        else:
+            raise Problem(f'{args.name} has a step that it2 does not know: {name}: {value}', 4)
+    api.ask('session.activate', session=panes[0])
+
+
+# ---- Words ----
+
+class Parser(argparse.ArgumentParser):
+    def error(self, text):
+        self.print_usage(sys.stderr)
+        print(f'{self.prog}: {text}', file=sys.stderr)
+        sys.exit(4)
+
+
+def make_parser():
+    parser = Parser(prog='it2', description=__doc__.split('\n')[0], epilog='it2 help COMMAND tells more about each.')
+    top = parser.add_subparsers(metavar='COMMAND', required=True, parser_class=Parser)
+    parsers = {(): parser}
+
+    def group(name, about):
+        it = top.add_parser(name, help=about, description=about)
+        parsers[name,] = it
+        parts = it.add_subparsers(metavar='COMMAND', required=True, parser_class=Parser)
+        def add(own_name, do, about, *words):
+            each = parts.add_parser(own_name, help=about, description=about)
+            parsers[name, own_name] = each
+            return fill(each, do, words)
+        return add
+
+    def fill(it, do, words):
+        it.set_defaults(do=do)
+        for word in words:
+            names, more = (word, {}) if isinstance(word, str) else word
+            it.add_argument(*names.split(), **more)
+        return it
+
+    def alone(name, do, about, *words):
+        parsers[name,] = top.add_parser(name, help=about, description=about)
+        return fill(parsers[name,], do, words)
+
+    flag = {'action': 'store_true'}
+    session = ('-s --session', {'metavar': 'ID', 'help': 'the ID of a session, or $ITERM_SESSION_ID'})
+    tmux = [session, ('--tmux', {'metavar': '$TMUX', 'help': 'with --tmux-pane: the session that shows this pane of tmux -CC'}),
+            ('--tmux-pane', {'metavar': '$TMUX_PANE'}), ('--quiet-if-unresolved', {**flag, 'help': 'say nothing if no session shows it'})]
+    everyone = ('-a --all', {**flag, 'help': 'all sessions'})
+    force = ('-f --force', {**flag, 'help': 'without asking'})
+    as_json = ('--json', {**flag, 'help': 'as JSON'})
+    profile = ('-p --profile', {'metavar': 'NAME', 'help': 'the profile of the new one'})
+    command = ('-c --command', {'metavar': 'COMMAND', 'help': 'what runs there instead of a shell'})
+    maybe_id = ('id', {'nargs': '?', 'metavar': 'ID', 'help': 'the one in front if it is missing'})
+
+    add = group('session', 'Manage sessions.')
+    add('add-clipping', session_add_clipping, 'Add a clipping, and print its ID.', *tmux, 'type', 'title', 'detail')
+    add('archive-clippings', session_archive_clippings, 'Put the clippings into the archive.', *tmux)
+    add('capture', session_capture, 'Save the screen in a file.', session, ('-o --output', {'required': True, 'metavar': 'FILE'}), ('--history', {**flag, 'help': 'also what has scrolled away'}))
+    add('clear', session_clear, 'Clear the screen.', session)
+    add('close', session_close, 'Close a session.', session, force)
+    add('copy', session_copy, 'Copy the selection to the clipboard.', session)
+    add('delete-clipping', session_delete_clipping, 'Delete a clipping.', *tmux, ('id', {'metavar': 'ID'}))
+    add('focus', session_focus, 'Go to a session.', ('id', {'metavar': 'ID'}))
+    add('get-background-tasks', session_get_background_tasks, 'Print the number of background tasks.', *tmux)
+    add('get-status', session_get_status, 'Print the status as JSON.', *tmux)
+    add('get-var', session_get_var, 'Print a variable.', *tmux, 'name')
+    add('list', session_list, 'List all sessions.', as_json, ('--format', {'metavar': 'TEXT', 'help': r"an interpolated string for each, such as '\(session.id) \(session.path)'"}))
+    add('read', session_read, 'Print what is on the screen.', session, ('-n --lines', {'type': int, 'metavar': 'N', 'help': 'the last N lines, also from what has scrolled away'}))
+    add('restart', session_restart, 'Restart a session.', session)
+    add('run', session_run, 'Type a command and Return.', session, everyone, ('command', {'nargs': '+'}))
+    add('send', session_send, 'Type a text.', session, everyone, 'text')
+    add('set-color', session_set_color, 'Set the colour of the tab.', session, ('color', {'help': 'like #ff8800, or default'}))
+    add('set-name', session_set_name, 'Set the name of a session.', session, 'name')
+    status = add('set-status', session_set_status, 'Set the status that the tab shows. An empty value clears it.', *tmux, ('--status', {'help': 'such as waiting, done, error, working or idle'}),
+                 ('--dot-color', {'type': color_or_nothing, 'metavar': '#RRGGBB'}), ('--text-color', {'type': color_or_nothing, 'metavar': '#RRGGBB'}), ('--detail', {'help': 'more text'}),
+                 ('--turn-open', {'type': yes_or_no, 'metavar': 'true|false', 'help': 'whether a program is in the middle of something'}),
+                 ('--if-turn-open', {'type': yes_or_no, 'metavar': 'true|false', 'help': 'only if it is so now'}),
+                 ('--if-background-tasks', {'type': int, 'metavar': 'N', 'help': 'only if there are so many now'}),
+                 ('--progress', {'choices': ['running', 'stopped']}), ('--expires-on', {'choices': ['progress-end'], 'help': 'the status ends with the progress of OSC 9;4'}),
+                 ('--then-status', {'help': 'what takes its place then'}), ('--then-dot-color', {'type': color_or_nothing}), ('--then-text-color', {'type': color_or_nothing}), '--then-detail',
+                 ('--json', {**flag, 'help': 'print the status as it is now'}))
+    tasks = status.add_mutually_exclusive_group()
+    tasks.add_argument('--background-tasks', type=int, metavar='N', help='how many tasks still run')
+    tasks.add_argument('--background-tasks-delta', type=int, metavar='N', help='how many more there are, or less with -N')
+    add('set-var', session_set_var, 'Set a variable, whose name begins with user.', *tmux, 'name', 'value')
+    add('split', session_split, 'Split a session, and print the ID of the new one.', session, ('-v --vertical', {**flag, 'help': 'beside it, and not below'}), ('--before', {**flag, 'help': 'at the left or above'}), profile, command)
+
+    add = group('window', 'Manage windows.')
+    add('arrange', window_arrange, 'Save the windows by a name, or bring them back.', ('action', {'choices': ['save', 'restore', 'list', 'delete']}), ('name', {'nargs': '?'}))
+    add('close', window_close, 'Close a window.', maybe_id, force)
+    add('focus', window_focus, 'Go to a window.', ('id', {'metavar': 'ID'}))
+    add('fullscreen', window_fullscreen, 'Fill the screen.', ('state', {'choices': ['on', 'off', 'toggle']}), maybe_id)
+    add('list', window_list, 'List the windows.', as_json)
+    add('move', window_move, 'Move a window. Wayland does not allow it.', ('x', {'type': int}), ('y', {'type': int}), maybe_id)
+    add('new', window_new, 'Open a window, and print its ID.', profile, command)
+    add('resize', window_resize, 'Change the size of a window.', ('width', {'type': int}), ('height', {'type': int}), maybe_id)
+    add('title', window_title, 'Set the title of a window.', 'title', maybe_id)
+
+    add = group('tab', 'Manage tabs.')
+    add('close', tab_close, 'Close a tab.', maybe_id, force)
+    add('goto', tab_goto, 'Go to a tab by its number, from 1.', ('number', {'type': int}))
+    add('list', tab_list, 'List the tabs.', as_json, ('-w --window', {'metavar': 'ID', 'help': 'only of this window'}))
+    add('move', tab_move, 'Give a tab a window of its own, and print its ID.', maybe_id)
+    add('new', tab_new, 'Open a tab, and print its ID.', profile, command, ('-w --window', {'metavar': 'ID', 'help': 'the window that gets it'}))
+    add('next', tab_next, 'Go to the next tab.')
+    add('prev', tab_prev, 'Go to the previous tab.')
+    add('select', tab_select, 'Go to a tab.', ('id', {'metavar': 'ID', 'help': 'or its number, from 1'}))
+    add('title', tab_title, 'Set the title of a tab.', 'title', maybe_id)
+
+    add = group('profile', 'Manage profiles.')
+    add('apply', profile_apply, 'Give a session another profile.', session, 'name')
+    add('list', profile_list, 'List the profiles.', as_json)
+    add('set', profile_set, 'Change a profile.', 'name', ('key', {'help': 'a key of iTerm2 or openTerm2, font-size, or ' + ', '.join(sorted(KEYS))}), 'value')
+    add('show', profile_show, 'Print what is in a profile.', 'name', as_json)
+
+    add = group('app', 'Control openTerm2 itself.')
+    add('activate', app_activate, 'Bring the windows to the front.')
+    add('broadcast', app_broadcast, 'Type in several sessions at once.', ('action', {'choices': ['on', 'off', 'add', 'list'], 'help': 'on is for all panes of the tab'}), ('sessions', {'nargs': '*', 'metavar': 'ID'}))
+    add('get', app_get, 'Print a setting of the app.', 'key')
+    add('hide', app_hide, 'Minimize the windows.')
+    add('invoke', app_invoke, 'Call a function, and print its result.', *tmux, ('call', {'help': '''such as 'iterm2.alert(title: "Done", subtitle: "", buttons: [])' '''}))
+    add('menu', app_menu, 'Choose an item of the menu, or list them.', ('item', {'nargs': '?', 'help': 'such as "Shell/New Tab"'}))
+    add('quit', app_quit, 'Quit openTerm2.', force)
+    add('set', app_set, 'Change a setting of the app.', 'key', 'value')
+    add('theme', app_theme, 'Print the theme, or set it.', ('theme', {'nargs': '?', 'choices': ['light', 'dark', 'light-hc', 'dark-hc', 'automatic', 'minimal']}))
+    add('version', app_version, 'Print the version.')
+
+    add = group('monitor', 'Watch what happens, until Ctrl+C.')
+    add('activity', monitor_activity, 'When something is printed.', everyone)
+    add('keystroke', monitor_keystroke, 'What is typed.', session, ('-p --pattern', {'metavar': 'REGEX'}), as_json)
+    add('output', monitor_output, 'What is printed.', session, ('-f --follow', {**flag, 'help': 'go on with what comes'}), ('-p --pattern', {'metavar': 'REGEX', 'help': 'only lines that match'}))
+    add('prompt', monitor_prompt, 'Prompts and commands. Needs shell integration.', session, as_json)
+    add('variable', monitor_variable, 'A variable.', session, 'name', ('--app', flag), ('--tab', flag), ('--window', flag))
+
+    alone('alias', alias, 'Run an alias of the config file.', ('name', {'nargs': '?'}), ('more', {'nargs': argparse.REMAINDER}))
+    alone('auth', auth, 'Tell whether there is a connection.', ('action', {'nargs': '?', 'choices': ['status', 'check']}))
+    alone('call', call, 'Call a method of docs/api.md, and print its result.', 'method', ('params', {'nargs': '?', 'help': 'JSON'}))
+    alone('config-path', show_config_path, 'Print where the config file is.')
+    alone('config-reload', config_reload, 'Check the config file.')
+    alone('handle-agent-hook', handle_agent_hook, 'Turn an event of an AI agent, from standard input, into the status of the session.', session, ('--agent', {'choices': ['claude', 'codex'], 'default': 'claude'}))
+    alone('load', load, 'Set up panes and commands as in the config file.', 'name')
+    alone('notify', notify, 'Send a notification.', 'title', 'body')
+    for name, words in SHORTCUTS.items():
+        parsers[name,] = top.add_parser(name, help=f"Short for 'it2 {words}'.")
+    help_ = top.add_parser('help', help='Tell more about a command.')
+    help_.add_argument('words', nargs='*')
+    parsers['help',] = help_
+    return parser, parsers
+
+
+def run(words):
+    parser, parsers = make_parser()
+    if words[:1] == ['help'] and '-h' not in words:
+        name = tuple(SHORTCUTS[words[1]].split()[:2]) if words[1:] and words[1] in SHORTCUTS else tuple(words[1:])
+        if name not in parsers:
+            raise Problem(f'there is no command {" ".join(name)}', 4)
+        return parsers[name].print_help()
+    if words[:1] and words[0] in SHORTCUTS:
+        words = SHORTCUTS[words[0]].split() + words[1:]
+    if not words:
+        return parser.print_help()
+    args = parser.parse_args(words)
+    args.do(args)
+
+
+def main():
+    try:
+        run(sys.argv[1:])
+    except Problem as problem:
+        print(f'it2: {problem}', file=sys.stderr)
+        sys.exit(problem.code)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(1)
+    except (KeyError, TypeError) as problem:
+        print(f'it2: openTerm2 has answered something odd: {problem!r}', file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
