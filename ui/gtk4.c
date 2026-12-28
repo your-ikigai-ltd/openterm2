@@ -798,13 +798,15 @@ static void name_pressed(GtkGestureClick *gesture, int times, double x, double y
 	ot_run(ot, "window_title");
 }
 
+static const char *own_icon(const char *name); // In gtk-both.h.
+
 static void new_tab(GtkButton *button, OtView *view) {
 	ot_run(ot, "new_tab");
 	gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
 static GtkWidget *new_plus(OtView *view) {
-	GtkWidget *plus = gtk_button_new_from_icon_name("tab-new-symbolic");
+	GtkWidget *plus = gtk_button_new_from_icon_name(own_icon("tab-new-symbolic"));
 	gtk_widget_set_tooltip_text(plus, "New Tab");
 	gtk_widget_set_focus_on_click(plus, FALSE);
 	g_signal_connect(plus, "clicked", G_CALLBACK(new_tab), view);
@@ -813,7 +815,7 @@ static GtkWidget *new_plus(OtView *view) {
 
 static GtkWidget *make_menu_button(void) {
 	GtkWidget *button = gtk_menu_button_new();
-	gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "open-menu-symbolic");
+	gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), own_icon("open-menu-symbolic"));
 	gtk_widget_set_tooltip_text(button, "Main Menu");
 	return button;
 }
@@ -1295,6 +1297,7 @@ static void activated(GApplication *it, gpointer data) {
 	ot_own_web(ot);
 	ot_can_blur(ot, can_blur());
 	add_style();
+	add_icons();
 	follow_font();
 	ot_connect(ot);
 	ot_open(ot);

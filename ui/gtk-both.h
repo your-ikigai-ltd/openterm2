@@ -143,11 +143,13 @@ static void use_style(const char *text) {
 	g_object_unref(style);
 }
 static void show_all(GtkWidget *widget) {}
-static void set_icon(GtkWidget *button, const char *name) { gtk_button_set_icon_name(GTK_BUTTON(button), name); }
+static bool has_icon(const char *name) { return gtk_icon_theme_has_icon(gtk_icon_theme_get_for_display(gdk_display_get_default()), name); }
+static void add_icon_folder(const char *path) { gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gdk_display_get_default()), path); }
+static const char *own_icon(const char *name);
+static void set_icon(GtkWidget *button, const char *name) { gtk_button_set_icon_name(GTK_BUTTON(button), own_icon(name)); }
 
 static void wrap_label(GtkWidget *label, bool on) { gtk_label_set_wrap(GTK_LABEL(label), on), gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR); }
-static GtkWidget *new_icon_image(const char *name) { return gtk_image_new_from_icon_name(name); }
-static bool has_icon(const char *name) { return gtk_icon_theme_has_icon(gtk_icon_theme_get_for_display(gdk_display_get_default()), name); }
+static GtkWidget *new_icon_image(const char *name) { return gtk_image_new_from_icon_name(own_icon(name)); }
 static GtkWidget *new_password(void) {
 	GtkWidget *entry = gtk_password_entry_new();
 	gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(entry), TRUE);
@@ -299,11 +301,13 @@ static void use_style(const char *text) {
 	g_object_unref(style);
 }
 static void show_all(GtkWidget *widget) { gtk_widget_show_all(widget); }
-static void set_icon(GtkWidget *button, const char *name) { gtk_button_set_image(GTK_BUTTON(button), gtk_image_new_from_icon_name(name, GTK_ICON_SIZE_BUTTON)); }
+static bool has_icon(const char *name) { return gtk_icon_theme_has_icon(gtk_icon_theme_get_default(), name); }
+static void add_icon_folder(const char *path) { gtk_icon_theme_append_search_path(gtk_icon_theme_get_default(), path); }
+static const char *own_icon(const char *name);
+static void set_icon(GtkWidget *button, const char *name) { gtk_button_set_image(GTK_BUTTON(button), gtk_image_new_from_icon_name(own_icon(name), GTK_ICON_SIZE_BUTTON)); }
 
 static void wrap_label(GtkWidget *label, bool on) { gtk_label_set_line_wrap(GTK_LABEL(label), on), gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR); }
-static GtkWidget *new_icon_image(const char *name) { return gtk_image_new_from_icon_name(name, GTK_ICON_SIZE_BUTTON); }
-static bool has_icon(const char *name) { return gtk_icon_theme_has_icon(gtk_icon_theme_get_default(), name); }
+static GtkWidget *new_icon_image(const char *name) { return gtk_image_new_from_icon_name(own_icon(name), GTK_ICON_SIZE_BUTTON); }
 static GtkWidget *new_password(void) {
 	GtkWidget *entry = gtk_entry_new();
 	gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
@@ -382,4 +386,37 @@ static void empty(GtkWidget *holder) {
 	GList *all = children_of(holder);
 	for (GList *it = all; it; it = it->next) take_out(holder, it->data);
 	g_list_free(all);
+}
+
+// ---- Our own icons ----
+
+// They look the same with every theme. The core has the usual names for all toolkits, and what isn't here comes from the theme.
+static const char *const OWN_ICONS[][2] = {
+	{"window-close-symbolic", "close"}, {"process-stop-symbolic", "close"}, {"view-refresh-symbolic", "repeat"}, {"utilities-terminal-symbolic", "terminal"},
+	{"tab-new-symbolic", "tab"}, {"preferences-system-notifications-symbolic", "bell"}, {"open-menu-symbolic", "menu"}, {"list-add-symbolic", "add"},
+	{"list-remove-symbolic", "remove"}, {"go-up-symbolic", "up"}, {"go-down-symbolic", "down"}, {"pan-down-symbolic", "down"}, {"go-previous-symbolic", "left"},
+	{"go-next-symbolic", "right"}, {"folder-symbolic", "folder"}, {"web-browser-symbolic", "globe"}, {"weather-clear-night-symbolic", "moon"},
+	{"view-grid-symbolic", "grid"}, {"view-dual-symbolic", "split"}, {"utilities-system-monitor-symbolic", "activity"}, {"user-trash-symbolic", "trash"},
+	{"user-bookmarks-symbolic", "bookmark"}, {"text-x-generic-symbolic", "draft"}, {"system-run-symbolic", "run"}, {"starred-symbolic", "sparkle"},
+	{"preferences-desktop-symbolic", "people"}, {"network-server-symbolic", "server"}, {"edit-paste-symbolic", "paste"},
+	{"document-open-recent-symbolic", "clock"}, {"changes-prevent-symbolic", "lock"}, {"accessories-text-editor-symbolic", "edit"},
+};
+
+static const char *own_icon(const char *name) {
+	for (size_t it = 0; it < G_N_ELEMENTS(OWN_ICONS); it++) {
+		if (strcmp(OWN_ICONS[it][0], name) != 0) continue;
+		char *own = g_strdup_printf("openterm2-%s-symbolic", OWN_ICONS[it][1]);
+		const char *known = has_icon(own) ? g_intern_string(own) : name;
+		g_free(own);
+		return known;
+	}
+	return name;
+}
+
+// Before the first window.
+static void add_icons(void) {
+	const char *data = g_getenv("OPENTERM2_DATA");
+	char *folder = g_build_filename(data && *data ? data : "/usr/share/openterm2", "data", "icons", NULL);
+	add_icon_folder(folder);
+	g_free(folder);
 }

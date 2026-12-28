@@ -11,7 +11,7 @@ if [ "${1:-}" = remove ]; then
   rm -f "$to/lib/openterm2/libopenterm2.so" "$to/lib/openterm2/openterm2-keeper"
   # Only what is ours goes, and folders only once they are empty.
   if [ -d "$to/share/openterm2" ]; then
-    find shell utilities python docs data/blocked-sites -type f -not -name '*.pyc' | while read -r it; do rm -f "$to/share/openterm2/$it"; done
+    find shell utilities python docs data/blocked-sites data/icons -type f -not -name '*.pyc' | while read -r it; do rm -f "$to/share/openterm2/$it"; done
     find "$to/share/openterm2" -depth -type d -empty -delete
   fi
   rmdir "$to/lib/openterm2" 2>/dev/null || true
@@ -25,7 +25,7 @@ put 755 build/openterm2-keeper "$to/lib/openterm2/openterm2-keeper"
 for it in $names; do [ -x "build/openterm2-$it" ] && put 755 "build/openterm2-$it" "$to/lib/openterm2/openterm2-$it"; done
 put 755 bin/openterm2 "$to/bin/openterm2"
 # What shells load, the utilities, what scripts import, and the documentation. Hidden files are among them.
-find shell utilities python docs -type f -not -name '*.pyc' | while read -r it; do
+find shell utilities python docs data/icons -type f -not -name '*.pyc' | while read -r it; do
   put "$([ -x "$it" ] && echo 755 || echo 644)" "$it" "$to/share/openterm2/$it"
 done
 put 644 data/blocked-sites "$to/share/openterm2/data/blocked-sites"

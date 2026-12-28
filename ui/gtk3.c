@@ -694,6 +694,7 @@ int main(int count, char **arguments) {
 	tell_buttons();
 	g_signal_connect(gtk_settings_get_default(), "notify::gtk-decoration-layout", G_CALLBACK(tell_buttons), NULL);
 	add_style();
+	add_icons();
 	follow_font();
 	ot_connect(ot);
 	ot_open(ot);
